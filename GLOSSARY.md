@@ -22,12 +22,16 @@ The vendor’s procedure for offering a **Firmware image** to a module at startu
 
 **Read session**
 
-One delivery of the **Firmware image** that begins with the module's TFTP read request and ends in **Transfer completion** or a **Dropped session**.
+One attempt to deliver the **Firmware image**. It starts with the module's TFTP read request and ends in **Transfer completion**, a **Dropped session**, or a **Peer abort**.
 
 **Dropped session**
 
-A **Read session** the updater abandons after the module stops acknowledging. The updater then waits for the module to request the **Firmware image** again.
+A **Read session** the updater abandons after exhausting its wait for acknowledgments. The updater then waits for the module to request the **Firmware image** again.
+
+**Peer abort**
+
+A **Read session** ended by a TFTP error from the **ObserverIP module**. The module can request the **Firmware image** again.
 
 **Transfer completion**
 
-The point at which the **ObserverIP module** acknowledges receipt of the entire **Firmware image**. The running firmware version can be checked after the module restarts.
+The point at which the **ObserverIP module** acknowledges the final block of the **Firmware image**. Checking the running firmware version after restart verifies installation separately.

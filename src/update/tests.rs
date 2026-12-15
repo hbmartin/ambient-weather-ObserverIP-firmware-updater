@@ -1,5 +1,4 @@
 use std::net::{SocketAddr, SocketAddrV4};
-use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -184,7 +183,10 @@ fn serves_the_loaded_image_for_any_filename_and_mode() {
         let peer = scope.spawn(|| {
             let client = loopback_socket();
             client
-                .send_to(b"\0\x01other-name.bin\0binary\0", listener_address)
+                .send_to(
+                    b"\0\x01other-name.bin\0binary\0blksize\x001024\0",
+                    listener_address,
+                )
                 .unwrap();
             let (packet, transfer) = receive(&client);
             assert_eq!(packet, data_packet(1, image.bytes()));
@@ -193,7 +195,8 @@ fn serves_the_loaded_image_for_any_filename_and_mode() {
         });
         tftp::serve(
             &listener,
-            &transfer,
+            transfer,
+            HOST,
             &image,
             timing(Duration::from_secs(2)),
             &mut |event| events.push(event),
@@ -205,6 +208,36 @@ fn serves_the_loaded_image_for_any_filename_and_mode() {
         events,
         [read_request_from(client_address, "other-name.bin")]
     );
+}
+
+#[test]
+fn only_the_selected_ip_can_start_a_read_session() {
+    let (listener, transfer, client) = (loopback_socket(), loopback_socket(), loopback_socket());
+    let selected = Ipv4Addr::new(192, 0, 2, 20);
+    let timing = Timing {
+        request_timeout: Some(Duration::from_millis(100)),
+        ..Timing::STANDARD
+    };
+    let mut events = Vec::new();
+    client
+        .send_to(READ_REQUEST, listener.local_addr().unwrap())
+        .unwrap();
+
+    let error = tftp::serve(
+        &listener,
+        transfer,
+        selected,
+        &image(47),
+        timing,
+        &mut |event| {
+            events.push(event);
+        },
+    )
+    .unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(events.is_empty(), "unexpected session events {events:?}");
+    assert_silent(&client);
 }
 
 #[test]
@@ -224,7 +257,7 @@ fn accepts_an_ack_from_another_port_but_keeps_sending_to_the_requester() {
             assert_ne!(sender, listener_address, "DATA must use the transfer port");
             assert_eq!(first, data_packet(1, image.bytes()));
 
-            // Both vendor apps take an ACK from any source. DATA still goes to the requester.
+            // A port change on the selected IP leaves the DATA destination unchanged.
             acknowledge(&other, transfer_address, 1);
             let (terminal, sender) = receive(&client);
             assert_eq!(sender, transfer_address);
@@ -238,7 +271,8 @@ fn accepts_an_ack_from_another_port_but_keeps_sending_to_the_requester() {
         });
         tftp::serve(
             &listener,
-            &transfer,
+            transfer,
+            HOST,
             &image,
             timing(Duration::from_millis(100)),
             &mut |_| {},
@@ -255,7 +289,7 @@ fn drops_after_five_timeouts_then_serves_a_fresh_read_request() {
     let image = image(47);
     let mut events = Vec::new();
 
-    let (stalled, restarted) = thread::scope(|scope| {
+    let requester = thread::scope(|scope| {
         let peer = scope.spawn(|| {
             let stalled = loopback_socket();
             let early = loopback_socket();
@@ -273,29 +307,26 @@ fn drops_after_five_timeouts_then_serves_a_fresh_read_request() {
                 }
             }
             assert_eq!(receive(&stalled), (DROP_SESSION.to_vec(), transfer_address));
-            // A late ACK from the dropped session must not complete the next one.
-            acknowledge(&stalled, transfer_address, 1);
+            stalled.send_to(READ_REQUEST, listener_address).unwrap();
+            let (packet, restarted_address) = receive(&stalled);
+            assert_eq!(packet, data_packet(1, image.bytes()));
+            assert_ne!(restarted_address, transfer_address);
 
-            let restarted = loopback_socket();
-            restarted.send_to(READ_REQUEST, listener_address).unwrap();
-            let first = receive(&restarted);
-            assert_eq!(first, (data_packet(1, image.bytes()), transfer_address));
+            // The same requester can have a delayed reply from its earlier session.
+            acknowledge(&stalled, transfer_address, 1);
             assert_eq!(
-                receive(&restarted),
-                first,
+                receive(&stalled),
+                (packet, restarted_address),
                 "block 1 is still unacknowledged"
             );
-            acknowledge(&restarted, transfer_address, 1);
-            assert_silent(&stalled);
+            acknowledge(&stalled, restarted_address, 1);
             assert_silent(&early);
-            (
-                stalled.local_addr().unwrap(),
-                restarted.local_addr().unwrap(),
-            )
+            stalled.local_addr().unwrap()
         });
         tftp::serve(
             &listener,
-            &transfer,
+            transfer,
+            HOST,
             &image,
             timing(Duration::from_millis(50)),
             &mut |event| events.push(event),
@@ -306,9 +337,13 @@ fn drops_after_five_timeouts_then_serves_a_fresh_read_request() {
     assert_eq!(
         events,
         [
-            read_request_from(stalled, "device-request.bin"),
-            Event::SessionDropped { block: 1 },
-            read_request_from(restarted, "device-request.bin"),
+            read_request_from(requester, "device-request.bin"),
+            Event::SessionDropped {
+                peer: requester,
+                block: 1,
+                send_error: None,
+            },
+            read_request_from(requester, "device-request.bin"),
         ]
     );
 }
@@ -348,8 +383,8 @@ fn timeout_budget_spans_the_whole_session_then_listening_can_time_out() {
             assert_eq!(receive(&client), (DROP_SESSION.to_vec(), transfer));
             client.local_addr().unwrap()
         });
-        let error = tftp::serve(&listener, &transfer, &image, timing, &mut |event| {
-            events.push(event)
+        let error = tftp::serve(&listener, transfer, HOST, &image, timing, &mut |event| {
+            events.push(event);
         })
         .unwrap_err();
         (error, peer.join().unwrap())
@@ -360,7 +395,11 @@ fn timeout_budget_spans_the_whole_session_then_listening_can_time_out() {
         events,
         [
             read_request_from(client_address, "device-request.bin"),
-            Event::SessionDropped { block: 2 },
+            Event::SessionDropped {
+                peer: client_address,
+                block: 2,
+                send_error: None,
+            },
         ]
     );
 }
@@ -392,7 +431,8 @@ fn ignores_a_read_request_during_an_active_session() {
         });
         tftp::serve(
             &listener,
-            &transfer,
+            transfer,
+            HOST,
             &image,
             timing(Duration::from_secs(2)),
             &mut |event| events.push(event),
@@ -435,7 +475,8 @@ fn an_ack_for_a_later_block_resends_the_current_block() {
         });
         tftp::serve(
             &listener,
-            &transfer,
+            transfer,
+            HOST,
             &image,
             timing(Duration::from_secs(2)),
             &mut |_| {},
@@ -445,15 +486,44 @@ fn an_ack_for_a_later_block_resends_the_current_block() {
 }
 
 #[test]
+fn later_acks_cannot_keep_a_stalled_session_alive() {
+    let (listener, transfer) = (loopback_socket(), loopback_socket());
+    let listener_address = listener.local_addr().unwrap();
+    let image = image(47);
+    let timing = Timing {
+        request_timeout: Some(Duration::from_secs(1)),
+        ..timing(Duration::from_millis(100))
+    };
+
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let client = loopback_socket();
+            client.send_to(READ_REQUEST, listener_address).unwrap();
+            for _ in 0..10 {
+                let (packet, transfer) = receive(&client);
+                if packet == DROP_SESSION {
+                    return;
+                }
+                assert_eq!(packet, data_packet(1, image.bytes()));
+                acknowledge(&client, transfer, 2);
+            }
+            assert_eq!(receive(&client).0, DROP_SESSION);
+        });
+        let error =
+            tftp::serve(&listener, transfer, HOST, &image, timing, &mut |_| {}).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        peer.join().unwrap();
+    });
+}
+
+#[test]
 fn a_peer_error_returns_to_listening() {
     let (listener, transfer) = (loopback_socket(), loopback_socket());
     let listener_address = listener.local_addr().unwrap();
     let image = image(47);
-    let (notify, notified) = mpsc::channel();
     let mut events = Vec::new();
 
     let client_address = thread::scope(|scope| {
-        // The receiver moves into the client thread. The image stays borrowed.
         let expected = data_packet(1, image.bytes());
         let peer = scope.spawn(move || {
             let client = loopback_socket();
@@ -464,41 +534,34 @@ fn a_peer_error_returns_to_listening() {
                 .send_to(b"\0\x05\0\x02Access violation\0", transfer)
                 .unwrap();
 
-            // Ask again only once the server reports that it is listening.
-            let wait = Duration::from_secs(3);
-            assert!(matches!(
-                notified.recv_timeout(wait).unwrap(),
-                Event::ReadRequest { .. }
-            ));
-            assert_eq!(
-                notified.recv_timeout(wait).unwrap(),
-                Event::PeerError {
-                    code: 2,
-                    message: "Access violation".into()
-                }
-            );
             client.send_to(READ_REQUEST, listener_address).unwrap();
-            let (packet, transfer) = receive(&client);
+            let (packet, restarted_address) = receive(&client);
             assert_eq!(packet, expected);
-            acknowledge(&client, transfer, 1);
+            assert_ne!(restarted_address, transfer);
+            acknowledge(&client, restarted_address, 1);
             client.local_addr().unwrap()
         });
         tftp::serve(
             &listener,
-            &transfer,
+            transfer,
+            HOST,
             &image,
             timing(Duration::from_secs(2)),
-            &mut |event| {
-                events.push(event.clone());
-                let _ = notify.send(event);
-            },
+            &mut |event| events.push(event),
         )
         .unwrap();
         peer.join().unwrap()
     });
-    assert_eq!(events.len(), 3, "{events:?}");
     assert_eq!(
-        events[2],
-        read_request_from(client_address, "device-request.bin")
+        events,
+        [
+            read_request_from(client_address, "device-request.bin"),
+            Event::PeerError {
+                from: client_address,
+                code: 2,
+                message: "Access violation".into(),
+            },
+            read_request_from(client_address, "device-request.bin"),
+        ]
     );
 }
