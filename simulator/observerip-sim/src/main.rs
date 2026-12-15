@@ -4,15 +4,17 @@ use std::collections::VecDeque;
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{self, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use observerip_sim::board::{Board, SystemClock};
 use observerip_sim::boot::BootRegion;
-use observerip_sim::cpu::Registers;
-use observerip_sim::cpu::{AddressMode, Bus};
+use observerip_sim::cpu::{AddressMode, Interrupt, Registers, Step};
 use observerip_sim::disasm;
 use observerip_sim::image::{ENTRY_ADDRESS, FLASH_SIZE, FirmwareImage};
 use observerip_sim::machine::Machine;
@@ -29,8 +31,8 @@ Usage:
 Flash starts as the boot region (the built-in shim, or --boot-image) followed
 by the firmware image. --flash-state keeps flash in PATH across runs: when PATH
 exists the run boots from it instead, and the firmware image is left out.
---break stops before the instruction at ADDR; --trace prints the last N
-instructions with the registers after each when the run stops.";
+--max-instructions limits retired instructions. --break stops before ADDR.
+--trace prints the last N instructions or interrupt entries with registers.";
 
 const DEFAULT_MAX_INSTRUCTIONS: u64 = 100_000_000;
 
@@ -100,14 +102,32 @@ fn dis(args: &[OsString]) -> CliResult {
     let start = parse_number(args.get(1).ok_or(USAGE)?)?;
     let count = args.get(2).map(parse_number).transpose()?.unwrap_or(32);
     let flash = image.flash_contents(&BootRegion::Synthetic.bytes());
-    let mut board = Board::new(flash, DEFAULT_CLOCK);
-    let mut pc = u32::try_from(start)?;
+    let board = Board::new(flash, DEFAULT_CLOCK);
+    let mut pc = u32::try_from(start)
+        .ok()
+        .filter(|&address| board.peek_code(address).is_some())
+        .ok_or_else(|| unmapped_code(start))?;
     for _ in 0..count {
-        let instruction = disasm::decode(AddressMode::Flat, pc, |address| board.code_read(address));
+        let instruction = decode_mapped(&board, AddressMode::Flat, pc)?;
         println!("{instruction}");
         pc += u32::try_from(instruction.bytes.len())?;
     }
     Ok(())
+}
+
+fn unmapped_code(address: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("unmapped program address {address:#08x}"),
+    )
+}
+
+fn decode_mapped(board: &Board, mode: AddressMode, pc: u32) -> io::Result<disasm::Instruction> {
+    disasm::try_decode(mode, pc, |address| {
+        board
+            .peek_code(address)
+            .ok_or_else(|| unmapped_code(u64::from(address)))
+    })
 }
 
 /// Options of the `run` command.
@@ -197,66 +217,113 @@ impl RunOptions {
     }
 }
 
-/// Writes the flash contents to `path` through a temporary file, so an interrupted
-/// save leaves the previous state intact.
+/// Publishes a complete flash state using a private, exclusively created sibling.
 fn save_flash(path: &Path, flash: &[u8]) -> io::Result<()> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    fs::write(&temporary, flash)?;
-    fs::rename(&temporary, path)
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+
+    let (temporary, mut file) = loop {
+        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let candidate =
+            path.with_file_name(format!(".observerip-sim-{}-{serial}.tmp", process::id()));
+        if candidate == path {
+            continue;
+        }
+        match options.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = file.write_all(flash).and_then(|()| file.sync_all());
+    drop(file);
+    let saved = written.and_then(|()| fs::rename(&temporary, path));
+    if saved.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    saved
+}
+
+enum TraceEvent {
+    Instruction(disasm::Instruction),
+    Interrupt { pc: u32, source: Interrupt },
+}
+
+impl TraceEvent {
+    fn print(&self, registers: &Registers) {
+        match self {
+            Self::Instruction(instruction) => eprintln!("{instruction:<44} {registers}"),
+            Self::Interrupt { pc, source } => {
+                let vector = source.vector();
+                eprintln!("{pc:06X}  interrupt {source:?} -> {vector:#08x}  {registers}");
+            }
+        }
+    }
 }
 
 fn simulate(args: &[OsString]) -> CliResult {
     let options = RunOptions::parse(args)?;
     let mut machine = Machine::new(Board::new(options.initial_flash()?, options.clock));
     let mut stdout = io::stdout().lock();
-    let mut outcome = Ok(());
-    let mut trace: VecDeque<(u32, Registers)> = VecDeque::with_capacity(options.trace_len);
-    for executed in 0..options.max_instructions {
+    let mut trace = VecDeque::new();
+    trace.try_reserve(options.trace_len)?;
+    let mut next_flush = 1;
+    let outcome = loop {
+        if machine.cpu().instructions() >= options.max_instructions {
+            break Ok(());
+        }
         let pc = machine.cpu().pc();
         if options.breakpoints.contains(&pc) {
             eprintln!("breakpoint at {pc:#08x}");
-            break;
+            break Ok(());
         }
-        outcome = machine.step().map(drop);
-        if let Some(reset) = machine.take_reset() {
-            stdout.write_all(&machine.board_mut().uart0_mut().take_output())?;
-            stdout.flush()?;
-            eprintln!(
-                "observerip-sim: {reset} after {} instructions",
-                machine.cpu().instructions()
-            );
-        }
-        if options.trace_len > 0 {
+        let decoded = (options.trace_len > 0)
+            .then(|| decode_mapped(machine.board(), machine.cpu().mode(), pc));
+
+        let step = match machine.step() {
+            Ok(step) => step,
+            Err(error) => break Err(error),
+        };
+        if let Some(decoded) = decoded {
+            let event = match step {
+                Step::Instruction { .. } => TraceEvent::Instruction(decoded?),
+                Step::Interrupt(source) => TraceEvent::Interrupt { pc, source },
+            };
             if trace.len() == options.trace_len {
                 trace.pop_front();
             }
-            trace.push_back((pc, machine.cpu().registers()));
+            trace.push_back((event, machine.cpu().registers()));
         }
-        if outcome.is_err() || executed % FLUSH_INTERVAL == 0 {
+
+        let retired = machine.cpu().instructions();
+        if let Some(reset) = machine.take_reset() {
+            stdout.write_all(&machine.board_mut().uart0_mut().take_output())?;
+            stdout.flush()?;
+            eprintln!("observerip-sim: {reset} after {retired} instructions");
+        }
+        if retired >= next_flush {
+            next_flush = retired.saturating_add(FLUSH_INTERVAL);
             stdout.write_all(&machine.board_mut().uart0_mut().take_output())?;
             stdout.flush()?;
             if let Some(path) = &options.flash_state
                 && machine.board_mut().take_flash_modified()
             {
-                save_flash(path, machine.board().flash())?;
+                save_flash(path, machine.board().flash())
+                    .map_err(|error| format!("saving {}: {error}", path.display()))?;
             }
         }
-        if outcome.is_err() {
-            break;
-        }
-    }
+    };
     stdout.write_all(&machine.board_mut().uart0_mut().take_output())?;
     stdout.flush()?;
     if let Some(path) = &options.flash_state {
-        save_flash(path, machine.board().flash())?;
+        save_flash(path, machine.board().flash())
+            .map_err(|error| format!("saving {}: {error}", path.display()))?;
     }
-    for (pc, registers) in &trace {
-        let board = machine.board();
-        let instruction = disasm::decode(registers.mode, *pc, |address| {
-            board.peek_code(address).unwrap_or(0xFF)
-        });
-        eprintln!("{instruction:<44} {registers}");
+    for (event, registers) in &trace {
+        event.print(registers);
     }
     let cpu = machine.cpu();
     eprintln!(
@@ -266,4 +333,69 @@ fn simulate(args: &[OsString]) -> CliResult {
     );
     eprintln!("{}", cpu.registers());
     outcome.map_err(Into::into)
+}
+
+#[cfg(test)]
+#[path = "../tests/support/scratch.rs"]
+mod scratch;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::thread;
+
+    #[test]
+    fn unsuccessful_publish_cleans_only_its_staging_file() {
+        let directory = scratch::ScratchDir::new("failed-save");
+        let destination = directory.path().join("state");
+        fs::create_dir(&destination)
+            .expect("create a destination that cannot be replaced by a file");
+        let neighbor = destination.join("keep");
+        fs::write(&neighbor, b"keep").expect("write a neighboring file");
+        assert!(save_flash(&destination, &[0xFF; 16]).is_err());
+        assert_eq!(fs::read(&neighbor).expect("neighbor remains"), b"keep");
+        assert_eq!(
+            fs::read_dir(directory.path())
+                .expect("list scratch")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn concurrent_saves_publish_only_complete_images() {
+        let directory = scratch::ScratchDir::new("concurrent-save");
+        let destination = directory.path().join("state");
+        let initial = vec![0xFF; FLASH_SIZE];
+        let first = vec![0xAA; FLASH_SIZE];
+        let second = vec![0x55; FLASH_SIZE];
+        save_flash(&destination, &initial).expect("write the initial state");
+        let barrier = Barrier::new(3);
+        thread::scope(|scope| {
+            for image in [&first, &second] {
+                let destination = &destination;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..4 {
+                        save_flash(destination, image).expect("publish flash state");
+                    }
+                });
+            }
+            barrier.wait();
+            for _ in 0..16 {
+                let bytes = fs::read(&destination).expect("read a published state");
+                assert!(bytes == initial || bytes == first || bytes == second);
+            }
+        });
+        let bytes = fs::read(&destination).expect("read the final state");
+        assert!(bytes == first || bytes == second);
+        assert_eq!(
+            fs::read_dir(directory.path())
+                .expect("list scratch")
+                .count(),
+            1
+        );
+    }
 }

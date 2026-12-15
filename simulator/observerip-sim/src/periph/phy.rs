@@ -178,7 +178,7 @@ impl Phy {
     /// Whether the PHY reports a link to the virtual switch.
     #[must_use]
     pub fn link_up(&self) -> bool {
-        self.negotiated || self.bmcr & BMCR_AN_ENABLE == 0
+        self.bmcr & BMCR_POWER_DOWN == 0 && (self.negotiated || self.bmcr & BMCR_AN_ENABLE == 0)
     }
 
     fn negotiate(&mut self) {
@@ -297,6 +297,15 @@ mod tests {
         write(&mut phy, BMCR, BMCR_RESET);
         assert_eq!(read(&mut phy, EMBEDDED_PHY_ID, BMCR), 0x3100);
         assert!(phy.link_up());
+    }
+
+    #[test]
+    fn powered_down_phy_loses_its_forced_link() {
+        let mut phy = Phy::new();
+        write(&mut phy, BMCR, 0);
+        assert_ne!(read(&mut phy, EMBEDDED_PHY_ID, BMSR) & BMSR_LINK, 0);
+        write(&mut phy, BMCR, BMCR_POWER_DOWN);
+        assert_eq!(read(&mut phy, EMBEDDED_PHY_ID, BMSR) & BMSR_LINK, 0);
     }
 
     #[test]

@@ -12,7 +12,7 @@
 
 use std::fmt;
 
-use crate::cpu::{Bus, Interrupt, InterruptSet, SfrRead, SfrWrite};
+use crate::cpu::{Bus, Interrupt, InterruptSet, SfrRead, SfrWrite, sfr};
 use crate::flash::Flash;
 use crate::image::ERASED;
 use crate::periph::dma_timer::{self, DmaTimer};
@@ -40,6 +40,24 @@ const CSREPR_WRITABLE: u8 = 0x0C;
 /// CSREPR.5 (ICD) reads 1: the simulator never loads an I2C configuration EEPROM
 /// during boot, which is what that pin state reports.
 const CSREPR_ICD: u8 = 0x20;
+
+// Basic latches used by the stock firmware during startup (datasheet Table 9).
+const P0: u8 = 0x80;
+const P1: u8 = 0x90;
+const P3: u8 = 0xB0;
+const I2CCIR: u8 = 0x96;
+const I2CDR: u8 = 0x97;
+const TCIR: u8 = 0xAE;
+const TDR: u8 = 0xAF;
+const MCIR: u8 = 0xB6;
+const MDR: u8 = 0xB7;
+
+// The boot shim can grant the bus. Without DMA, BUS_REQ stays clear (§4.6.2).
+const DBAR: u8 = 0x9A;
+const DBAR_BUS_GR: u8 = 0x80;
+
+const PCON_PMM: u8 = 0x01;
+const PCON_STOP: u8 = 0x02;
 
 const SCON0: u8 = 0x98;
 const SBUF0: u8 = 0x99;
@@ -146,13 +164,17 @@ pub enum Fault {
         /// Data address.
         address: u32,
     },
-    /// A `MOVX` write with PCON.PWE set outside on-chip flash: to program SRAM,
-    /// which the datasheet does not describe writing, or past the flash array.
+    /// A `MOVX` program write above on-chip program memory.
     ProgramWrite {
         /// Program address.
         address: u32,
         /// Byte written.
         value: u8,
+    },
+    /// PCON requested STOP, power management mode, or both.
+    UnsupportedPowerMode {
+        /// The written PCON value.
+        pcon: u8,
     },
     /// A peripheral operation the simulator does not model yet.
     Unmodeled {
@@ -174,6 +196,12 @@ impl fmt::Display for Fault {
             }
             Self::ProgramWrite { address, value } => {
                 write!(f, "program write of {value:#04x} at {address:#08x}")
+            }
+            Self::UnsupportedPowerMode { pcon } => {
+                write!(
+                    f,
+                    "unsupported STOP/PMM request in PCON (0x87), value {pcon:#04x}"
+                )
             }
             Self::Unmodeled { what, address } => {
                 write!(f, "unmodeled {what} {address:#04x}")
@@ -321,8 +349,12 @@ impl Board {
     /// Advances the timers and UARTs by `clocks` system clocks.
     ///
     /// `ckcon` and `pcon` are the core's CKCON and PCON, which select timer
-    /// dividers and UART baud doubling.
+    /// dividers and UART baud doubling. Unsupported power modes record a fault.
     pub fn tick(&mut self, clocks: u64, ckcon: u8, pcon: u8) {
+        if pcon & (PCON_STOP | PCON_PMM) != 0 {
+            self.record(Fault::UnsupportedPowerMode { pcon });
+            return;
+        }
         let overflows = match self.timers.tick(clocks, ckcon) {
             Ok(overflows) => overflows,
             Err(fault) => {
@@ -429,13 +461,13 @@ impl Bus for Board {
     }
 
     fn code_write(&mut self, address: u32, value: u8) {
-        let below_flash = usize::try_from(address).is_ok_and(|index| index < PROGRAM_SRAM_SIZE);
-        let result = if below_flash {
-            Err(Fault::ProgramWrite { address, value })
-        } else {
-            self.flash.write(self.flash_address(address), value)
-        };
-        if let Err(fault) = result {
+        if let Ok(index) = usize::try_from(address)
+            && let Some(byte) = self.program_sram.get_mut(index)
+        {
+            *byte = value;
+            return;
+        }
+        if let Err(fault) = self.flash.write(self.flash_address(address), value) {
             self.record(fault);
         }
     }
@@ -483,7 +515,14 @@ impl Bus for Board {
                 });
                 0
             }
-            _ => self.sfr_value(address),
+            P0 | P1 | sfr::P2 | P3 | DBAR | I2CDR | TDR | MDR => self.sfr_value(address),
+            _ => {
+                self.record(Fault::Unmodeled {
+                    what: "SFR read",
+                    address: u32::from(address),
+                });
+                0
+            }
         }
     }
 
@@ -521,9 +560,16 @@ impl Bus for Board {
             }
             dma_timer::SDSTSR => self.record(Fault::Unmodeled {
                 what: "write to clear-on-read SDSTSR",
-                address: u32::from(value),
+                address: u32::from(address),
             }),
-            _ => self.sfr[usize::from(address & 0x7F)] = value,
+            P0 | P1 | sfr::P2 | P3 | I2CCIR | I2CDR | TCIR | TDR | MCIR | MDR => {
+                self.sfr[usize::from(address & 0x7F)] = value;
+            }
+            DBAR => self.sfr[usize::from(DBAR & 0x7F)] = value & DBAR_BUS_GR,
+            _ => self.record(Fault::Unmodeled {
+                what: "SFR write",
+                address: u32::from(address),
+            }),
         }
     }
 
@@ -642,14 +688,47 @@ mod tests {
     }
 
     #[test]
-    fn program_writes_below_flash_fault() {
+    fn program_sram_writes_are_distinct_from_the_flash_mirror() {
         let mut board = board();
-        board.code_write(0x0010, 0x00);
+        board.sfr_write(CSREPR, CSREPR_FARM, SfrWrite::Normal);
+        board.code_write(0x0010, 0x42);
+        assert_eq!(board.take_fault(), None);
+        assert_eq!(board.code_read(0x0010), 0x42);
+        assert_eq!(board.code_read(0x4010), 0x10, "FARM still reads flash");
+        assert!(!board.take_flash_modified());
+
+        board.reset(Reset::Software);
+        assert_eq!(board.code_read(0x0010), 0x42);
+        board.reset(Reset::Reboot);
+        assert_eq!(board.code_read(0x0010), 0x10);
+    }
+
+    #[test]
+    fn only_named_startup_stubs_accept_unmodeled_register_access() {
+        let mut board = board();
+        board.sfr_write(TCIR, 1, SfrWrite::Normal);
+        board.sfr_write(TDR, 0x42, SfrWrite::Normal);
+        assert_eq!(board.sfr_read(TDR, SfrRead::Value), 0x42);
+        board.sfr_write(DBAR, DBAR_BUS_GR | 1, SfrWrite::Normal);
+        assert_eq!(board.sfr_read(DBAR, SfrRead::Value), DBAR_BUS_GR);
+        assert_eq!(board.take_fault(), None);
+
+        // CCAP0L belongs to the unmodeled PCA and has no startup stub.
+        let pca = 0xB1;
+        board.sfr_write(pca, 0x42, SfrWrite::Normal);
         assert_eq!(
             board.take_fault(),
-            Some(Fault::ProgramWrite {
-                address: 0x0010,
-                value: 0x00
+            Some(Fault::Unmodeled {
+                what: "SFR write",
+                address: u32::from(pca),
+            })
+        );
+        let _ = board.sfr_read(pca, SfrRead::Value);
+        assert_eq!(
+            board.take_fault(),
+            Some(Fault::Unmodeled {
+                what: "SFR read",
+                address: u32::from(pca),
             })
         );
     }

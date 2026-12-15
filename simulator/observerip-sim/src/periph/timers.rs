@@ -210,7 +210,7 @@ impl Timers {
         let t0_runs = self.tcon & TCON_TR0 != 0;
         // In mode 3, TH0 counts on Timer 1's run bit and owns TF1 (§4.11.2).
         let th0_runs = mode0 == 3 && self.tcon & TCON_TR1 != 0;
-        if t0_runs || th0_runs {
+        if t0_runs {
             Self::check_pins(self.tmod & 0x0F, 0)?;
         }
         let counts = Self::prescale(&mut self.phase[0], clocks, ckcon & CKCON_T0M != 0);
@@ -444,6 +444,19 @@ mod tests {
         assert!(timers.timer2_flag());
         assert_eq!(timers.read(sfr::TH2), Some(0xFF));
         assert_eq!(timers.read(sfr::TL2), Some(0x00));
+    }
+
+    #[test]
+    fn split_th0_ignores_pin_controls_for_stopped_tl0() {
+        let mut timers = Timers::new();
+        timers.write(sfr::TMOD, 0x33 | TMOD_COUNTER | TMOD_GATE);
+        timers.write(sfr::TH0, 0xFF);
+        timers.write(sfr::TL0, 0x42);
+        timers.write(sfr::TCON, TCON_TR1);
+        timers.tick(12, 0).expect("TH0 uses the system clock");
+        assert_eq!(timers.read(sfr::TH0), Some(0));
+        assert_eq!(timers.read(sfr::TL0), Some(0x42));
+        assert!(timers.timer1_flag());
     }
 
     #[test]

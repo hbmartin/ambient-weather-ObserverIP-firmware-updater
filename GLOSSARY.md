@@ -59,7 +59,7 @@ _Avoid_: Config sector, EEPROM settings
 
 **Flash state**
 
-A saved copy of a simulated module's whole flash: its **Boot region**, **Configuration block** and **Firmware image**. A later run of the **Simulator** can resume from it.
+A saved copy of a simulated module's whole flash, including its **Boot region**, **Configuration block** and **Firmware image**. The **Simulator** starts a fresh boot from these bytes on a later run.
 _Avoid_: Snapshot, disk image
 
 **Fault**

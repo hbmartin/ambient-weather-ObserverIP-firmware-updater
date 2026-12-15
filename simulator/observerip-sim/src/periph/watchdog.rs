@@ -80,13 +80,19 @@ impl Watchdog {
             }
             self.reset_in = Some(remaining - clocks);
         }
-        self.count += clocks;
+        let (elapsed, overflowed) = self.count.overflowing_add(clocks);
         let interval = 1_u64 << (17 + 3 * u32::from(ckcon >> 6));
-        if self.count >= interval {
-            self.count -= interval;
+        // All selectable intervals are powers of two, so the mask also wraps
+        // the count correctly if the addition overflowed.
+        self.count = elapsed & (interval - 1);
+        if overflowed || elapsed >= interval {
             self.wdcon |= WDIF;
             if self.wdcon & EWT != 0 && self.reset_in.is_none() {
-                self.reset_in = Some(RESET_DELAY.saturating_sub(self.count));
+                if overflowed || elapsed - interval >= RESET_DELAY {
+                    self.reset_in = Some(0);
+                    return true;
+                }
+                self.reset_in = Some(RESET_DELAY - (elapsed - interval));
             }
         }
         false
@@ -156,6 +162,16 @@ mod tests {
             EWT | WTRF,
             "still enabled, cause recorded"
         );
+    }
+
+    #[test]
+    fn batched_tick_resets_at_the_same_deadline_as_split_ticks() {
+        let mut watchdog = Watchdog::new();
+        watchdog.set_wdcon(EWT, SfrWrite::Timed);
+        let mut split = watchdog.clone();
+        assert!(!split.tick(1 << 17, SHORTEST));
+        assert!(split.tick(RESET_DELAY, SHORTEST));
+        assert!(watchdog.tick((1 << 17) + RESET_DELAY, SHORTEST));
     }
 
     #[test]

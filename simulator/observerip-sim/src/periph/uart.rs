@@ -4,7 +4,8 @@
 //! the start of the stop bit: the 10th bit clock in mode 1 and the 11th in modes 2
 //! and 3 (Figure 87). Bytes the firmware transmits collect in an output buffer;
 //! bytes queued with [`SerialPort::send`] arrive one frame time apart while
-//! reception is enabled and RI is clear.
+//! reception is enabled. In asynchronous modes a new frame shifts in while RI is
+//! set. If RI remains set at completion, the unread byte stays in SBUF.
 
 use std::collections::VecDeque;
 
@@ -95,6 +96,9 @@ impl SerialPort {
     /// Writes SCON; RI and TI can be set or cleared by software.
     pub fn set_scon(&mut self, value: u8) {
         self.scon = value;
+        if value & SCON_REN == 0 {
+            self.receiving = None;
+        }
     }
 
     /// Reads SBUF, the receive register.
@@ -156,20 +160,32 @@ impl SerialPort {
             }
         }
 
-        if self.receiving.is_none()
-            && self.scon & (SCON_REN | SCON_RI) == SCON_REN
-            && let Some(byte) = self.input.pop_front()
-        {
-            self.receiving = Some((byte, RECEIVE_BIT_CLOCKS[mode]));
-        }
-        if let Some((byte, remaining)) = self.receiving {
-            if receive >= remaining {
-                self.receiving = None;
+        self.receive_frames(mode, receive);
+    }
+
+    fn receive_frames(&mut self, mode: usize, mut clocks: u32) {
+        while clocks != 0 && self.scon & SCON_REN != 0 {
+            let (byte, remaining) = if let Some(frame) = self.receiving.take() {
+                frame
+            } else {
+                // Only synchronous mode starts on RI clear (§4.12.2).
+                if mode == 0 && self.scon & SCON_RI != 0 {
+                    return;
+                }
+                let Some(byte) = self.input.pop_front() else {
+                    return;
+                };
+                (byte, RECEIVE_BIT_CLOCKS[mode])
+            };
+            if clocks < remaining {
+                self.receiving = Some((byte, remaining - clocks));
+                return;
+            }
+            clocks -= remaining;
+            if self.scon & SCON_RI == 0 {
                 self.receive_buffer = byte;
                 // In mode 1 the stop bit (always 1) lands in RB8 (§4.12.2).
                 self.scon |= SCON_RI | if mode == 1 { SCON_RB8 } else { 0 };
-            } else {
-                self.receiving = Some((byte, remaining - receive));
             }
         }
     }
@@ -251,34 +267,52 @@ mod tests {
     }
 
     #[test]
-    fn received_bytes_wait_for_ri_to_clear() {
+    fn asynchronous_frames_shift_while_ri_is_set() {
         let mut port = SerialPort::new(Port::Uart0);
         port.set_scon(MODE_1 | SCON_REN);
-        port.send(b"hi");
-        port.tick(
-            0,
-            timer1(32 * 10),
-            0,
-            BaudSource::Timer1,
-            BaudSource::Timer1,
-        );
+        port.send(b"hi!");
+        let receive = |port: &mut SerialPort, bits: u32| {
+            port.tick(
+                0,
+                timer1(32 * bits),
+                0,
+                BaudSource::Timer1,
+                BaudSource::Timer1,
+            );
+        };
+        receive(&mut port, 15);
         assert_eq!((port.sbuf(), port.scon() & SCON_RI), (b'h', SCON_RI));
-        port.tick(
-            0,
-            timer1(32 * 20),
-            0,
-            BaudSource::Timer1,
-            BaudSource::Timer1,
-        );
-        assert_eq!(port.sbuf(), b'h', "RI still set");
         port.set_scon(MODE_1 | SCON_REN);
-        port.tick(
-            0,
-            timer1(32 * 10),
-            0,
-            BaudSource::Timer1,
-            BaudSource::Timer1,
-        );
-        assert_eq!(port.sbuf(), b'i');
+        receive(&mut port, 4);
+        assert_eq!(port.scon() & SCON_RI, 0);
+        receive(&mut port, 1);
+        assert_eq!((port.sbuf(), port.scon() & SCON_RI), (b'i', SCON_RI));
+
+        receive(&mut port, 10);
+        assert_eq!(port.sbuf(), b'i', "the unread byte survives an overrun");
+        port.set_scon(MODE_1 | SCON_REN);
+        receive(&mut port, 10);
+        assert_eq!(port.scon() & SCON_RI, 0, "the overrun byte was dropped");
+    }
+
+    #[test]
+    fn mode_zero_waits_for_ri_to_clear() {
+        let mut port = SerialPort::new(Port::Uart0);
+        port.set_scon(SCON_REN | SCON_RI);
+        port.send(b"x");
+        let tick = |port: &mut SerialPort| {
+            port.tick(
+                12 * 8,
+                Overflows::default(),
+                0,
+                BaudSource::Timer1,
+                BaudSource::Timer1,
+            );
+        };
+        tick(&mut port);
+        assert_eq!(port.sbuf(), 0);
+        port.set_scon(SCON_REN);
+        tick(&mut port);
+        assert_eq!(port.sbuf(), b'x');
     }
 }
