@@ -1,0 +1,53 @@
+# ObserverIP firmware updater
+
+`observerip` is a Rust CLI for updating one original Ambient Weather ObserverIP module from Linux or macOS. It uses the same discovery, selected-module upgrade request, and TFTP download as the vendor’s IP Tools.
+
+## Install
+
+From this repository, with a stable Rust toolchain installed, run
+
+```sh
+cargo install --path . --locked
+observerip --help
+```
+
+## Update a module
+
+Connect the computer and module by Ethernet to the same local network. Download a firmware image for your station from Ambient Weather. The vendor lists 4.6.2 for the original ObserverIP and directs WS-0900-IP owners to use 4.5.8. The ObserverIP 2.0 has its own update procedure. The CLI accepts a local image without a version allowlist, so choose the image using the station model. [Original ObserverIP firmware downloads](https://ambientweather.com/faqs/question/view/id/1718/) · [ObserverIP 2.0 instructions](https://ambientweather.com/faqs/question/view/id/3372/)
+
+1. Find the module and match the MAC address to the label on the unit.
+
+   ```sh
+   observerip discover
+   ```
+
+2. Replace the example host address and MAC below with your computer’s Ethernet IPv4 address and the module’s MAC. Pass the path of the firmware you downloaded.
+
+   ```sh
+   observerip update --host-ip 192.0.2.10 --mac 00:0E:C6:12:34:56 \
+     ./WH26x2_v4.6.2_0xB064B0E2.bin
+   ```
+
+3. Keep the module powered until the CLI reports **Transfer complete**. Press the reset button on the back of the module, wait for it to restart, and run `observerip discover` again. Open the discovered address in a browser and check the firmware version displayed by the module. [Ambient Weather update procedure](https://ambientweather.com/faqs/question/view/id/1722/)
+
+Use `--broadcast` with either command if the default `255.255.255.255` discovery goes out the wrong interface. For example, use `--broadcast 192.0.2.255` on the `192.0.2.0/24` network. The firmware basename must use printable ASCII and fit in 127 bytes.
+
+Discovery uses UDP 25120 and 25122. An update also uses UDP 25125 and 25124 for the request, UDP 69 for the TFTP listener, and an OS-assigned UDP port for the transfer. Close any other TFTP listener on the chosen host address. If the OS denies binding UDP 69, rerun the update with `sudo "$(command -v observerip)" update ...` and the same arguments.
+
+**Transfer complete** means the module acknowledged the final TFTP block. Checking the displayed version after reset verifies which firmware is running.
+
+## Power-on recovery
+
+Power-on recovery is available through the vendor’s IP Tools. With the module powered off, start the vendor updater with the firmware selected and no module selected. The vendor updater listens on UDP 67 for BOOTP/DHCP and UDP 69 for TFTP. Reconnect power after both listeners are ready. The startup reply tells the module where to request the firmware. [Vendor recovery procedure](https://ambientweather.com/mwdownloads/download/link/id/477#page=30) · [Protocol notes](docs/ObserverIP-Firmware-and-Passive-Capture.md)
+
+## Development
+
+The automated tests use localhost and simulator ports. Run the same checks as Linux and macOS CI.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+[Porting notes](PORTING.md) · [ObserverIP UDP protocol reference](docs/ObserverIP-UDP-Reference.md) · [Glossary](GLOSSARY.md)

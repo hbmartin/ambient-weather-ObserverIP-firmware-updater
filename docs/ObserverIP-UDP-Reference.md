@@ -40,6 +40,8 @@ The **Port** column describes the receiver's application configuration. Discover
 
 With a receiver selected, IP Tools sends a **164-byte ASIX control payload** to that receiver's UDP port **25124**. It carries the selected receiver's identity, the computer's HostIP as binary IPv4, and the firmware filename. On Mac the **Update** handler `Tableviewd::bn4:` calls `Tftpsocket`, which issues one `sendto()` and then calls `NetRexDataTftp` to start the TFTP listener. If the source-port bind fails, the Mac code logs the failure and still attempts the send. A capture can therefore show a different source port. The Windows selected-device sender uses the same intended UDP port pair and payload length.
 
+Both apps start the message with `ASIXXISA` and the Upgrade identifier `0x05` at offset `0x08`. The 16-byte receiver name begins at `0x0a`, the six-byte MAC at `0x1a`, the host IPv4 at `0x20`, and the 128-byte filename field at `0x24`. Unused bytes are zero-filled. The Rust CLI binds TFTP before sending the trigger. [Porting notes](../PORTING.md)
+
 The firmware image contains separate diagnostic labels for **Search**, **Set**, **Upgrade**, **Reset**, and **Reboot**. The supplied apps substantiate the Search and selected-device Upgrade flows. The port and ASIX signature identify the protocol family. Identifying a settings write, reset, or reboot in a trace would require correlating it with a known operation or response. The Mac app's **Dhcp** button starts the same BOOTP/DHCP and TFTP listeners used for startup recovery. The **Open** button starts a browser session. [IP Tools controls and device list](https://ambientweather.com/mwdownloads/download/link/id/477#page=6)
 
 ### BOOTP/DHCP and the next server
