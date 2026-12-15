@@ -6,7 +6,7 @@ This glossary describes delivering a firmware image to an original Ambient Weath
 
 **ObserverIP module**
 
-The original Ambient Weather Ethernet receiver that collects weather station readings. Its MAC address identifies the module during an update.
+The original Ambient Weather Ethernet receiver that collects weather station readings. Its MAC address identifies it when requesting an update.
 
 **Firmware image**
 
@@ -22,19 +22,23 @@ The vendor’s procedure for offering a **Firmware image** to a module at startu
 
 **Read session**
 
-One attempt to deliver the **Firmware image**. It starts with the module's TFTP read request and ends in **Transfer completion**, a **Dropped session**, or a **Peer abort**.
+One attempt to deliver the **Firmware image**, starting when the updater accepts a TFTP read request.
+
+**Requester**
+
+The peer whose TFTP read request starts a **Read session**.
 
 **Dropped session**
 
-A **Read session** the updater abandons after exhausting its wait for acknowledgments. The updater then waits for the module to request the **Firmware image** again.
+A **Read session** the updater abandons after exhausting its wait for acknowledgments. A new read request can start another session.
 
 **Peer abort**
 
-A **Read session** ended by a TFTP error from the **ObserverIP module**. The updater stops serving the **Firmware image**, so the update must be started again.
+A **Read session** ended by a TFTP error from the **Requester**. The updater stops serving the **Firmware image**, so the update must be started again.
 
 **Transfer completion**
 
-The point at which the **ObserverIP module** acknowledges receipt of the entire **Firmware image**. The running firmware version can be checked after the module restarts.
+The point at which the updater accepts an acknowledgment of the final block of the **Firmware image** in a **Read session**. Checking the running firmware version on the selected **ObserverIP module** after restart verifies installation separately.
 
 ## Simulation
 

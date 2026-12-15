@@ -17,19 +17,32 @@ pub(crate) fn receive(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<(usiz
     }
 }
 
-/// Discard every datagram already queued on a blocking socket.
-pub(crate) fn drain(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<()> {
-    socket.set_nonblocking(true)?;
-    let drained = loop {
-        match socket.recv_from(buffer) {
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum QueueState {
+    Empty,
+    BudgetExhausted,
+}
+
+/// Discard datagrams using a nonblocking receive, up to the attempt limit or deadline.
+pub(crate) fn discard_queued(
+    limit: usize,
+    deadline: Instant,
+    mut receive: impl FnMut() -> io::Result<()>,
+) -> io::Result<QueueState> {
+    for _ in 0..limit {
+        if Instant::now() >= deadline {
+            break;
+        }
+        match receive() {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break Ok(()),
-            Err(error) => break Err(error),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Ok(QueueState::Empty);
+            }
+            Err(error) => return Err(error),
         }
-    };
-    socket.set_nonblocking(false)?;
-    drained
+    }
+    Ok(QueueState::BudgetExhausted)
 }
 
 /// Receive a datagram without letting interrupted reads extend the deadline.
@@ -55,5 +68,33 @@ pub(crate) fn receive_until(
                 ) => {}
             Err(error) => return Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discarding_a_busy_queue_respects_the_attempt_limit_even_when_interrupted() {
+        let mut attempts = 0;
+        let state = discard_queued(8, Instant::now() + Duration::from_secs(3), || {
+            attempts += 1;
+            Err(io::ErrorKind::Interrupted.into())
+        })
+        .unwrap();
+
+        assert_eq!(state, QueueState::BudgetExhausted);
+        assert_eq!(attempts, 8);
+    }
+
+    #[test]
+    fn discarding_stops_at_the_deadline() {
+        let state = discard_queued(8, Instant::now(), || {
+            panic!("the deadline expired before the first receive")
+        })
+        .unwrap();
+
+        assert_eq!(state, QueueState::BudgetExhausted);
     }
 }

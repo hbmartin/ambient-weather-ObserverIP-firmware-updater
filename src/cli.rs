@@ -45,10 +45,11 @@ impl Usage {
                 "  --broadcast IPV4   Search destination (default 255.255.255.255)"
             ),
             Self::Update => concat!(
-                "Send a local firmware image to one ObserverIP module.\n\n",
+                "Trigger an update on a selected ObserverIP module and serve a local firmware image.\n",
+                "The first TFTP read request starts the transfer. Replies must come from that requester's IP.\n\n",
                 "Usage\n  observerip update --host-ip IPV4 --mac MAC [--broadcast IPV4] FIRMWARE\n\n",
                 "  --host-ip IPV4     This computer's IPv4 address on the module's LAN\n",
-                "  --mac MAC          MAC address printed on the module's label\n",
+                "  --mac MAC          MAC address on the label of the module to trigger\n",
                 "  --broadcast IPV4   Search destination (default 255.255.255.255)\n",
                 "  FIRMWARE           Path to the firmware image"
             ),

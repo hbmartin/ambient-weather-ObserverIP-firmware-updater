@@ -11,6 +11,12 @@ const BLOCK_SIZE: usize = 512;
 const HEADER_LEN: usize = 4;
 /// Both vendor apps use 1500 bytes for the initial request. The Mac uses 516 in transfer.
 const PACKET_BUFFER_LEN: usize = 1500;
+/// Check the listener during an ACK wait without changing the retransmit deadline.
+const LISTENER_INTERVAL: Duration = Duration::from_millis(10);
+const LISTENER_BATCH_LIMIT: usize = 8;
+/// The most receive work allowed when switching between listening and sending DATA.
+const QUEUE_CLEAR_LIMIT: usize = 256;
+const QUEUE_CLEAR_TIMEOUT: Duration = Duration::from_millis(10);
 
 const RRQ: [u8; 2] = [0, 1];
 const DATA: [u8; 2] = [0, 3];
@@ -57,8 +63,17 @@ pub(crate) enum Event {
     },
 }
 
+/// The endpoints observed when the final DATA block was acknowledged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TransferCompletion {
+    pub(crate) requester: SocketAddr,
+    pub(crate) acknowledged_by: SocketAddr,
+}
+
 enum SessionEnd {
-    Completed,
+    Completed {
+        acknowledged_by: SocketAddr,
+    },
     Dropped {
         block: u16,
         send_error: Option<String>,
@@ -84,7 +99,7 @@ pub(crate) fn serve(
     firmware: &FirmwareImage,
     timing: Timing,
     on_event: &mut impl FnMut(Event),
-) -> io::Result<()> {
+) -> io::Result<TransferCompletion> {
     let mut buffer = [0; PACKET_BUFFER_LEN];
     loop {
         let (peer, filename) = wait_for_read_request(listener, &mut buffer, timing)?;
@@ -92,13 +107,28 @@ pub(crate) fn serve(
             from: peer,
             filename,
         });
-        // Both vendor apps keep one transfer socket. IP Tools.exe reads and ignores ACKs
-        // that arrive while no session is active (`0x140008320`).
-        udp::drain(transfer, &mut buffer)?;
-        match run_session(transfer, peer, firmware, timing, &mut buffer)? {
-            SessionEnd::Completed => return Ok(()),
+        // IP Tools.exe ignores replies while idle (`0x140008320`). Clear replies already
+        // queued on our reused socket. Replies still in flight can arrive during this session.
+        transfer.set_nonblocking(true)?;
+        let cleared = clear_session_queue("transfer socket", || {
+            transfer.recv_from(&mut buffer).map(|_| ())
+        });
+        let restore_transfer = transfer.set_nonblocking(false);
+        cleared.and(restore_transfer)?;
+
+        listener.set_nonblocking(true)?;
+        let session = run_session(listener, transfer, peer, firmware, timing, &mut buffer);
+        let restore_listener = listener.set_nonblocking(false);
+        let session = session?;
+        restore_listener?;
+        match session {
+            SessionEnd::Completed { acknowledged_by } => {
+                return Ok(TransferCompletion {
+                    requester: peer,
+                    acknowledged_by,
+                });
+            }
             SessionEnd::Dropped { block, send_error } => {
-                drop_session(listener, transfer, peer, &mut buffer)?;
                 on_event(Event::SessionDropped {
                     peer,
                     block,
@@ -109,21 +139,34 @@ pub(crate) fn serve(
     }
 }
 
-/// Abandon a stalled session as IP Tools.exe does (`0x140007940`).
-///
-/// IP Tools.exe reads each read request as it arrives and ignores it while a session is
-/// active (`0x1400095b0`, `0x140007280`). Discard the requests queued during the session
-/// before telling the peer, so only a request sent after the drop starts a new session.
+/// Observe an empty listener queue before resuming service. Notify the peer even if the
+/// backlog prevents resuming. A datagram can arrive between observing empty and notifying.
 fn drop_session(
     listener: &UdpSocket,
-    transfer: &UdpSocket,
-    peer: SocketAddr,
     buffer: &mut [u8],
+    notify_peer: impl FnOnce(),
 ) -> io::Result<()> {
-    udp::drain(listener, buffer)?;
-    // Both vendor apps ignore send failures.
-    let _ = transfer.send_to(DROP_SESSION, peer);
-    Ok(())
+    let cleared = clear_session_queue("listener", || listener.recv_from(buffer).map(|_| ()));
+    notify_peer();
+    cleared
+}
+
+fn clear_session_queue(queue: &str, receive: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let state = udp::discard_queued(
+        QUEUE_CLEAR_LIMIT,
+        Instant::now() + QUEUE_CLEAR_TIMEOUT,
+        receive,
+    )
+    .map_err(|error| {
+        io::Error::new(error.kind(), format!("clearing the TFTP {queue} ({error})"))
+    })?;
+    match state {
+        udp::QueueState::Empty => Ok(()),
+        udp::QueueState::BudgetExhausted => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("The TFTP {queue} backlog did not clear. The update stopped."),
+        )),
+    }
 }
 
 fn wait_for_read_request(
@@ -162,6 +205,7 @@ fn read_request_filename(packet: &[u8]) -> Option<String> {
 }
 
 fn run_session(
+    listener: &UdpSocket,
     socket: &UdpSocket,
     peer: SocketAddr,
     firmware: &FirmwareImage,
@@ -177,13 +221,20 @@ fn run_session(
         data[HEADER_LEN..HEADER_LEN + payload.len()].copy_from_slice(payload);
         let packet = &data[..HEADER_LEN + payload.len()];
         let mut send_error = None;
-        'await_ack: loop {
+        let acknowledged_by = 'await_ack: loop {
             send_data(socket, peer, packet, &mut send_error);
             let deadline = Instant::now() + timing.retransmit_interval;
             let mut resent_early = false;
-            while let Some((size, from)) = udp::receive_until(socket, buffer, deadline)? {
-                match read_reply(&buffer[..size], block) {
-                    Some(Reply::Acknowledged) => break 'await_ack,
+            while Instant::now() < deadline {
+                udp::discard_queued(LISTENER_BATCH_LIMIT, deadline, || {
+                    listener.recv_from(buffer).map(|_| ())
+                })?;
+                let slice_deadline = deadline.min(Instant::now() + LISTENER_INTERVAL);
+                let Some((size, from)) = udp::receive_until(socket, buffer, slice_deadline)? else {
+                    continue;
+                };
+                match read_reply(&buffer[..size], from, peer, block) {
+                    Some(Reply::Acknowledged) => break 'await_ack from,
                     Some(Reply::LaterBlock) if !resent_early && Instant::now() < deadline => {
                         // A later ACK can prompt a resend without extending the deadline.
                         send_data(socket, peer, packet, &mut send_error);
@@ -197,14 +248,18 @@ fn run_session(
             }
             timeouts += 1;
             if timeouts >= timing.timeouts_per_session {
+                drop_session(listener, buffer, || {
+                    // Both vendor apps ignore send failures.
+                    let _ = socket.send_to(DROP_SESSION, peer);
+                })?;
                 return Ok(SessionEnd::Dropped { block, send_error });
             }
-        }
+        };
         if payload.len() < BLOCK_SIZE {
-            break;
+            return Ok(SessionEnd::Completed { acknowledged_by });
         }
     }
-    Ok(SessionEnd::Completed)
+    Err(io::Error::other("firmware exceeds the TFTP block count"))
 }
 
 fn send_data(socket: &UdpSocket, peer: SocketAddr, packet: &[u8], send_error: &mut Option<String>) {
@@ -215,9 +270,12 @@ fn send_data(socket: &UdpSocket, peer: SocketAddr, packet: &[u8], send_error: &m
 
 /// Classify a reply to DATA `block`.
 ///
-/// Both vendor apps accept replies from any source (Mac `0x1000040af`, Windows
-/// `0x140008320`). DATA still goes to the requester, as in IP Tools.exe.
-fn read_reply(packet: &[u8], block: u16) -> Option<Reply> {
+/// Accept replies from the requester IP, including when the reply port changes.
+/// DATA still goes to the original requester endpoint, as in IP Tools.exe.
+fn read_reply(packet: &[u8], from: SocketAddr, requester: SocketAddr, block: u16) -> Option<Reply> {
+    if from.ip() != requester.ip() {
+        return None;
+    }
     match packet {
         [0, 4, high, low, ..] => {
             let acknowledged = u16::from_be_bytes([*high, *low]);
@@ -265,6 +323,12 @@ mod tests {
         socket
     }
 
+    fn active_listener() -> UdpSocket {
+        let listener = loopback_socket();
+        listener.set_nonblocking(true).unwrap();
+        listener
+    }
+
     #[test]
     fn accepts_read_requests_regardless_of_filename_mode_or_options() {
         for (packet, filename) in [
@@ -301,6 +365,40 @@ mod tests {
     }
 
     #[test]
+    fn replies_must_come_from_the_requester_ip() {
+        let requester = SocketAddr::from(([192, 0, 2, 20], 3000));
+        let other_port = SocketAddr::from(([192, 0, 2, 20], 4000));
+        let other_ip = SocketAddr::from(([192, 0, 2, 21], 3000));
+
+        for (packet, reply) in [
+            (&b"\0\x04\0\x01"[..], Reply::Acknowledged),
+            (&b"\0\x04\0\x02"[..], Reply::LaterBlock),
+            (
+                &b"\0\x05\0\x02Access violation\0"[..],
+                Reply::PeerError {
+                    code: 2,
+                    message: "Access violation".into(),
+                },
+            ),
+        ] {
+            assert_eq!(read_reply(packet, other_ip, requester, 1), None);
+            assert_eq!(read_reply(packet, other_port, requester, 1), Some(reply));
+        }
+    }
+
+    #[test]
+    fn a_busy_session_queue_returns_a_backlog_error() {
+        for queue in ["listener", "transfer socket"] {
+            let error = clear_session_queue(queue, || Ok(())).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(
+                error.to_string().contains(&format!("{queue} backlog")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn drop_session_discards_queued_requests_before_telling_the_peer() {
         let (listener, transfer, client) =
             (loopback_socket(), loopback_socket(), loopback_socket());
@@ -310,13 +408,17 @@ mod tests {
             .unwrap();
         // Wait until the request is queued, as one sent during the session would be.
         listener.peek_from(&mut buffer).unwrap();
+        listener.set_nonblocking(true).unwrap();
 
-        drop_session(
-            &listener,
-            &transfer,
-            client.local_addr().unwrap(),
-            &mut buffer,
-        )
+        drop_session(&listener, &mut buffer, || {
+            let error = listener
+                .peek_from(&mut [0; PACKET_BUFFER_LEN])
+                .expect_err("the listener queue must be empty when notifying the peer");
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            transfer
+                .send_to(DROP_SESSION, client.local_addr().unwrap())
+                .unwrap();
+        })
         .unwrap();
 
         let (len, from) = client.recv_from(&mut buffer).unwrap();
@@ -324,11 +426,6 @@ mod tests {
             (&buffer[..len], from),
             (DROP_SESSION, transfer.local_addr().unwrap())
         );
-        listener.set_nonblocking(true).unwrap();
-        let error = listener
-            .recv_from(&mut buffer)
-            .expect_err("the request from the dropped session must not stay queued");
-        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     }
 
     #[test]
@@ -341,6 +438,7 @@ mod tests {
             .unwrap();
 
         let Err(error) = run_session(
+            &active_listener(),
             &transfer,
             peer,
             &image,
@@ -364,6 +462,7 @@ mod tests {
         let peer: SocketAddr = "[::1]:4000".parse().unwrap();
         let image = FirmwareImage::new("test.bin".into(), vec![42]).unwrap();
         let end = run_session(
+            &active_listener(),
             &transfer,
             peer,
             &image,

@@ -71,12 +71,12 @@ fn run(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Error>> 
                 SelectedUpdate::bind(host_ip, asix::UPGRADE_SOURCE_PORT, tftp::LISTEN_PORT)?;
             writeln!(
                 io::stderr(),
-                "Requesting update for {} at {}. Waiting for its TFTP read request on {host_ip}:{}. Press Ctrl-C to stop.",
+                "Requesting update for {} at {}. Waiting for the first TFTP read request on {host_ip}:{}. Press Ctrl-C to stop.",
                 module.mac,
                 module.address,
                 tftp::LISTEN_PORT
             )?;
-            session.transfer(
+            let completion = session.transfer(
                 module,
                 asix::UPGRADE_DESTINATION_PORT,
                 &image,
@@ -86,18 +86,25 @@ fn run(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Error>> 
                     let _ = writeln!(io::stderr(), "{}", describe(&event));
                 },
             )?;
-            writeln!(
-                output,
-                "Transfer complete. The module acknowledged all {} bytes.",
-                image.bytes().len()
-            )?;
-            writeln!(
-                output,
-                "Press the reset button on the module. After it restarts, run observerip discover and check the firmware version in its web interface."
-            )?;
+            report_transfer_completion(output, completion)?;
         }
     }
     Ok(())
+}
+
+fn report_transfer_completion(
+    output: &mut impl Write,
+    completion: tftp::TransferCompletion,
+) -> io::Result<()> {
+    writeln!(
+        output,
+        "Transfer complete for TFTP requester {}. Final acknowledgment from {}.",
+        completion.requester, completion.acknowledged_by
+    )?;
+    writeln!(
+        output,
+        "Confirm the requester is the module you selected before pressing its reset button. After it restarts, run observerip discover and check the firmware version in its web interface."
+    )
 }
 
 fn describe(event: &tftp::Event) -> String {
@@ -118,7 +125,7 @@ fn describe(event: &tftp::Event) -> String {
             block,
             send_error: None,
         } => format!(
-            "No TFTP acknowledgment for block {block} from {peer} before the session dropped. Keep the module powered. Waiting for a new read request (Ctrl-C to stop)."
+            "Dropped the TFTP session with {peer}. No accepted acknowledgment for block {block}. Keep the module powered. Waiting for a new read request (Ctrl-C to stop)."
         ),
     }
 }
@@ -128,6 +135,33 @@ mod tests {
     use std::net::SocketAddr;
 
     use super::*;
+
+    #[test]
+    fn reports_the_requester_and_final_ack_sender_before_conditional_reset_guidance() {
+        let mut output = Vec::new();
+        report_transfer_completion(
+            &mut output,
+            tftp::TransferCompletion {
+                requester: "192.0.2.21:3000".parse().unwrap(),
+                acknowledged_by: "192.0.2.21:4000".parse().unwrap(),
+            },
+        )
+        .unwrap();
+
+        let output = String::from_utf8(output).unwrap();
+        assert!(
+            output.starts_with(
+                "Transfer complete for TFTP requester 192.0.2.21:3000. Final acknowledgment from 192.0.2.21:4000.\n"
+            ),
+            "{output}"
+        );
+        assert!(
+            output.contains(
+                "Confirm the requester is the module you selected before pressing its reset button."
+            ),
+            "{output}"
+        );
+    }
 
     #[test]
     fn reports_the_local_send_failure_with_its_block_and_destination() {
