@@ -50,4 +50,4 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-[Porting notes](PORTING.md) · [ObserverIP UDP protocol reference](docs/ObserverIP-UDP-Reference.md) · [Glossary](GLOSSARY.md)
+[Porting notes](PORTING.md) · [ObserverIP UDP protocol reference](docs/ObserverIP-UDP-Reference.md) · [Firmware simulator](docs/ObserverIP-Simulator.md) · [Glossary](GLOSSARY.md)
