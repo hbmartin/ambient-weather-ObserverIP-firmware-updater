@@ -8,7 +8,6 @@ mod update;
 use std::env;
 use std::error::Error;
 use std::io::{self, Write};
-use std::net::{IpAddr, Ipv4Addr};
 use std::process::ExitCode;
 
 use cli::Command;
@@ -77,7 +76,6 @@ fn run(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Error>> 
                 module.address,
                 tftp::LISTEN_PORT
             )?;
-            let selected = module.address;
             session.transfer(
                 module,
                 asix::UPGRADE_DESTINATION_PORT,
@@ -85,7 +83,7 @@ fn run(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Error>> 
                 tftp::Timing::STANDARD,
                 &mut |event| {
                     // A progress line that fails to print must not interrupt the transfer.
-                    let _ = writeln!(io::stderr(), "{}", describe(&event, selected));
+                    let _ = writeln!(io::stderr(), "{}", describe(&event));
                 },
             )?;
             writeln!(
@@ -102,23 +100,32 @@ fn run(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-fn describe(event: &tftp::Event, selected: Ipv4Addr) -> String {
+fn describe(event: &tftp::Event) -> String {
     match event {
-        tftp::Event::ReadRequest { from, filename } => {
-            let mut line = format!(
-                "Received a read request from {from} for \"{}\".",
-                filename.escape_debug()
-            );
-            if from.ip() != IpAddr::V4(selected) {
-                line.push_str(&format!(" The selected module is at {selected}."));
-            }
-            line
-        }
-        tftp::Event::SessionDropped { block } => format!(
-            "The module stopped acknowledging block {block}. Keep it powered. Waiting for it to request the image again (Ctrl-C to stop)."
+        tftp::Event::ReadRequest { from, filename } => format!(
+            "Received a read request from {from} for \"{}\".",
+            filename.escape_debug()
         ),
-        tftp::Event::PeerError { code, message } => format!(
-            "The module reported TFTP error {code} ({}). Keep it powered. Waiting for a new read request (Ctrl-C to stop).",
+        tftp::Event::SessionDropped {
+            peer,
+            block,
+            send_error: Some(error),
+        } => format!(
+            "Dropped the TFTP session with {peer} at block {block}. A local send failed ({error}). Keep the module powered. Waiting for a new read request (Ctrl-C to stop)."
+        ),
+        tftp::Event::SessionDropped {
+            peer,
+            block,
+            send_error: None,
+        } => format!(
+            "No TFTP acknowledgment for block {block} from {peer} before the session dropped. Keep the module powered. Waiting for a new read request (Ctrl-C to stop)."
+        ),
+        tftp::Event::PeerError {
+            from,
+            code,
+            message,
+        } => format!(
+            "Received TFTP error {code} from {from} ({}). Keep the module powered. Waiting for a new read request (Ctrl-C to stop).",
             message.escape_debug()
         ),
     }
@@ -131,32 +138,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_the_selected_module_only_when_another_address_requests_the_image() {
-        let selected = Ipv4Addr::new(192, 0, 2, 20);
-        let request = |from: SocketAddr| tftp::Event::ReadRequest {
-            from,
-            filename: "WH26x2.bin".into(),
+    fn reports_the_local_send_failure_with_its_block_and_destination() {
+        let event = tftp::Event::SessionDropped {
+            peer: "192.0.2.20:3000".parse().unwrap(),
+            block: 7,
+            send_error: Some("No route to host".into()),
         };
-        assert_eq!(
-            describe(&request("192.0.2.20:3000".parse().unwrap()), selected),
-            "Received a read request from 192.0.2.20:3000 for \"WH26x2.bin\"."
+        let message = describe(&event);
+        assert!(
+            message.contains("with 192.0.2.20:3000 at block 7"),
+            "{message}"
         );
-        assert_eq!(
-            describe(&request("192.0.2.99:3000".parse().unwrap()), selected),
-            "Received a read request from 192.0.2.99:3000 for \"WH26x2.bin\". The selected module is at 192.0.2.20."
+        assert!(
+            message.contains("A local send failed (No route to host)"),
+            "{message}"
         );
     }
 
     #[test]
     fn escapes_peer_supplied_text() {
         let event = tftp::Event::PeerError {
+            from: SocketAddr::from(([192, 0, 2, 20], 3000)),
             code: 1,
             message: "\x1b[2Jgone".into(),
         };
+        let message = describe(&event);
         assert!(
-            describe(&event, Ipv4Addr::LOCALHOST).contains("(\\u{1b}[2Jgone)"),
-            "{}",
-            describe(&event, Ipv4Addr::LOCALHOST)
+            message.contains("from 192.0.2.20:3000 (\\u{1b}[2Jgone)"),
+            "{message}"
         );
     }
 }

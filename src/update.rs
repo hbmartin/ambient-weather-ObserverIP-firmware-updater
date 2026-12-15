@@ -46,7 +46,14 @@ impl SelectedUpdate {
                     ),
                 )
             })?;
-        tftp::serve(&self.listener, &self.transfer, firmware, timing, on_event)
+        tftp::serve(
+            &self.listener,
+            self.transfer,
+            module.address,
+            firmware,
+            timing,
+            on_event,
+        )
     }
 }
 
