@@ -120,14 +120,6 @@ fn describe(event: &tftp::Event) -> String {
         } => format!(
             "No TFTP acknowledgment for block {block} from {peer} before the session dropped. Keep the module powered. Waiting for a new read request (Ctrl-C to stop)."
         ),
-        tftp::Event::PeerError {
-            from,
-            code,
-            message,
-        } => format!(
-            "Received TFTP error {code} from {from} ({}). Keep the module powered. Waiting for a new read request (Ctrl-C to stop).",
-            message.escape_debug()
-        ),
     }
 }
 
@@ -157,14 +149,13 @@ mod tests {
 
     #[test]
     fn escapes_peer_supplied_text() {
-        let event = tftp::Event::PeerError {
+        let event = tftp::Event::ReadRequest {
             from: SocketAddr::from(([192, 0, 2, 20], 3000)),
-            code: 1,
-            message: "\x1b[2Jgone".into(),
+            filename: "\x1b[2Jgone".into(),
         };
         let message = describe(&event);
         assert!(
-            message.contains("from 192.0.2.20:3000 (\\u{1b}[2Jgone)"),
+            message.contains("from 192.0.2.20:3000 for \"\\u{1b}[2Jgone\""),
             "{message}"
         );
     }

@@ -30,7 +30,7 @@ A **Read session** the updater abandons after exhausting its wait for acknowledg
 
 **Peer abort**
 
-A **Read session** ended by a TFTP error from the **ObserverIP module**. The module can request the **Firmware image** again.
+A **Read session** ended by a TFTP error from the **ObserverIP module**. The updater stops serving the **Firmware image**, so the update must be started again.
 
 **Transfer completion**
 
