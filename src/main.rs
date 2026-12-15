@@ -8,6 +8,7 @@ mod update;
 use std::env;
 use std::error::Error;
 use std::io::{self, Write};
+use std::net::{IpAddr, Ipv4Addr};
 use std::process::ExitCode;
 
 use cli::Command;
@@ -71,16 +72,21 @@ fn run(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Error>> 
                 SelectedUpdate::bind(host_ip, asix::UPGRADE_SOURCE_PORT, tftp::LISTEN_PORT)?;
             writeln!(
                 io::stderr(),
-                "Requesting update for {} at {}. Waiting for its TFTP read request on {host_ip}:{}.",
+                "Requesting update for {} at {}. Waiting for its TFTP read request on {host_ip}:{}. Press Ctrl-C to stop.",
                 module.mac,
                 module.address,
                 tftp::LISTEN_PORT
             )?;
+            let selected = module.address;
             session.transfer(
                 module,
                 asix::UPGRADE_DESTINATION_PORT,
                 &image,
                 tftp::Timing::STANDARD,
+                &mut |event| {
+                    // A progress line that fails to print must not interrupt the transfer.
+                    let _ = writeln!(io::stderr(), "{}", describe(&event, selected));
+                },
             )?;
             writeln!(
                 output,
@@ -94,4 +100,63 @@ fn run(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Error>> 
         }
     }
     Ok(())
+}
+
+fn describe(event: &tftp::Event, selected: Ipv4Addr) -> String {
+    match event {
+        tftp::Event::ReadRequest { from, filename } => {
+            let mut line = format!(
+                "Received a read request from {from} for \"{}\".",
+                filename.escape_debug()
+            );
+            if from.ip() != IpAddr::V4(selected) {
+                line.push_str(&format!(" The selected module is at {selected}."));
+            }
+            line
+        }
+        tftp::Event::SessionDropped { block } => format!(
+            "The module stopped acknowledging block {block}. Keep it powered. Waiting for it to request the image again (Ctrl-C to stop)."
+        ),
+        tftp::Event::PeerError { code, message } => format!(
+            "The module reported TFTP error {code} ({}). Keep it powered. Waiting for a new read request (Ctrl-C to stop).",
+            message.escape_debug()
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use super::*;
+
+    #[test]
+    fn names_the_selected_module_only_when_another_address_requests_the_image() {
+        let selected = Ipv4Addr::new(192, 0, 2, 20);
+        let request = |from: SocketAddr| tftp::Event::ReadRequest {
+            from,
+            filename: "WH26x2.bin".into(),
+        };
+        assert_eq!(
+            describe(&request("192.0.2.20:3000".parse().unwrap()), selected),
+            "Received a read request from 192.0.2.20:3000 for \"WH26x2.bin\"."
+        );
+        assert_eq!(
+            describe(&request("192.0.2.99:3000".parse().unwrap()), selected),
+            "Received a read request from 192.0.2.99:3000 for \"WH26x2.bin\". The selected module is at 192.0.2.20."
+        );
+    }
+
+    #[test]
+    fn escapes_peer_supplied_text() {
+        let event = tftp::Event::PeerError {
+            code: 1,
+            message: "\x1b[2Jgone".into(),
+        };
+        assert!(
+            describe(&event, Ipv4Addr::LOCALHOST).contains("(\\u{1b}[2Jgone)"),
+            "{}",
+            describe(&event, Ipv4Addr::LOCALHOST)
+        );
+    }
 }
