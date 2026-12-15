@@ -3,4 +3,8 @@ name = "ambient-weather-observerip-firmware-updater"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "observerip"
+path = "src/main.rs"
+
 [dependencies]
