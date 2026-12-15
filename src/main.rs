@@ -71,7 +71,7 @@ fn run(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Error>> 
                 SelectedUpdate::bind(host_ip, asix::UPGRADE_SOURCE_PORT, tftp::LISTEN_PORT)?;
             writeln!(
                 io::stderr(),
-                "Requesting update for {} at {}. Waiting for its TFTP read request on {host_ip}:{}.",
+                "Requesting update for {} at {}. Waiting for its TFTP read request on {host_ip}:{}. Press Ctrl-C to stop.",
                 module.mac,
                 module.address,
                 tftp::LISTEN_PORT
@@ -81,6 +81,10 @@ fn run(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Error>> 
                 asix::UPGRADE_DESTINATION_PORT,
                 &image,
                 tftp::Timing::STANDARD,
+                &mut |event| {
+                    // A progress line that fails to print must not interrupt the transfer.
+                    let _ = writeln!(io::stderr(), "{}", describe(&event));
+                },
             )?;
             writeln!(
                 output,
@@ -94,4 +98,65 @@ fn run(command: Command, output: &mut impl Write) -> Result<(), Box<dyn Error>> 
         }
     }
     Ok(())
+}
+
+fn describe(event: &tftp::Event) -> String {
+    match event {
+        tftp::Event::ReadRequest { from, filename } => format!(
+            "Received a read request from {from} for \"{}\".",
+            filename.escape_debug()
+        ),
+        tftp::Event::SessionDropped {
+            peer,
+            block,
+            send_error: Some(error),
+        } => format!(
+            "Dropped the TFTP session with {peer} at block {block}. A local send failed ({error}). Keep the module powered. Waiting for a new read request (Ctrl-C to stop)."
+        ),
+        tftp::Event::SessionDropped {
+            peer,
+            block,
+            send_error: None,
+        } => format!(
+            "No TFTP acknowledgment for block {block} from {peer} before the session dropped. Keep the module powered. Waiting for a new read request (Ctrl-C to stop)."
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use super::*;
+
+    #[test]
+    fn reports_the_local_send_failure_with_its_block_and_destination() {
+        let event = tftp::Event::SessionDropped {
+            peer: "192.0.2.20:3000".parse().unwrap(),
+            block: 7,
+            send_error: Some("No route to host".into()),
+        };
+        let message = describe(&event);
+        assert!(
+            message.contains("with 192.0.2.20:3000 at block 7"),
+            "{message}"
+        );
+        assert!(
+            message.contains("A local send failed (No route to host)"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn escapes_peer_supplied_text() {
+        let event = tftp::Event::ReadRequest {
+            from: SocketAddr::from(([192, 0, 2, 20], 3000)),
+            filename: "\x1b[2Jgone".into(),
+        };
+        let message = describe(&event);
+        assert!(
+            message.contains("from 192.0.2.20:3000 for \"\\u{1b}[2Jgone\""),
+            "{message}"
+        );
+    }
 }

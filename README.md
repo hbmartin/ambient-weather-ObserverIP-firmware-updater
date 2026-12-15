@@ -28,13 +28,15 @@ Connect the computer and module by Ethernet to the same local network. Download 
      ./WH26x2_v4.6.2_0xB064B0E2.bin
    ```
 
-3. Keep the module powered until the CLI reports **Transfer complete**. Press the reset button on the back of the module, wait for it to restart, and run `observerip discover` again. Open the discovered address in a browser and check the firmware version displayed by the module. [Ambient Weather update procedure](https://ambientweather.com/faqs/question/view/id/1722/)
+3. Keep the module powered until the CLI reports **Transfer complete**. The CLI waits for the module's TFTP read request. If the module stops acknowledging, the CLI drops that session and waits for a new request, as the Windows IP Tools does. If the module reports a TFTP error, the CLI stops; start the update again. Press Ctrl-C to stop waiting.
+
+4. After **Transfer complete**, press the reset button on the back of the module. Wait for it to restart, run `observerip discover` again, and open the discovered address in a browser. Check the displayed version to verify which firmware is running. [Ambient Weather update procedure](https://ambientweather.com/faqs/question/view/id/1722/)
 
 Use `--broadcast` with either command if the default `255.255.255.255` discovery goes out the wrong interface. For example, use `--broadcast 192.0.2.255` on the `192.0.2.0/24` network. The firmware basename must use printable ASCII and fit in 127 bytes.
 
 Discovery uses UDP 25120 and 25122. An update also uses UDP 25125 and 25124 for the request, UDP 69 for the TFTP listener, and an OS-assigned UDP port for the transfer. Close any other TFTP listener on the chosen host address. If the OS denies binding UDP 69, rerun the update with `sudo "$(command -v observerip)" update ...` and the same arguments.
 
-**Transfer complete** means the module acknowledged the final TFTP block. Checking the displayed version after reset verifies which firmware is running.
+**Transfer complete** means the CLI received the final TFTP acknowledgment.
 
 ## Power-on recovery
 
