@@ -1,0 +1,16 @@
+[package]
+name = "observerip-sim"
+version = "0.1.0"
+edition = "2024"
+description = "Instruction-level simulator for the Ambient Weather ObserverIP (ASIX AX11015) firmware"
+publish = false
+
+[lib]
+name = "observerip_sim"
+path = "src/lib.rs"
+
+[[bin]]
+name = "observerip-sim"
+path = "src/main.rs"
+
+[dependencies]

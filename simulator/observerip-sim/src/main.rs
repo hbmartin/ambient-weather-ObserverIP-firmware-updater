@@ -1,0 +1,269 @@
+//! Command-line entry point for the ObserverIP simulator.
+
+use std::collections::VecDeque;
+use std::env;
+use std::error::Error;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use observerip_sim::board::{Board, SystemClock};
+use observerip_sim::boot::BootRegion;
+use observerip_sim::cpu::Registers;
+use observerip_sim::cpu::{AddressMode, Bus};
+use observerip_sim::disasm;
+use observerip_sim::image::{ENTRY_ADDRESS, FLASH_SIZE, FirmwareImage};
+use observerip_sim::machine::Machine;
+
+const USAGE: &str = "\
+Usage:
+  observerip-sim info <firmware.bin>
+  observerip-sim dis <firmware.bin> <address> [count]
+  observerip-sim run [<firmware.bin>] [--flash-state PATH] [--boot-image PATH]
+                     [--max-instructions N] [--clock-mhz 25|50|100]
+                     [--break ADDR]... [--trace N]
+
+`run` prints the firmware's UART0 console on stdout and diagnostics on stderr.
+Flash starts as the boot region (the built-in shim, or --boot-image) followed
+by the firmware image. --flash-state keeps flash in PATH across runs: when PATH
+exists the run boots from it instead, and the firmware image is left out.
+--break stops before the instruction at ADDR; --trace prints the last N
+instructions with the registers after each when the run stops.";
+
+const DEFAULT_MAX_INSTRUCTIONS: u64 = 100_000_000;
+
+/// The SYSCK_SEL setting `docs/DEVICE.md` reports for the ObserverIP's SoC.
+const DEFAULT_CLOCK: SystemClock = SystemClock::Mhz100;
+
+/// Instructions between console flushes.
+const FLUSH_INTERVAL: u64 = 100_000;
+
+type CliResult = Result<(), Box<dyn Error>>;
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("observerip-sim: {error}");
+            let mut source = error.source();
+            while let Some(cause) = source {
+                eprintln!("  caused by: {cause}");
+                source = cause.source();
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: &[OsString]) -> CliResult {
+    let command = args.first().and_then(|a| a.to_str());
+    let rest = args.get(1..).unwrap_or_default();
+    match command {
+        Some("info") => info(rest),
+        Some("dis") => dis(rest),
+        Some("run") => simulate(rest),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn load(arg: Option<&OsString>) -> Result<FirmwareImage, Box<dyn Error>> {
+    let path = PathBuf::from(arg.ok_or(USAGE)?);
+    FirmwareImage::load(&path).map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
+fn parse_number(text: &OsString) -> Result<u64, Box<dyn Error>> {
+    let text = text
+        .to_str()
+        .ok_or("numbers must be ASCII")?
+        .replace('_', "");
+    let parsed = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => text.parse(),
+    };
+    parsed.map_err(|error| format!("{text}: {error}").into())
+}
+
+fn info(args: &[OsString]) -> CliResult {
+    let image = load(args.first())?;
+    println!("length:      {} bytes", image.bytes().len());
+    println!("CRC-32:      {:08X}", image.crc32());
+    println!("header word: {:#06x}", image.header_word());
+    println!("entry:       {ENTRY_ADDRESS:#08x}");
+    Ok(())
+}
+
+fn dis(args: &[OsString]) -> CliResult {
+    let image = load(args.first())?;
+    let start = parse_number(args.get(1).ok_or(USAGE)?)?;
+    let count = args.get(2).map(parse_number).transpose()?.unwrap_or(32);
+    let flash = image.flash_contents(&BootRegion::Synthetic.bytes());
+    let mut board = Board::new(flash, DEFAULT_CLOCK);
+    let mut pc = u32::try_from(start)?;
+    for _ in 0..count {
+        let instruction = disasm::decode(AddressMode::Flat, pc, |address| board.code_read(address));
+        println!("{instruction}");
+        pc += u32::try_from(instruction.bytes.len())?;
+    }
+    Ok(())
+}
+
+/// Options of the `run` command.
+struct RunOptions {
+    firmware: Option<PathBuf>,
+    boot_image: Option<PathBuf>,
+    flash_state: Option<PathBuf>,
+    max_instructions: u64,
+    clock: SystemClock,
+    breakpoints: Vec<u32>,
+    trace_len: usize,
+}
+
+impl RunOptions {
+    fn parse(args: &[OsString]) -> Result<Self, Box<dyn Error>> {
+        let mut options = Self {
+            firmware: None,
+            boot_image: None,
+            flash_state: None,
+            max_instructions: DEFAULT_MAX_INSTRUCTIONS,
+            clock: DEFAULT_CLOCK,
+            breakpoints: Vec::new(),
+            trace_len: 0,
+        };
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let mut value = || args.next().ok_or(USAGE);
+            match arg.to_str() {
+                Some("--max-instructions") => options.max_instructions = parse_number(value()?)?,
+                Some("--break") => options
+                    .breakpoints
+                    .push(u32::try_from(parse_number(value()?)?)?),
+                Some("--trace") => options.trace_len = usize::try_from(parse_number(value()?)?)?,
+                Some("--boot-image") => options.boot_image = Some(PathBuf::from(value()?)),
+                Some("--flash-state") => options.flash_state = Some(PathBuf::from(value()?)),
+                Some("--clock-mhz") => {
+                    options.clock = match parse_number(value()?)? {
+                        25 => SystemClock::Mhz25,
+                        50 => SystemClock::Mhz50,
+                        100 => SystemClock::Mhz100,
+                        other => {
+                            return Err(format!("no SYSCK_SEL setting gives {other} MHz").into());
+                        }
+                    };
+                }
+                Some(option) if option.starts_with("--") => {
+                    return Err(format!("unknown option {option}\n{USAGE}").into());
+                }
+                _ if options.firmware.is_none() => options.firmware = Some(PathBuf::from(arg)),
+                _ => return Err(format!("unexpected argument {}\n{USAGE}", arg.display()).into()),
+            }
+        }
+        Ok(options)
+    }
+
+    /// The flash contents to boot: the saved flash state if it exists, else the
+    /// boot region followed by the firmware image.
+    fn initial_flash(&self) -> Result<Box<[u8]>, Box<dyn Error>> {
+        if let Some(state) = self.flash_state.as_ref().filter(|path| path.exists()) {
+            if self.firmware.is_some() || self.boot_image.is_some() {
+                return Err(format!(
+                    "{} already holds the whole flash; leave out the firmware image and \
+                     --boot-image, or delete the state file to start from them",
+                    state.display()
+                )
+                .into());
+            }
+            let flash = fs::read(state).map_err(|error| format!("{}: {error}", state.display()))?;
+            if flash.len() != FLASH_SIZE {
+                return Err(format!(
+                    "{} holds {} bytes, not the {FLASH_SIZE} of a flash state",
+                    state.display(),
+                    flash.len()
+                )
+                .into());
+            }
+            return Ok(flash.into_boxed_slice());
+        }
+        let firmware = self.firmware.as_ref().ok_or(USAGE)?;
+        let image = FirmwareImage::load(firmware)
+            .map_err(|error| format!("{}: {error}", firmware.display()))?;
+        let boot = match &self.boot_image {
+            Some(path) => BootRegion::load(path)?,
+            None => BootRegion::Synthetic,
+        };
+        Ok(image.flash_contents(&boot.bytes()))
+    }
+}
+
+/// Writes the flash contents to `path` through a temporary file, so an interrupted
+/// save leaves the previous state intact.
+fn save_flash(path: &Path, flash: &[u8]) -> io::Result<()> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    fs::write(&temporary, flash)?;
+    fs::rename(&temporary, path)
+}
+
+fn simulate(args: &[OsString]) -> CliResult {
+    let options = RunOptions::parse(args)?;
+    let mut machine = Machine::new(Board::new(options.initial_flash()?, options.clock));
+    let mut stdout = io::stdout().lock();
+    let mut outcome = Ok(());
+    let mut trace: VecDeque<(u32, Registers)> = VecDeque::with_capacity(options.trace_len);
+    for executed in 0..options.max_instructions {
+        let pc = machine.cpu().pc();
+        if options.breakpoints.contains(&pc) {
+            eprintln!("breakpoint at {pc:#08x}");
+            break;
+        }
+        outcome = machine.step().map(drop);
+        if let Some(reset) = machine.take_reset() {
+            stdout.write_all(&machine.board_mut().uart0_mut().take_output())?;
+            stdout.flush()?;
+            eprintln!(
+                "observerip-sim: {reset} after {} instructions",
+                machine.cpu().instructions()
+            );
+        }
+        if options.trace_len > 0 {
+            if trace.len() == options.trace_len {
+                trace.pop_front();
+            }
+            trace.push_back((pc, machine.cpu().registers()));
+        }
+        if outcome.is_err() || executed % FLUSH_INTERVAL == 0 {
+            stdout.write_all(&machine.board_mut().uart0_mut().take_output())?;
+            stdout.flush()?;
+            if let Some(path) = &options.flash_state
+                && machine.board_mut().take_flash_modified()
+            {
+                save_flash(path, machine.board().flash())?;
+            }
+        }
+        if outcome.is_err() {
+            break;
+        }
+    }
+    stdout.write_all(&machine.board_mut().uart0_mut().take_output())?;
+    stdout.flush()?;
+    if let Some(path) = &options.flash_state {
+        save_flash(path, machine.board().flash())?;
+    }
+    for (pc, registers) in &trace {
+        let board = machine.board();
+        let instruction = disasm::decode(registers.mode, *pc, |address| {
+            board.peek_code(address).unwrap_or(0xFF)
+        });
+        eprintln!("{instruction:<44} {registers}");
+    }
+    let cpu = machine.cpu();
+    eprintln!(
+        "{} instructions, {} clocks",
+        cpu.instructions(),
+        cpu.clocks()
+    );
+    eprintln!("{}", cpu.registers());
+    outcome.map_err(Into::into)
+}

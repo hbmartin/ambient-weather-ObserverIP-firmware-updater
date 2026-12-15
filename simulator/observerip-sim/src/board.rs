@@ -1,0 +1,698 @@
+//! The AX11015 memory map and SFR space as the CPU core sees them.
+//!
+//! Program memory (datasheet §4.4.2, §4.6.3–4.6.4): the 16 KB program SRAM answers
+//! `0x000000–0x003FFF` and is loaded from the lowest 16 KB of flash by the hardware
+//! boot loader; `0x004000–0x07FFFF` reads the on-chip flash, except that with
+//! CSREPR.FARM set, `0x004000–0x007FFF` reads flash `0x000000–0x003FFF` instead.
+//! Data memory (§4.6.3, Figure 66): 32 KB of on-chip xDATA at `0x0000–0x7FFF`.
+//!
+//! Nothing outside those ranges is modeled. An access there records a [`Fault`] that
+//! the [`Machine`](crate::machine::Machine) reports as a stop, rather than inventing a
+//! value for hardware the ObserverIP board may not have.
+
+use std::fmt;
+
+use crate::cpu::{Bus, Interrupt, InterruptSet, SfrRead, SfrWrite};
+use crate::flash::Flash;
+use crate::image::ERASED;
+use crate::periph::dma_timer::{self, DmaTimer};
+use crate::periph::phy::Phy;
+use crate::periph::timers::{BaudSource, Timers};
+use crate::periph::uart::{Port, SerialPort};
+use crate::periph::watchdog::{self, Watchdog};
+
+/// Size of the on-chip program SRAM that mirrors the lowest 16 KB of flash.
+pub const PROGRAM_SRAM_SIZE: usize = 0x4000;
+
+/// Size of the on-chip xDATA SRAM.
+pub const XRAM_SIZE: usize = 0x8000;
+
+/// Clock speed, software reset and external program memory select register.
+const CSREPR: u8 = 0x8F;
+/// CSREPR.0: software reset.
+const CSREPR_SW_RST: u8 = 0x01;
+/// CSREPR.1: software reboot.
+const CSREPR_SW_RBT: u8 = 0x02;
+/// CSREPR.2: flash address re-mapping of the lowest 16 KB to `0x4000–0x7FFF`.
+const CSREPR_FARM: u8 = 0x04;
+/// CSREPR.2–3: FARM and FAES, the bits software can set and read back.
+const CSREPR_WRITABLE: u8 = 0x0C;
+/// CSREPR.5 (ICD) reads 1: the simulator never loads an I2C configuration EEPROM
+/// during boot, which is what that pin state reports.
+const CSREPR_ICD: u8 = 0x20;
+
+const SCON0: u8 = 0x98;
+const SBUF0: u8 = 0x99;
+const SCON1: u8 = 0xC0;
+const SBUF1: u8 = 0xC1;
+
+/// Extended interrupt flag register (§4.9).
+const EIF: u8 = 0x91;
+/// EIF.INT2F–INT6F, bits 0–4, in vector order from INT2.
+const EIF_FLAGS: [(Interrupt, u8); 5] = [
+    (Interrupt::Int2, 1 << 0),
+    (Interrupt::Int3, 1 << 1),
+    (Interrupt::Int4, 1 << 2),
+    (Interrupt::Int5, 1 << 3),
+    (Interrupt::Int6, 1 << 4),
+];
+const EIF_INT5F: u8 = 1 << 3;
+/// INT5F and INT6F are the EIF bits software can write; hardware clears the
+/// others when the CPU vectors.
+const EIF_WRITABLE: u8 = 0x18;
+
+/// TCON.IE0 and TCON.IE1, the external interrupt flags.
+const TCON_IE0: u8 = 1 << 1;
+const TCON_IE1: u8 = 1 << 3;
+
+/// A reset that restarts the CPU and the peripheral logic (§4.2, Figure 50).
+///
+/// None of them clears memory: the image relies on xDATA surviving a software reset
+/// (it sets `0x44D9` before CSREPR.SW_RST at `0x04F121` and tests it at
+/// `0x03FFA8`). None of them resets the Ethernet PHY or the flash, which Figure 50
+/// resets only from power-on and the reset pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reset {
+    /// CSREPR.SW_RST.
+    Software,
+    /// CSREPR.SW_RBT: also reruns the boot loader's program mirroring (§4.6.1).
+    Reboot,
+    /// A watchdog time-out with WDCON.EWT set (§4.9.3).
+    Watchdog,
+}
+
+impl fmt::Display for Reset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Software => "software reset",
+            Self::Reboot => "software reboot",
+            Self::Watchdog => "watchdog reset",
+        })
+    }
+}
+
+/// The operating system clock that the SYSCK_SEL\[1:0\] pins select (§4.1), as
+/// CSREPR.SCS reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemClock {
+    /// SYSCK_SEL = 00.
+    Mhz25,
+    /// SYSCK_SEL = 01.
+    Mhz50,
+    /// SYSCK_SEL = 11.
+    Mhz100,
+}
+
+impl SystemClock {
+    /// The frequency in hertz.
+    #[must_use]
+    pub fn hz(self) -> u64 {
+        match self {
+            Self::Mhz25 => 25_000_000,
+            Self::Mhz50 => 50_000_000,
+            Self::Mhz100 => 100_000_000,
+        }
+    }
+
+    /// CSREPR.SCS\[7:6\].
+    fn scs(self) -> u8 {
+        match self {
+            Self::Mhz25 => 0b00 << 6,
+            Self::Mhz50 => 0b01 << 6,
+            Self::Mhz100 => 0b11 << 6,
+        }
+    }
+}
+
+const FARM_WINDOW: std::ops::Range<u32> = 0x4000..0x8000;
+
+/// Ethernet PHY command register (§4.16.2).
+const EPCR: u8 = 0xBE;
+/// Ethernet PHY data register (§4.16.2).
+const EPDR: u8 = 0xBF;
+
+/// A bus access outside the modeled hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Fault {
+    /// A code fetch or `MOVC` above on-chip flash, where only optional external
+    /// flash could answer.
+    UnmappedCode {
+        /// Program address.
+        address: u32,
+    },
+    /// A `MOVX` above on-chip xDATA, where only optional external SRAM could answer.
+    UnmappedXdata {
+        /// Data address.
+        address: u32,
+    },
+    /// A `MOVX` write with PCON.PWE set outside on-chip flash: to program SRAM,
+    /// which the datasheet does not describe writing, or past the flash array.
+    ProgramWrite {
+        /// Program address.
+        address: u32,
+        /// Byte written.
+        value: u8,
+    },
+    /// A peripheral operation the simulator does not model yet.
+    Unmodeled {
+        /// The kind of resource, such as "embedded PHY register".
+        what: &'static str,
+        /// Its address within that resource.
+        address: u32,
+    },
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnmappedCode { address } => {
+                write!(f, "program read at unmapped address {address:#08x}")
+            }
+            Self::UnmappedXdata { address } => {
+                write!(f, "xDATA access at unmapped address {address:#08x}")
+            }
+            Self::ProgramWrite { address, value } => {
+                write!(f, "program write of {value:#04x} at {address:#08x}")
+            }
+            Self::Unmodeled { what, address } => {
+                write!(f, "unmodeled {what} {address:#04x}")
+            }
+        }
+    }
+}
+
+/// Which SFRs the firmware has read or written, for finding unmodeled peripherals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SfrUse {
+    read: u128,
+    written: u128,
+}
+
+impl SfrUse {
+    fn bit(address: u8) -> u128 {
+        1 << (address & 0x7F)
+    }
+
+    /// SFR addresses read so far, in ascending order.
+    pub fn read(&self) -> impl Iterator<Item = u8> + '_ {
+        (0x80..=0xFF).filter(|&address| self.read & Self::bit(address) != 0)
+    }
+
+    /// SFR addresses written so far, in ascending order.
+    pub fn written(&self) -> impl Iterator<Item = u8> + '_ {
+        (0x80..=0xFF).filter(|&address| self.written & Self::bit(address) != 0)
+    }
+}
+
+/// Memories and SFRs of the chip, implementing [`Bus`] for the CPU core.
+pub struct Board {
+    flash: Flash,
+    program_sram: Box<[u8]>,
+    xram: Box<[u8]>,
+    sfr: [u8; 128],
+    sfr_use: SfrUse,
+    clock: SystemClock,
+    csrepr: u8,
+    timers: Timers,
+    uart0: SerialPort,
+    uart1: SerialPort,
+    phy: Phy,
+    dma_timer: DmaTimer,
+    watchdog: Watchdog,
+    eif: u8,
+    reset: Option<Reset>,
+    fault: Option<Fault>,
+}
+
+impl fmt::Debug for Board {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Board")
+            .field("clock", &self.clock)
+            .field("csrepr", &format_args!("{:#04x}", self.csrepr()))
+            .field("fault", &self.fault)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Board {
+    /// Creates a board whose flash holds `flash` and whose SYSCK_SEL pins select
+    /// `clock`, then runs the hardware boot loader.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `flash` is not exactly [`FLASH_SIZE`](crate::image::FLASH_SIZE)
+    /// bytes.
+    #[must_use]
+    pub fn new(flash: Box<[u8]>, clock: SystemClock) -> Self {
+        let mut board = Self {
+            flash: Flash::new(flash),
+            program_sram: vec![0; PROGRAM_SRAM_SIZE].into_boxed_slice(),
+            xram: vec![0; XRAM_SIZE].into_boxed_slice(),
+            sfr: [0; 128],
+            sfr_use: SfrUse::default(),
+            clock,
+            csrepr: 0,
+            timers: Timers::new(),
+            uart0: SerialPort::new(Port::Uart0),
+            uart1: SerialPort::new(Port::Uart1),
+            phy: Phy::new(),
+            dma_timer: DmaTimer::new(),
+            watchdog: Watchdog::new(),
+            eif: 0,
+            reset: None,
+            fault: None,
+        };
+        board.boot_load();
+        board
+    }
+
+    /// Copies the lowest 16 KB of flash into program SRAM, as the hardware boot
+    /// loader does after power-on and software reboot (§4.6.1).
+    pub fn boot_load(&mut self) {
+        self.program_sram
+            .copy_from_slice(&self.flash.contents()[..PROGRAM_SRAM_SIZE]);
+    }
+
+    /// The on-chip flash contents.
+    #[must_use]
+    pub fn flash(&self) -> &[u8] {
+        self.flash.contents()
+    }
+
+    /// Reports whether software programmed or erased flash since the last call.
+    pub fn take_flash_modified(&mut self) -> bool {
+        self.flash.take_modified()
+    }
+
+    /// The on-chip xDATA SRAM.
+    #[must_use]
+    pub fn xram(&self) -> &[u8] {
+        &self.xram
+    }
+
+    /// Mutable access to the on-chip xDATA SRAM.
+    pub fn xram_mut(&mut self) -> &mut [u8] {
+        &mut self.xram
+    }
+
+    /// The SFRs the firmware has used so far.
+    #[must_use]
+    pub fn sfr_use(&self) -> SfrUse {
+        self.sfr_use
+    }
+
+    /// The system clock the board runs at.
+    #[must_use]
+    pub fn clock(&self) -> SystemClock {
+        self.clock
+    }
+
+    /// UART0, the console port.
+    pub fn uart0_mut(&mut self) -> &mut SerialPort {
+        &mut self.uart0
+    }
+
+    /// UART1.
+    pub fn uart1_mut(&mut self) -> &mut SerialPort {
+        &mut self.uart1
+    }
+
+    /// Advances the timers and UARTs by `clocks` system clocks.
+    ///
+    /// `ckcon` and `pcon` are the core's CKCON and PCON, which select timer
+    /// dividers and UART baud doubling.
+    pub fn tick(&mut self, clocks: u64, ckcon: u8, pcon: u8) {
+        let overflows = match self.timers.tick(clocks, ckcon) {
+            Ok(overflows) => overflows,
+            Err(fault) => {
+                self.record(fault);
+                return;
+            }
+        };
+        let transmit = self.timers.uart0_transmit_source();
+        let receive = self.timers.uart0_receive_source();
+        self.uart0.tick(clocks, overflows, pcon, transmit, receive);
+        self.uart1.tick(
+            clocks,
+            overflows,
+            pcon,
+            BaudSource::Timer1,
+            BaudSource::Timer1,
+        );
+        if self.dma_timer.tick(clocks, self.clock) {
+            self.eif |= EIF_INT5F;
+        }
+        if self.watchdog.tick(clocks, ckcon) {
+            self.reset.get_or_insert(Reset::Watchdog);
+        }
+    }
+
+    /// Removes and returns a reset that software or the watchdog requested, which
+    /// the [`Machine`](crate::machine::Machine) applies with [`Board::reset`].
+    pub fn take_reset(&mut self) -> Option<Reset> {
+        self.reset.take()
+    }
+
+    /// Returns the peripheral logic to its reset state, keeping memory, flash, the
+    /// PHY and the bytes the host has not exchanged with the UARTs.
+    pub fn reset(&mut self, kind: Reset) {
+        self.timers = Timers::new();
+        self.uart0.reset();
+        self.uart1.reset();
+        self.dma_timer = DmaTimer::new();
+        self.watchdog.reset(kind == Reset::Watchdog);
+        self.eif = 0;
+        self.csrepr = 0;
+        self.sfr = [0; 128];
+        if kind == Reset::Reboot {
+            self.boot_load();
+        }
+    }
+
+    /// The embedded Ethernet PHY.
+    #[must_use]
+    pub fn phy(&self) -> &Phy {
+        &self.phy
+    }
+
+    /// Removes and returns the first fault since the last call.
+    pub fn take_fault(&mut self) -> Option<Fault> {
+        self.fault.take()
+    }
+
+    fn record(&mut self, fault: Fault) {
+        self.fault.get_or_insert(fault);
+    }
+
+    fn sfr_value(&self, address: u8) -> u8 {
+        self.sfr[usize::from(address & 0x7F)]
+    }
+
+    /// Reads program memory as the CPU would, without side effects; `None` above
+    /// on-chip flash.
+    #[must_use]
+    pub fn peek_code(&self, address: u32) -> Option<u8> {
+        let index = usize::try_from(address).ok()?;
+        if index < PROGRAM_SRAM_SIZE {
+            return Some(self.program_sram[index]);
+        }
+        self.flash.read(self.flash_address(address))
+    }
+
+    /// The flash address that a program address at or above program SRAM selects.
+    fn flash_address(&self, address: u32) -> u32 {
+        if self.farm() && FARM_WINDOW.contains(&address) {
+            address - FARM_WINDOW.start
+        } else {
+            address
+        }
+    }
+
+    fn farm(&self) -> bool {
+        self.csrepr & CSREPR_FARM != 0
+    }
+
+    /// CSREPR with its read-only pin bits; PMS (bit 4) reads 0 because the
+    /// ObserverIP has no memory outside the chip (`docs/DEVICE.md`).
+    fn csrepr(&self) -> u8 {
+        self.clock.scs() | CSREPR_ICD | self.csrepr
+    }
+}
+
+impl Bus for Board {
+    fn code_read(&mut self, address: u32) -> u8 {
+        self.peek_code(address).unwrap_or_else(|| {
+            self.record(Fault::UnmappedCode { address });
+            ERASED
+        })
+    }
+
+    fn code_write(&mut self, address: u32, value: u8) {
+        let below_flash = usize::try_from(address).is_ok_and(|index| index < PROGRAM_SRAM_SIZE);
+        let result = if below_flash {
+            Err(Fault::ProgramWrite { address, value })
+        } else {
+            self.flash.write(self.flash_address(address), value)
+        };
+        if let Err(fault) = result {
+            self.record(fault);
+        }
+    }
+
+    fn xdata_read(&mut self, address: u32) -> u8 {
+        let index = usize::try_from(address).unwrap_or(usize::MAX);
+        if let Some(&byte) = self.xram.get(index) {
+            byte
+        } else {
+            self.record(Fault::UnmappedXdata { address });
+            ERASED
+        }
+    }
+
+    fn xdata_write(&mut self, address: u32, value: u8) {
+        let index = usize::try_from(address).unwrap_or(usize::MAX);
+        if let Some(byte) = self.xram.get_mut(index) {
+            *byte = value;
+        } else {
+            self.record(Fault::UnmappedXdata { address });
+        }
+    }
+
+    fn sfr_read(&mut self, address: u8, _kind: SfrRead) -> u8 {
+        self.sfr_use.read |= SfrUse::bit(address);
+        if let Some(value) = self.timers.read(address) {
+            return value;
+        }
+        match address {
+            CSREPR => self.csrepr(),
+            SCON0 => self.uart0.scon(),
+            SBUF0 => self.uart0.sbuf(),
+            SCON1 => self.uart1.scon(),
+            SBUF1 => self.uart1.sbuf(),
+            EPCR => self.phy.read_command(),
+            EPDR => self.phy.read_data(),
+            EIF => self.eif,
+            watchdog::WDCON => self.watchdog.wdcon(),
+            dma_timer::DDR => self.dma_timer.read_data(),
+            dma_timer::SDSTSR => self.dma_timer.read_status(),
+            dma_timer::DCIR => {
+                self.record(Fault::Unmodeled {
+                    what: "read of write-only DCIR",
+                    address: u32::from(address),
+                });
+                0
+            }
+            _ => self.sfr_value(address),
+        }
+    }
+
+    fn sfr_write(&mut self, address: u8, value: u8, access: SfrWrite) {
+        self.sfr_use.written |= SfrUse::bit(address);
+        if self.timers.write(address, value) {
+            return;
+        }
+        match address {
+            CSREPR => {
+                if value & CSREPR_SW_RBT != 0 {
+                    self.reset.get_or_insert(Reset::Reboot);
+                } else if value & CSREPR_SW_RST != 0 {
+                    self.reset.get_or_insert(Reset::Software);
+                }
+                self.csrepr = value & CSREPR_WRITABLE;
+            }
+            watchdog::WDCON => self.watchdog.set_wdcon(value, access),
+            SCON0 => self.uart0.set_scon(value),
+            SBUF0 => self.uart0.set_sbuf(value),
+            SCON1 => self.uart1.set_scon(value),
+            SBUF1 => self.uart1.set_sbuf(value),
+            EPCR => {
+                if let Err(fault) = self.phy.write_command(value) {
+                    self.record(fault);
+                }
+            }
+            EPDR => self.phy.write_data(value),
+            EIF => self.eif = (self.eif & !EIF_WRITABLE) | (value & EIF_WRITABLE),
+            dma_timer::DDR => self.dma_timer.write_data(value),
+            dma_timer::DCIR => {
+                if let Err(fault) = self.dma_timer.write_command(value) {
+                    self.record(fault);
+                }
+            }
+            dma_timer::SDSTSR => self.record(Fault::Unmodeled {
+                what: "write to clear-on-read SDSTSR",
+                address: u32::from(value),
+            }),
+            _ => self.sfr[usize::from(address & 0x7F)] = value,
+        }
+    }
+
+    fn interrupt_requests(&mut self) -> InterruptSet {
+        let tcon = self.timers.tcon();
+        let mut requests = InterruptSet::EMPTY;
+        let sources = [
+            (Interrupt::Int0, tcon & TCON_IE0 != 0),
+            (Interrupt::Timer0, self.timers.timer0_flag()),
+            (Interrupt::Int1, tcon & TCON_IE1 != 0),
+            (Interrupt::Timer1, self.timers.timer1_flag()),
+            (Interrupt::Uart0, self.uart0.interrupt_pending()),
+            (Interrupt::Timer2, self.timers.timer2_flag()),
+            (Interrupt::Uart1, self.uart1.interrupt_pending()),
+        ];
+        for (source, pending) in sources {
+            if pending {
+                requests.insert(source);
+            }
+        }
+        for (source, flag) in EIF_FLAGS {
+            if self.eif & flag != 0 {
+                requests.insert(source);
+            }
+        }
+        if self.watchdog.interrupt_pending() {
+            requests.insert(Interrupt::Watchdog);
+        }
+        requests
+    }
+
+    /// Clears the flags that Table 18 says hardware clears on vectoring.
+    fn interrupt_taken(&mut self, source: Interrupt) {
+        match source {
+            Interrupt::Int0 => self.timers.set_tcon(self.timers.tcon() & !TCON_IE0),
+            Interrupt::Timer0 => self.timers.acknowledge_timer0(),
+            Interrupt::Int1 => self.timers.set_tcon(self.timers.tcon() & !TCON_IE1),
+            Interrupt::Timer1 => self.timers.acknowledge_timer1(),
+            Interrupt::Int2 | Interrupt::Int3 | Interrupt::Int4 => {
+                let flag = EIF_FLAGS
+                    .iter()
+                    .find(|&&(flagged, _)| flagged == source)
+                    .map_or(0, |&(_, flag)| flag);
+                self.eif &= !flag;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn board() -> Board {
+        let mut flash = vec![ERASED; crate::image::FLASH_SIZE].into_boxed_slice();
+        flash[0x0010] = 0x10;
+        flash[0x4010] = 0x40;
+        flash[0x7_FFFF] = 0x7F;
+        Board::new(flash, SystemClock::Mhz100)
+    }
+
+    #[test]
+    fn program_sram_mirrors_the_boot_sector_at_load_time() {
+        let mut board = board();
+        // Program flash 0x0010 to 0x00 through the FARM window (§4.6.4, case 2).
+        board.sfr_write(CSREPR, CSREPR_FARM, SfrWrite::Normal);
+        for (address, value) in [
+            (0x4555, 0xAA),
+            (0x42AA, 0x55),
+            (0x4555, 0xA0),
+            (0x4010, 0x00),
+        ] {
+            board.code_write(address, value);
+        }
+        board.sfr_write(CSREPR, 0, SfrWrite::Normal);
+        assert_eq!(board.take_fault(), None);
+        assert!(board.take_flash_modified());
+        assert_eq!(board.flash()[0x0010], 0x00);
+        assert_eq!(
+            board.code_read(0x0010),
+            0x10,
+            "fetches come from program SRAM"
+        );
+        board.boot_load();
+        assert_eq!(board.code_read(0x0010), 0x00);
+    }
+
+    #[test]
+    fn only_a_reboot_reloads_program_sram() {
+        let mut board = board();
+        board.sfr_write(CSREPR, CSREPR_FARM, SfrWrite::Normal);
+        for (address, value) in [
+            (0x4555, 0xAA),
+            (0x42AA, 0x55),
+            (0x4555, 0xA0),
+            (0x4010, 0x00),
+        ] {
+            board.code_write(address, value);
+        }
+        board.xram_mut()[0x44D9] = 0x01;
+        board.sfr_write(CSREPR, CSREPR_SW_RST, SfrWrite::Normal);
+        let kind = board.take_reset().expect("SW_RST requests a reset");
+        assert_eq!(kind, Reset::Software);
+        board.reset(kind);
+        assert_eq!(board.code_read(0x0010), 0x10, "program SRAM kept");
+        assert_eq!(board.csrepr() & CSREPR_FARM, 0, "FARM cleared");
+        assert_eq!(board.xram()[0x44D9], 0x01, "xDATA kept");
+
+        board.sfr_write(CSREPR, CSREPR_SW_RBT, SfrWrite::Normal);
+        let kind = board.take_reset().expect("SW_RBT requests a reset");
+        assert_eq!(kind, Reset::Reboot);
+        board.reset(kind);
+        assert_eq!(board.code_read(0x0010), 0x00, "program SRAM reloaded");
+        assert_eq!(board.xram()[0x44D9], 0x01, "xDATA kept");
+    }
+
+    #[test]
+    fn program_writes_below_flash_fault() {
+        let mut board = board();
+        board.code_write(0x0010, 0x00);
+        assert_eq!(
+            board.take_fault(),
+            Some(Fault::ProgramWrite {
+                address: 0x0010,
+                value: 0x00
+            })
+        );
+    }
+
+    #[test]
+    fn farm_remaps_the_second_16_kb_to_the_boot_sector() {
+        let mut board = board();
+        assert_eq!(board.code_read(0x4010), 0x40);
+        board.sfr_write(CSREPR, CSREPR_FARM, SfrWrite::Normal);
+        assert_eq!(board.code_read(0x4010), 0x10);
+        assert_eq!(board.code_read(0x0010), 0x10, "program SRAM is unaffected");
+        assert_eq!(
+            board.code_read(0x7_FFFF),
+            0x7F,
+            "flash above 32 KB is unaffected"
+        );
+    }
+
+    #[test]
+    fn accesses_outside_on_chip_memory_fault() {
+        let mut board = board();
+        assert_eq!(board.code_read(0x08_0000), ERASED);
+        assert_eq!(
+            board.take_fault(),
+            Some(Fault::UnmappedCode { address: 0x08_0000 })
+        );
+        board.xdata_write(0x7FFF, 1);
+        assert_eq!(board.take_fault(), None);
+        board.xdata_write(0x8000, 1);
+        assert_eq!(
+            board.take_fault(),
+            Some(Fault::UnmappedXdata { address: 0x8000 })
+        );
+    }
+
+    #[test]
+    fn sfr_use_lists_touched_registers() {
+        let mut board = board();
+        board.sfr_read(0x99, SfrRead::Value);
+        board.sfr_write(0x8F, 0, SfrWrite::Normal);
+        board.sfr_write(0xEB, 0, SfrWrite::Normal);
+        let used = board.sfr_use();
+        assert_eq!(used.read().collect::<Vec<_>>(), [0x99]);
+        assert_eq!(used.written().collect::<Vec<_>>(), [0x8F, 0xEB]);
+    }
+}

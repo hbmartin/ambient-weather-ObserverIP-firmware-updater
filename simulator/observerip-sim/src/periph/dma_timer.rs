@@ -1,0 +1,285 @@
+//! The software DMA and millisecond timer register block (datasheet §4.7.3,
+//! §4.11.4).
+//!
+//! Software reaches the registers of Table 17 indirectly: it writes a register's
+//! bytes to DDR, LSB first, and then the register's index to DCIR. To read a
+//! register, it writes the index to DCIR and then reads DDR, LSB first. SDSTSR
+//! reports completion: STT when the millisecond timer reaches its timeout and SDC
+//! when a software DMA transfer ends. Both bits clear when read. Either event raises
+//! INT5 when its enable bit is set.
+//!
+//! The millisecond timer counts 1 ms pulses, which come from dividing the system
+//! clock by 25,000, 50,000 or 100,000 for SYSCK_SEL 25, 50 or 100 MHz (Table 27).
+//! When the count reaches MS_TMR, the timer restarts from 0.
+//!
+//! The 4.6.2 image only programs MSTR, so the model does not run software DMA
+//! transfers. Setting SDCSR.GO stops the machine instead.
+
+use crate::board::{Fault, SystemClock};
+
+/// DMA command index register.
+pub const DCIR: u8 = 0x9B;
+/// DMA data register.
+pub const DDR: u8 = 0x9C;
+/// Software DMA and millisecond timer status register.
+pub const SDSTSR: u8 = 0x94;
+
+/// SDSTSR.SDC: a software DMA transfer completed.
+pub const SDSTSR_SDC: u8 = 1 << 0;
+/// SDSTSR.STT: the millisecond timer reached its timeout.
+pub const SDSTSR_STT: u8 = 1 << 1;
+
+/// DCIR value that aborts a command.
+const ABORT: u8 = 0xFF;
+
+/// The registers of Table 17, by index and width in bytes.
+const REGISTERS: [(u8, usize); 5] = [
+    (SDCSR, 1),
+    (0x02, 3), // SDSSAR
+    (0x06, 3), // SDTSAR
+    (0x0A, 2), // SDBCR
+    (MSTR, 2),
+];
+
+const SDCSR: u8 = 0x00;
+const SDCSR_GO: u8 = 1 << 0;
+const MSTR: u8 = 0x0C;
+
+/// MSTR.MS_TMR, the timeout in milliseconds.
+const MSTR_TIMEOUT: u16 = 0x03FF;
+/// MSTR.ST_TMR: the timer counts.
+const MSTR_START: u16 = 1 << 12;
+/// MSTR.RS_TMR: writing 1 resets the count, and the bit then reads 0.
+const MSTR_RESET: u16 = 1 << 13;
+/// MSTR.EI_STT: a timeout raises INT5.
+const MSTR_INTERRUPT: u16 = 1 << 15;
+/// MSTR after reset.
+const MSTR_RESET_VALUE: u16 = 0x0001;
+
+/// The register block, the millisecond timer and the status they report.
+#[derive(Debug, Clone)]
+pub struct DmaTimer {
+    /// Register bytes by index, LSB of each register first.
+    file: [u8; 16],
+    /// Bytes written to DDR since the last DCIR write.
+    pending: Vec<u8>,
+    /// Next register byte a DDR read returns.
+    cursor: usize,
+    status: u8,
+    /// Clocks since the last 1 ms pulse.
+    clocks: u64,
+    /// Pulses since the timer last restarted.
+    elapsed_ms: u16,
+}
+
+impl Default for DmaTimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DmaTimer {
+    /// The block after reset.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut file = [0; 16];
+        file[usize::from(MSTR)..usize::from(MSTR) + 2]
+            .copy_from_slice(&MSTR_RESET_VALUE.to_le_bytes());
+        Self {
+            file,
+            pending: Vec::new(),
+            cursor: 0,
+            status: 0,
+            clocks: 0,
+            elapsed_ms: 0,
+        }
+    }
+
+    /// Reads DDR: the next byte of the register DCIR selected.
+    pub fn read_data(&mut self) -> u8 {
+        let byte = self.file.get(self.cursor).copied().unwrap_or(0);
+        self.cursor += 1;
+        byte
+    }
+
+    /// Writes DDR: one more byte, LSB first, for the next DCIR write.
+    pub fn write_data(&mut self, value: u8) {
+        self.pending.push(value);
+    }
+
+    /// Reads SDSTSR, which clears it.
+    pub fn read_status(&mut self) -> u8 {
+        std::mem::take(&mut self.status)
+    }
+
+    /// Writes DCIR: stores the bytes written to DDR in the register at `index`, if
+    /// there are any, and selects it for DDR reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Fault::Unmodeled`] for an index that is not in Table 17, for more
+    /// DDR bytes than the register holds, for an MSTR timeout of 0, and for starting
+    /// a software DMA transfer.
+    pub fn write_command(&mut self, index: u8) -> Result<(), Fault> {
+        let pending = std::mem::take(&mut self.pending);
+        if index == ABORT {
+            return Ok(());
+        }
+        let width = REGISTERS
+            .iter()
+            .find(|&&(start, _)| start == index)
+            .map(|&(_, width)| width)
+            .ok_or(Fault::Unmodeled {
+                what: "software DMA and millisecond timer register",
+                address: u32::from(index),
+            })?;
+        if pending.len() > width {
+            return Err(Fault::Unmodeled {
+                what: "DDR bytes beyond the register",
+                address: u32::from(index),
+            });
+        }
+        let start = usize::from(index);
+        self.cursor = start;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        self.file[start..start + pending.len()].copy_from_slice(&pending);
+        match index {
+            SDCSR if self.file[start] & SDCSR_GO != 0 => Err(Fault::Unmodeled {
+                what: "software DMA transfer",
+                address: u32::from(index),
+            }),
+            MSTR => self.write_mstr(),
+            _ => Ok(()),
+        }
+    }
+
+    fn mstr(&self) -> u16 {
+        let start = usize::from(MSTR);
+        u16::from_le_bytes([self.file[start], self.file[start + 1]])
+    }
+
+    fn write_mstr(&mut self) -> Result<(), Fault> {
+        let mut mstr = self.mstr();
+        if mstr & MSTR_RESET != 0 {
+            self.clocks = 0;
+            self.elapsed_ms = 0;
+            mstr &= !MSTR_RESET;
+            let start = usize::from(MSTR);
+            self.file[start..start + 2].copy_from_slice(&mstr.to_le_bytes());
+        }
+        if mstr & MSTR_START != 0 && mstr & MSTR_TIMEOUT == 0 {
+            // The datasheet gives 1–1024 ms but not what a timeout of 0 does.
+            return Err(Fault::Unmodeled {
+                what: "millisecond timer timeout of 0",
+                address: u32::from(MSTR),
+            });
+        }
+        Ok(())
+    }
+
+    /// Advances the millisecond timer by `clocks` system clocks. Returns whether
+    /// INT5 is raised.
+    pub fn tick(&mut self, clocks: u64, clock: SystemClock) -> bool {
+        let mstr = self.mstr();
+        if mstr & MSTR_START == 0 {
+            return false;
+        }
+        let pulse = clock.hz() / 1000;
+        let timeout = mstr & MSTR_TIMEOUT;
+        self.clocks += clocks;
+        let mut interrupt = false;
+        while self.clocks >= pulse {
+            self.clocks -= pulse;
+            self.elapsed_ms += 1;
+            if self.elapsed_ms >= timeout {
+                self.elapsed_ms = 0;
+                self.status |= SDSTSR_STT;
+                interrupt |= mstr & MSTR_INTERRUPT != 0;
+            }
+        }
+        interrupt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn program_mstr(block: &mut DmaTimer, value: u16) -> Result<(), Fault> {
+        for byte in value.to_le_bytes() {
+            block.write_data(byte);
+        }
+        block.write_command(MSTR)
+    }
+
+    #[test]
+    fn registers_round_trip_lsb_first() {
+        let mut block = DmaTimer::new();
+        block.write_command(MSTR).expect("select");
+        assert_eq!([block.read_data(), block.read_data()], [0x01, 0x00]);
+        for byte in [0x11, 0x22, 0x33] {
+            block.write_data(byte);
+        }
+        block.write_command(0x06).expect("SDTSAR");
+        block.write_command(0x06).expect("select");
+        assert_eq!(
+            [block.read_data(), block.read_data(), block.read_data()],
+            [0x11, 0x22, 0x33]
+        );
+    }
+
+    #[test]
+    fn timer_times_out_every_period_and_raises_int5() {
+        let mut block = DmaTimer::new();
+        program_mstr(&mut block, 0x900A).expect("10 ms, interrupt, start");
+        let per_ms = SystemClock::Mhz50.hz() / 1000;
+        assert!(!block.tick(9 * per_ms, SystemClock::Mhz50));
+        assert_eq!(block.read_status(), 0);
+        assert!(block.tick(per_ms, SystemClock::Mhz50));
+        assert_eq!(block.read_status(), SDSTSR_STT);
+        assert_eq!(block.read_status(), 0, "cleared by the read");
+        assert!(
+            block.tick(10 * per_ms, SystemClock::Mhz50),
+            "restarts from 0"
+        );
+    }
+
+    #[test]
+    fn timer_without_interrupt_only_sets_status() {
+        let mut block = DmaTimer::new();
+        program_mstr(&mut block, 0x1001).expect("1 ms, start");
+        assert!(!block.tick(SystemClock::Mhz25.hz() / 1000, SystemClock::Mhz25));
+        assert_eq!(block.read_status(), SDSTSR_STT);
+    }
+
+    #[test]
+    fn reset_bit_restarts_the_count_and_self_clears() {
+        let mut block = DmaTimer::new();
+        program_mstr(&mut block, 0x9002).expect("2 ms");
+        let per_ms = SystemClock::Mhz100.hz() / 1000;
+        assert!(!block.tick(per_ms, SystemClock::Mhz100));
+        program_mstr(&mut block, 0xB002).expect("reset");
+        assert!(!block.tick(per_ms, SystemClock::Mhz100), "count restarted");
+        assert!(block.tick(per_ms, SystemClock::Mhz100));
+        block.write_command(MSTR).expect("select");
+        assert_eq!([block.read_data(), block.read_data()], [0x02, 0x90]);
+    }
+
+    #[test]
+    fn unmodeled_uses_fault() {
+        let mut block = DmaTimer::new();
+        assert!(program_mstr(&mut block, 0x1000).is_err(), "timeout 0");
+        assert!(block.write_command(0x01).is_err(), "not a register");
+        block.write_data(SDCSR_GO);
+        assert!(block.write_command(SDCSR).is_err(), "software DMA");
+        for byte in [1, 2, 3] {
+            block.write_data(byte);
+        }
+        assert!(block.write_command(MSTR).is_err(), "too many bytes");
+        block.write_data(1);
+        assert_eq!(block.write_command(ABORT), Ok(()));
+        assert_eq!(block.write_command(SDCSR), Ok(()), "abort dropped the byte");
+    }
+}

@@ -25,14 +25,14 @@ The debugger rejected a larger ROM decoder and clamped direct PC assignments abo
 
 ## Reproduce offline
 
-The probe uses the locally installed `ucsim_51` and `sdobjcopy` from SDCC, Python 3, `rg`, `shasum`, and GNU `timeout` (named `gtimeout` in Homebrew). Supply a local copy of the original vendor image. It uses a fixed simulator seed, standard input for debugger commands, and local UART output files. [Probe script](../tools/observerip-ucsim/run-probe.sh)
+The probe uses the locally installed `ucsim_51` and `sdobjcopy` from SDCC, Python 3, `rg`, `shasum`, and GNU `timeout` (named `gtimeout` in Homebrew). Supply a local copy of the original vendor image. It uses a fixed simulator seed, standard input for debugger commands, and local UART output files. [Probe script](../simulator/observerip-ucsim/run-probe.sh)
 
 ~~~sh
-sh tools/observerip-ucsim/run-probe.sh /path/to/WH26x2_v4.6.2_0xB064B0E2.bin
+sh simulator/observerip-ucsim/run-probe.sh /path/to/WH26x2_v4.6.2_0xB064B0E2.bin
 ~~~
 
 The script writes verified HEX images and raw logs under the ignored `target/observerip-ucsim/` directory. Useful outputs include `preflight.log` for the ROM limit, `rom-verify.log` for the byte check, `ram-sentinels.log` for the memory test, and `handoff.log` and `handoff-repeat.log` for the two runs. The UART files were empty in these runs.
 
 The helper emits Intel HEX type 04 extended linear address records. The tested `sdobjcopy` produced type 02 segment records when converting directly from binary. µCsim reported those records as unknown and loaded incorrect bytes at the entry point. The probe verifies the replacement encoding by round-tripping both images and checking the simulator's loaded ROM.
 
-A full-image run requires a local µCsim build that can load and fetch ROM through `0x06162E`. The next checkpoints are the application entry at `0x02D8EC`, network initialization at `0x03FA7B`, and HTTP initialization at `0x044F37`. [Application startup analysis](ObserverIP-HTTP-Server-v4.6.2.md#2-startup-and-connection-lifecycle)
+µCsim counts the breakpoint hit as an instruction, so the startup itself is 169,357 instructions. The [ObserverIP simulator](ObserverIP-Simulator.md) matches µCsim register for register through this handoff and continues into the main program. A full-image run in µCsim would require a local build that can load and fetch ROM through `0x06162E`. The next checkpoints are the application entry at `0x02D8EC`, network initialization at `0x03FA7B`, and HTTP initialization at `0x044F37`. [Application startup analysis](ObserverIP-HTTP-Server-v4.6.2.md#2-startup-and-connection-lifecycle)
