@@ -1,0 +1,11 @@
+set error invalid_address on
+set error unknown_code on
+pc 0x601f
+break 0x009a7d
+step 250000
+state
+dump /h iram 0x00 0x0f
+dump /h iram 0x70 0x7f
+dump /h xram 0x0000 0x000f
+dump /h xram 0x7ff0 0x7fff
+quit
