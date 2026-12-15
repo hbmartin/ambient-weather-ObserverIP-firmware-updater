@@ -1,6 +1,7 @@
 use std::net::{SocketAddr, SocketAddrV4};
+use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::*;
 use crate::asix;
@@ -8,6 +9,7 @@ use crate::asix;
 const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const DEVICE_MAC: &str = "00:0E:C6:10:20:30";
 const READ_REQUEST: &[u8] = b"\0\x01device-request.bin\0octet\0";
+const DROP_SESSION: &[u8] = b"\0\x05\0\0Drop session";
 
 fn loopback_socket() -> UdpSocket {
     let socket = UdpSocket::bind((HOST, 0)).expect("binding the loopback simulator");
@@ -34,11 +36,55 @@ fn receive(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
     (packet[..len].to_vec(), peer)
 }
 
+fn assert_silent(socket: &UdpSocket) {
+    socket
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut packet = [0; 1024];
+    let error = socket
+        .recv_from(&mut packet)
+        .expect_err("the server must not answer this socket");
+    assert!(
+        matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ),
+        "{error}"
+    );
+}
+
 fn acknowledge(socket: &UdpSocket, peer: SocketAddr, block: u16) {
     let [high, low] = block.to_be_bytes();
     socket
         .send_to(&[0, 4, high, low], peer)
         .expect("acknowledging TFTP data");
+}
+
+fn data_packet(block: u16, payload: &[u8]) -> Vec<u8> {
+    let mut packet = vec![0, 3];
+    packet.extend_from_slice(&block.to_be_bytes());
+    packet.extend_from_slice(payload);
+    packet
+}
+
+fn timing(retransmit_interval: Duration) -> Timing {
+    Timing {
+        request_timeout: Some(Duration::from_secs(3)),
+        retransmit_interval,
+        ..Timing::STANDARD
+    }
+}
+
+fn image(len: usize) -> FirmwareImage {
+    let bytes = (0..len).map(|index| (index % 251) as u8).collect();
+    FirmwareImage::new("test.bin".into(), bytes).unwrap()
+}
+
+fn read_request_from(from: SocketAddr, filename: &str) -> Event {
+    Event::ReadRequest {
+        from,
+        filename: filename.into(),
+    }
 }
 
 #[test]
@@ -60,8 +106,9 @@ fn discovers_one_mac_and_transfers_a_full_image_after_an_immediate_rrq() {
             .collect(),
     )
     .unwrap();
+    let mut events = Vec::new();
 
-    thread::scope(|scope| {
+    let (received, client_address) = thread::scope(|scope| {
         let peer = scope.spawn(|| {
             let client = loopback_socket();
             for _ in 0..3 {
@@ -91,7 +138,7 @@ fn discovers_one_mac_and_transfers_a_full_image_after_an_immediate_rrq() {
                 received.extend_from_slice(&packet[4..]);
                 acknowledge(&client, peer, block);
             }
-            received
+            (received, client.local_addr().unwrap())
         });
 
         let devices = asix::discover_on(
@@ -109,118 +156,349 @@ fn discovers_one_mac_and_transfers_a_full_image_after_an_immediate_rrq() {
         assert_eq!(module.display_name(), "ObserverIP-Test");
         assert_eq!(module.address, HOST);
         session
-            .transfer(module, control_port, &image, Timing::STANDARD)
+            .transfer(
+                module,
+                control_port,
+                &image,
+                timing(Duration::from_secs(2)),
+                &mut |event| events.push(event),
+            )
             .unwrap();
-        assert_eq!(peer.join().unwrap(), image.bytes());
+        peer.join().unwrap()
     });
+    assert_eq!(received, image.bytes());
+    assert_eq!(
+        events,
+        [read_request_from(client_address, "device-request.bin")]
+    );
 }
 
 #[test]
-fn retransmits_on_the_same_port_and_sends_an_empty_terminal_block() {
-    let control = loopback_socket();
-    let control_port = control.local_addr().unwrap().port();
-    let session = SelectedUpdate::bind(HOST, 0, 0).unwrap();
-    let listener = session.listener.local_addr().unwrap();
-    let module = Module::from_search_reply(&search_reply()).unwrap();
-    let image = FirmwareImage::new("test.bin".into(), vec![0x31; 512]).unwrap();
-    let timing = Timing {
-        ack_timeout: Duration::from_millis(80),
-        ..Timing::STANDARD
-    };
+fn serves_the_loaded_image_for_any_filename_and_mode() {
+    let (listener, transfer) = (loopback_socket(), loopback_socket());
+    let listener_address = listener.local_addr().unwrap();
+    let image = image(47);
+    let mut events = Vec::new();
+
+    let client_address = thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let client = loopback_socket();
+            client
+                .send_to(b"\0\x01other-name.bin\0binary\0", listener_address)
+                .unwrap();
+            let (packet, transfer) = receive(&client);
+            assert_eq!(packet, data_packet(1, image.bytes()));
+            acknowledge(&client, transfer, 1);
+            client.local_addr().unwrap()
+        });
+        tftp::serve(
+            &listener,
+            &transfer,
+            &image,
+            timing(Duration::from_secs(2)),
+            &mut |event| events.push(event),
+        )
+        .unwrap();
+        peer.join().unwrap()
+    });
+    assert_eq!(
+        events,
+        [read_request_from(client_address, "other-name.bin")]
+    );
+}
+
+#[test]
+fn accepts_an_ack_from_another_port_but_keeps_sending_to_the_requester() {
+    let (listener, transfer) = (loopback_socket(), loopback_socket());
+    let listener_address = listener.local_addr().unwrap();
+    let transfer_address = transfer.local_addr().unwrap();
+    let image = image(512);
 
     thread::scope(|scope| {
         scope.spawn(|| {
             let client = loopback_socket();
             let other = loopback_socket();
-            receive(&control);
-            client.send_to(READ_REQUEST, listener).unwrap();
-            let (first, transfer) = receive(&client);
-            assert_ne!(transfer, listener, "DATA must use a distinct transfer port");
-            assert_eq!(first[..4], [0, 3, 0, 1]);
-            assert_eq!(first[4..], *image.bytes());
+            client.send_to(READ_REQUEST, listener_address).unwrap();
+            let (first, sender) = receive(&client);
+            assert_eq!(sender, transfer_address);
+            assert_ne!(sender, listener_address, "DATA must use the transfer port");
+            assert_eq!(first, data_packet(1, image.bytes()));
 
-            // The real ACK is lost. An ACK from another transfer ID cannot advance the block.
-            acknowledge(&other, transfer, 1);
-            let (retry, same_port) = receive(&client);
-            assert_eq!(retry, first);
-            assert_eq!(same_port, transfer);
-            acknowledge(&client, transfer, 1);
+            // Both vendor apps take an ACK from any source. DATA still goes to the requester.
+            acknowledge(&other, transfer_address, 1);
+            let (terminal, sender) = receive(&client);
+            assert_eq!(sender, transfer_address);
+            assert_eq!(terminal, data_packet(2, &[]), "empty terminal block");
 
-            let (last, peer) = receive(&client);
-            assert_eq!(peer, transfer);
-            assert_eq!(last, [0, 3, 0, 2]);
-            // A stale ACK for the preceding block cannot finish the transfer.
-            acknowledge(&client, transfer, 1);
-            let (repeated_last, _) = receive(&client);
-            assert_eq!(repeated_last, last);
-            acknowledge(&client, transfer, 2);
+            // A stale ACK cannot finish the transfer. The timer resends the terminal block.
+            acknowledge(&client, transfer_address, 1);
+            assert_eq!(receive(&client), (terminal, transfer_address));
+            acknowledge(&client, transfer_address, 2);
+            assert_silent(&other);
         });
-        session
-            .transfer(&module, control_port, &image, timing)
-            .unwrap();
+        tftp::serve(
+            &listener,
+            &transfer,
+            &image,
+            timing(Duration::from_millis(100)),
+            &mut |_| {},
+        )
+        .unwrap();
     });
 }
 
 #[test]
-fn fails_when_the_receiver_never_acknowledges_data() {
-    let control = loopback_socket();
-    let control_port = control.local_addr().unwrap().port();
-    let session = SelectedUpdate::bind(HOST, 0, 0).unwrap();
-    let listener = session.listener.local_addr().unwrap();
-    let module = Module::from_search_reply(&search_reply()).unwrap();
-    let image = FirmwareImage::new("test.bin".into(), vec![0x31; 47]).unwrap();
+fn drops_after_five_timeouts_then_serves_a_fresh_read_request() {
+    let (listener, transfer) = (loopback_socket(), loopback_socket());
+    let listener_address = listener.local_addr().unwrap();
+    let transfer_address = transfer.local_addr().unwrap();
+    let image = image(47);
+    let mut events = Vec::new();
+
+    let (stalled, restarted) = thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let stalled = loopback_socket();
+            let early = loopback_socket();
+            stalled.send_to(READ_REQUEST, listener_address).unwrap();
+            for copy in 1..=5 {
+                let packet = receive(&stalled);
+                assert_eq!(
+                    packet,
+                    (data_packet(1, image.bytes()), transfer_address),
+                    "DATA copy {copy}"
+                );
+                if copy == 1 {
+                    // Sent during the session, so it is discarded rather than served later.
+                    early.send_to(READ_REQUEST, listener_address).unwrap();
+                }
+            }
+            assert_eq!(receive(&stalled), (DROP_SESSION.to_vec(), transfer_address));
+            // A late ACK from the dropped session must not complete the next one.
+            acknowledge(&stalled, transfer_address, 1);
+
+            let restarted = loopback_socket();
+            restarted.send_to(READ_REQUEST, listener_address).unwrap();
+            let first = receive(&restarted);
+            assert_eq!(first, (data_packet(1, image.bytes()), transfer_address));
+            assert_eq!(
+                receive(&restarted),
+                first,
+                "block 1 is still unacknowledged"
+            );
+            acknowledge(&restarted, transfer_address, 1);
+            assert_silent(&stalled);
+            assert_silent(&early);
+            (
+                stalled.local_addr().unwrap(),
+                restarted.local_addr().unwrap(),
+            )
+        });
+        tftp::serve(
+            &listener,
+            &transfer,
+            &image,
+            timing(Duration::from_millis(50)),
+            &mut |event| events.push(event),
+        )
+        .unwrap();
+        peer.join().unwrap()
+    });
+    assert_eq!(
+        events,
+        [
+            read_request_from(stalled, "device-request.bin"),
+            Event::SessionDropped { block: 1 },
+            read_request_from(restarted, "device-request.bin"),
+        ]
+    );
+}
+
+#[test]
+fn timeout_budget_spans_the_whole_session_then_listening_can_time_out() {
+    let (listener, transfer) = (loopback_socket(), loopback_socket());
+    let listener_address = listener.local_addr().unwrap();
+    let image = image(600);
+    let mut events = Vec::new();
     let timing = Timing {
-        ack_timeout: Duration::from_millis(80),
-        retries: 1,
-        ..Timing::STANDARD
+        request_timeout: Some(Duration::from_millis(300)),
+        ..timing(Duration::from_millis(80))
     };
+
+    let (error, client_address) = thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let client = loopback_socket();
+            client.send_to(READ_REQUEST, listener_address).unwrap();
+            // Timeouts 1 to 3 resend block 1.
+            let mut transfer = None;
+            for copy in 1..=4 {
+                let (packet, sender) = receive(&client);
+                assert_eq!(packet, data_packet(1, &image.bytes()[..512]), "copy {copy}");
+                transfer = Some(sender);
+            }
+            let transfer = transfer.unwrap();
+            acknowledge(&client, transfer, 1);
+            // Timeout 4 resends block 2. Timeout 5 drops the session.
+            for copy in 1..=2 {
+                assert_eq!(
+                    receive(&client),
+                    (data_packet(2, &image.bytes()[512..]), transfer),
+                    "copy {copy}"
+                );
+            }
+            assert_eq!(receive(&client), (DROP_SESSION.to_vec(), transfer));
+            client.local_addr().unwrap()
+        });
+        let error = tftp::serve(&listener, &transfer, &image, timing, &mut |event| {
+            events.push(event)
+        })
+        .unwrap_err();
+        (error, peer.join().unwrap())
+    });
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(error.to_string().contains("TFTP read request"), "{error}");
+    assert_eq!(
+        events,
+        [
+            read_request_from(client_address, "device-request.bin"),
+            Event::SessionDropped { block: 2 },
+        ]
+    );
+}
+
+#[test]
+fn ignores_a_read_request_during_an_active_session() {
+    let (listener, transfer) = (loopback_socket(), loopback_socket());
+    let listener_address = listener.local_addr().unwrap();
+    let image = image(600);
+    let mut events = Vec::new();
+
+    let client_address = thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let client = loopback_socket();
+            let intruder = loopback_socket();
+            client.send_to(READ_REQUEST, listener_address).unwrap();
+            let (packet, transfer) = receive(&client);
+            assert_eq!(packet, data_packet(1, &image.bytes()[..512]));
+
+            intruder.send_to(READ_REQUEST, listener_address).unwrap();
+            acknowledge(&client, transfer, 1);
+            assert_eq!(
+                receive(&client),
+                (data_packet(2, &image.bytes()[512..]), transfer)
+            );
+            acknowledge(&client, transfer, 2);
+            assert_silent(&intruder);
+            client.local_addr().unwrap()
+        });
+        tftp::serve(
+            &listener,
+            &transfer,
+            &image,
+            timing(Duration::from_secs(2)),
+            &mut |event| events.push(event),
+        )
+        .unwrap();
+        peer.join().unwrap()
+    });
+    assert_eq!(
+        events,
+        [read_request_from(client_address, "device-request.bin")]
+    );
+}
+
+#[test]
+fn an_ack_for_a_later_block_resends_the_current_block() {
+    let (listener, transfer) = (loopback_socket(), loopback_socket());
+    let listener_address = listener.local_addr().unwrap();
+    let image = image(600);
 
     thread::scope(|scope| {
         scope.spawn(|| {
             let client = loopback_socket();
-            receive(&control);
-            client.send_to(READ_REQUEST, listener).unwrap();
-            let (data, sender) = receive(&client);
-            assert_eq!(data.len(), 51);
+            client.send_to(READ_REQUEST, listener_address).unwrap();
+            let (first, transfer) = receive(&client);
+            assert_eq!(first, data_packet(1, &image.bytes()[..512]));
+
+            let sent = Instant::now();
+            acknowledge(&client, transfer, 7);
+            assert_eq!(receive(&client), (first, transfer));
+            assert!(
+                sent.elapsed() < Duration::from_secs(1),
+                "the resend must answer the ACK, not the 2 s timer"
+            );
+            acknowledge(&client, transfer, 1);
             assert_eq!(
                 receive(&client),
-                (data, sender),
-                "retry must resend the same DATA"
+                (data_packet(2, &image.bytes()[512..]), transfer)
             );
+            acknowledge(&client, transfer, 2);
         });
-        let error = session
-            .transfer(&module, control_port, &image, timing)
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(error.to_string().contains("TFTP ACK for block 1"));
+        tftp::serve(
+            &listener,
+            &transfer,
+            &image,
+            timing(Duration::from_secs(2)),
+            &mut |_| {},
+        )
+        .unwrap();
     });
 }
 
 #[test]
-fn ignores_an_rrq_from_an_address_other_than_the_selected_module() {
-    let listener = loopback_socket();
-    let transfer = loopback_socket();
-    let unselected = loopback_socket();
-    unselected
-        .send_to(READ_REQUEST, listener.local_addr().unwrap())
+fn a_peer_error_returns_to_listening() {
+    let (listener, transfer) = (loopback_socket(), loopback_socket());
+    let listener_address = listener.local_addr().unwrap();
+    let image = image(47);
+    let (notify, notified) = mpsc::channel();
+    let mut events = Vec::new();
+
+    let client_address = thread::scope(|scope| {
+        // The receiver moves into the client thread. The image stays borrowed.
+        let expected = data_packet(1, image.bytes());
+        let peer = scope.spawn(move || {
+            let client = loopback_socket();
+            client.send_to(READ_REQUEST, listener_address).unwrap();
+            let (packet, transfer) = receive(&client);
+            assert_eq!(packet, expected);
+            client
+                .send_to(b"\0\x05\0\x02Access violation\0", transfer)
+                .unwrap();
+
+            // Ask again only once the server reports that it is listening.
+            let wait = Duration::from_secs(3);
+            assert!(matches!(
+                notified.recv_timeout(wait).unwrap(),
+                Event::ReadRequest { .. }
+            ));
+            assert_eq!(
+                notified.recv_timeout(wait).unwrap(),
+                Event::PeerError {
+                    code: 2,
+                    message: "Access violation".into()
+                }
+            );
+            client.send_to(READ_REQUEST, listener_address).unwrap();
+            let (packet, transfer) = receive(&client);
+            assert_eq!(packet, expected);
+            acknowledge(&client, transfer, 1);
+            client.local_addr().unwrap()
+        });
+        tftp::serve(
+            &listener,
+            &transfer,
+            &image,
+            timing(Duration::from_secs(2)),
+            &mut |event| {
+                events.push(event.clone());
+                let _ = notify.send(event);
+            },
+        )
         .unwrap();
-    let image = FirmwareImage::new("test.bin".into(), vec![1]).unwrap();
-    let timing = Timing {
-        request_timeout: Duration::from_millis(80),
-        ..Timing::STANDARD
-    };
-    let error = tftp::serve(
-        &listener,
-        &transfer,
-        Ipv4Addr::new(127, 0, 0, 2),
-        &image,
-        timing,
-    )
-    .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert!(
-        error
-            .to_string()
-            .contains("TFTP read request from 127.0.0.2")
+        peer.join().unwrap()
+    });
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(
+        events[2],
+        read_request_from(client_address, "device-request.bin")
     );
 }

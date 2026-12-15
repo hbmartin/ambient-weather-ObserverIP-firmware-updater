@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, UdpSocket};
 
 use crate::asix::Module;
 use crate::firmware::FirmwareImage;
-use crate::tftp::{self, Timing};
+use crate::tftp::{self, Event, Timing};
 
 pub(crate) struct SelectedUpdate {
     host: Ipv4Addr,
@@ -28,6 +28,7 @@ impl SelectedUpdate {
         destination_port: u16,
         firmware: &FirmwareImage,
         timing: Timing,
+        on_event: &mut impl FnMut(Event),
     ) -> io::Result<()> {
         // A receiver can send its RRQ as soon as it processes the trigger.
         // The bound TFTP listener lets the kernel queue that first packet.
@@ -45,13 +46,7 @@ impl SelectedUpdate {
                     ),
                 )
             })?;
-        tftp::serve(
-            &self.listener,
-            &self.transfer,
-            module.address,
-            firmware,
-            timing,
-        )
+        tftp::serve(&self.listener, &self.transfer, firmware, timing, on_event)
     }
 }
 

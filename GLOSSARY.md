@@ -20,6 +20,14 @@ An update requested for a discovered **ObserverIP module** identified by its MAC
 
 The vendor’s procedure for offering a **Firmware image** to a module at startup when its normal update path is unavailable.
 
+**Read session**
+
+One delivery of the **Firmware image** that begins with the module's TFTP read request and ends in **Transfer completion** or a **Dropped session**.
+
+**Dropped session**
+
+A **Read session** the updater abandons after the module stops acknowledging. The updater then waits for the module to request the **Firmware image** again.
+
 **Transfer completion**
 
 The point at which the **ObserverIP module** acknowledges receipt of the entire **Firmware image**. The running firmware version can be checked after the module restarts.

@@ -28,7 +28,7 @@ Connect the computer and module by Ethernet to the same local network. Download 
      ./WH26x2_v4.6.2_0xB064B0E2.bin
    ```
 
-3. Keep the module powered until the CLI reports **Transfer complete**. Press the reset button on the back of the module, wait for it to restart, and run `observerip discover` again. Open the discovered address in a browser and check the firmware version displayed by the module. [Ambient Weather update procedure](https://ambientweather.com/faqs/question/view/id/1722/)
+3. Keep the module powered until the CLI reports **Transfer complete**. The CLI waits until the module requests the image. If the module stops acknowledging, the CLI drops that session and serves the module's next request, as the Windows IP Tools does. Press Ctrl-C only to give up waiting. After **Transfer complete**, press the reset button on the back of the module, wait for it to restart, and run `observerip discover` again. Open the discovered address in a browser and check the firmware version displayed by the module. [Ambient Weather update procedure](https://ambientweather.com/faqs/question/view/id/1722/)
 
 Use `--broadcast` with either command if the default `255.255.255.255` discovery goes out the wrong interface. For example, use `--broadcast 192.0.2.255` on the `192.0.2.0/24` network. The firmware basename must use printable ASCII and fit in 127 bytes.
 
