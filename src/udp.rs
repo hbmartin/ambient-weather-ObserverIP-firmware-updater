@@ -17,29 +17,19 @@ pub(crate) fn receive(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<(usiz
     }
 }
 
-/// Check a nonblocking socket for a queued datagram without consuming it.
-pub(crate) fn has_datagram(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<bool> {
-    datagram_available(socket.peek_from(buffer))
-}
-
-/// Discard at most one datagram from a nonblocking socket.
-pub(crate) fn discard_one(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<()> {
-    datagram_available(socket.recv_from(buffer)).map(|_| ())
-}
-
-fn datagram_available(result: io::Result<(usize, SocketAddr)>) -> io::Result<bool> {
-    match result {
-        Ok(_) => Ok(true),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-            ) =>
-        {
-            Ok(false)
+/// Discard every datagram already queued on a blocking socket.
+pub(crate) fn drain(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<()> {
+    socket.set_nonblocking(true)?;
+    let drained = loop {
+        match socket.recv_from(buffer) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break Ok(()),
+            Err(error) => break Err(error),
         }
-        Err(error) => Err(error),
-    }
+    };
+    socket.set_nonblocking(false)?;
+    drained
 }
 
 /// Receive a datagram without letting interrupted reads extend the deadline.
