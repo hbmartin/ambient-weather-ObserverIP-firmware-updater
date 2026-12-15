@@ -5,3 +5,7 @@ version = 4
 [[package]]
 name = "ambient-weather-observerip-firmware-updater"
 version = "0.1.0"
+
+[[package]]
+name = "observerip-sim"
+version = "0.1.0"

@@ -1,0 +1,129 @@
+# ObserverIP simulator
+
+`observerip-sim` runs the unmodified ObserverIP 4.6.2 image, instruction by instruction, on a model of the ASIX AX11015. It boots from reset, prints the firmware console, stores and reloads the module configuration, and reaches the firmware's main loop. Networking, the RF receiver and firmware updates are not modeled yet, so DHCP fails and DNS queries time out.
+
+Every peripheral behavior cites the public AX11015 datasheet (v1.09) or the image itself. When the firmware touches hardware the model does not cover, the run stops with the instruction address and the register involved instead of guessing a value.
+
+## Run
+
+```sh
+cargo build --release -p observerip-sim
+target/release/observerip-sim run WH26x2_v4.6.2_0xB064B0E2.bin --flash-state module.flash
+```
+
+The firmware's UART0 console goes to stdout; the run summary and stops go to stderr. With `--flash-state`, flash is saved to the file during and after the run. When the file exists, later runs boot from it and leave out the firmware argument, as a powered-off module would keep its flash.
+
+| Option | Effect |
+| --- | --- |
+| `--max-instructions N` | Stop after N instructions (default 100,000,000, about 13 s of module time) |
+| `--clock-mhz 25\|50\|100` | The SYSCK_SEL pins (default 100) |
+| `--boot-image PATH` | Use a real boot loader below `0x6000` instead of the built-in shim |
+| `--break ADDR`, `--trace N` | Stop before ADDR; print the last N instructions with registers |
+
+`observerip-sim dis <bin> <addr> [count]` disassembles the image in FLAT mode, and `info` prints its header and CRC.
+
+## First and second boot
+
+On blank configuration flash, the first boot prints `Invalid configuration data!` and stores its defaults. The second boot from the same flash state accepts them. Both boots then continue:
+
+```text
+UART-0 init ok.
+WH2600 Firmware-Version 4.6.2
+DHCP init ok.
+…
+DHCP request... Failed to get IP address!
+UDP broadcast init ok.
+UDP unicast init ok.
+HTTP init ok.
+TCP data client init ok.
+DNS Initial OK!
+```
+
+The main loop is reached after 80–100 million instructions, about 12 s of module time at 100 MHz, most of it DHCP's time-out.
+
+## Boot region
+
+The image starts at `0x6000`. Flash below it holds the vendor boot loader, which the image files do not contain. The simulator fills it with a built-in **boot shim** that provides only what the image uses:
+
+| Need | Evidence | Shim |
+| --- | --- | --- |
+| Reset | The core starts in LARGE mode at `0x0000`, but the image's reset jump at `0x601F` is a FLAT `LJMP` | `TA=AA,55; ACON=02`, then `LJMP 0x00601F` |
+| Interrupt vectors | Hardware vectors to `0x03 + 8·i` (Table 18); the image's handlers sit at `0x6020 + v` | `LJMP 0x6020+v` for the vectors in the table below |
+| INT2 (DMA) | The datasheet requires the INT2 routine in program SRAM (§4.6.2) | Grants the bus (`DBAR.BUS_GR`) and waits for `BUS_REQ` to clear |
+| Configuration store | See [Configuration block](#configuration-block) | Erases SA1 and programs the block at `0x4000` |
+| Other vectors | No handler in the image | The undefined opcode `0xA5`: taking one stops the run |
+
+| Image slot | Vector | Handler, and the registers that identify it |
+| --- | --- | --- |
+| `0x6023` | INT0 `0x03` | — |
+| `0x6033` | INT1 `0x13` | — |
+| `0x6043` | UART0 `0x23` | `0x03E62A`: SBUF0 and SCON0 |
+| `0x606B` | INT4 `0x4B` | `0x04996D`: PISS1R and PISS2R |
+| `0x6073` | INT5 `0x53` | `0x049FA2`: EIF, EIE.3 and SDSTSR |
+| `0x607B` | INT6 `0x5B` | `0x04DF52`: EIF and PCON |
+| `0x6083` | Watchdog `0x63` | `0x04F485`: WDCON, TA and EIE.5 |
+
+A real loader, once available, replaces the shim with `--boot-image`. The vendor's firmware update needs one, because the image contains no TFTP client.
+
+## Configuration block
+
+The image keeps its configuration in flash sector SA1, `0x4000–0x5FFF` (Table 11): SA0 is the loader that the hardware mirrors into program SRAM, and the image starts at SA2.
+
+- **Read.** The generic code-pointer loader at `0x006771` reads the 0x14C-byte block from `CODE 0x004000`, and `0x039FEC` validates its length and checksum.
+- **Write.** When the block is invalid, the image builds defaults in xDATA, then calls code `0x003F00` through a far pointer (`0x044977`). It passes a Keil generic pointer to the block in R3:R2:R1 (type `0x01`, xDATA) and the length in R4:R5. If R7 comes back 0, it prints `Failed to program Configration Data!!`.
+- **Who writes flash.** The image never sets PCON.PWE, so this loader entry is its only way to write flash.
+
+The shim's version of `0x003F00` runs from program SRAM with interrupts off. It erases SA1 and programs the block byte by byte, with the §4.6.4 command sequences and Data# Polling (Figure 59). It returns 1 once every byte reads back. The stored defaults include fields the image itself does not show on the console: 192.168.0.3, 255.255.255.0, 192.168.0.1, 192.168.0.2 and the file name `wh2602USA_v4.6.bin`. They look like the loader's update settings.
+
+## Hardware model
+
+| Block | Source | Modeled |
+| --- | --- | --- |
+| CPU | §4.4, FLAT and LARGE instruction lengths | The 1T 80390 core: dual DPTR, `MOVX @Ri` through MXAX, timed access, two-level interrupt priority, flash wait states |
+| Memory | §4.6.3–4.6.4 | 16 KB program SRAM mirrored from flash at boot and reboot, 512 KB flash, FARM remap, 32 KB xDATA |
+| Flash commands | Tables 11–13 | Byte program (clears bits only), sector and chip erase, reset; each completes at once |
+| Timers 0–2 | §4.11.1–4.11.3 | Modes 0–3, Timer 2 auto-reload, capture and baud generation |
+| Millisecond timer | §4.7.3, §4.11.4, Table 27 | MSTR through DCIR/DDR, SDSTSR, INT5 |
+| UART0/1 | §4.12 | Modes 0–3 timing; UART0 goes to stdout |
+| Watchdog | §4.9 | Intervals, WDIF interrupt, reset 512 clocks later, timed access |
+| Resets | §4.2, CSREPR | SW_RST, SW_RBT, watchdog reset |
+| Ethernet PHY | §4.16 | EPCR/EPDR register access; link up with auto-negotiation to 100 Mb/s full duplex |
+
+The image programs MSTR once, to `0x900A`: an interrupt every 10 ms that advances a 32-bit tick count at xDATA `0x471B` (`0x049FD7`). It never starts a software DMA transfer during boot, so setting SDCSR.GO stops the run.
+
+Software reset is how the image restarts itself: it sets xDATA `0x44D9` and writes CSREPR.SW_RST (`0x04F121`). After a watchdog reset it issues SW_RBT (`0x03FFA3`). Resets keep internal RAM and xDATA, and the image relies on that.
+
+## Board facts
+
+| Fact | Model | Evidence |
+| --- | --- | --- |
+| System clock | 100 MHz | `docs/DEVICE.md` reports the 100 MHz part. The image supports all three settings (it reads CSREPR.SCS at `0x03FEF5`, `0x03FF40`, `0x043677` and `0x04D986`), so the board's SYSCK_SEL pins are not confirmed. |
+| PMS (external program SRAM) | 0 | `docs/DEVICE.md`: no memory outside the chip |
+| ICD (boot-time I2C EEPROM) | 1, disabled | No EEPROM is loaded at boot |
+
+## Verification
+
+```sh
+OBSERVERIP_FIRMWARE=/path/to/WH26x2_v4.6.2_0xB064B0E2.bin \
+    cargo test --release -p observerip-sim -- --include-ignored
+```
+
+| Test | Checks |
+| --- | --- |
+| `firmware_boot` | Boots from reset to `DNS Initial OK!`, stores the configuration, and accepts it on a second boot |
+| `ucsim_lockstep` | Every register after each of the 169,357 startup instructions matches µCsim 0.9.9's DS390F model, then all internal RAM and xDATA; the jump to `0x02D8EC` follows |
+| `ucsim_differential` | 40 seeds of random instruction sequences match µCsim step by step |
+
+The lockstep tests need `ucsim_51` from SDCC. The [µCsim probe](ObserverIP-uCsim-POC.md) reports 169,358 instructions because µCsim counts the breakpoint hit as an instruction.
+
+Comparing against µCsim exposed these µCsim quirks:
+- `pc` takes 16 bits, and instruction fetch wraps at 64 KB.
+- `-C` runs commands before the HEX load.
+- Commands piped on standard input are echoed out of order, so the tests run a script with `exec`.
+- It keeps a value written to PSW.P until ACC changes.
+
+## Open questions
+
+- **System clock.** The SYSCK_SEL setting of the ObserverIP board needs confirming; see [Board facts](#board-facts).
+- **PUSH and POP in FLAT mode.** The datasheet lists PUSH, POP and RET among the instructions that differ in FLAT mode without saying how. The core treats PUSH and POP as in LARGE mode, which matches µCsim and the image's startup; the ASIX CPU instruction guide, which is not public, would settle it.
+- **MAC address.** The console shows `MAC Addr: 00 00 00 00 00 00`. Where the module's address comes from is part of the Ethernet MAC work.

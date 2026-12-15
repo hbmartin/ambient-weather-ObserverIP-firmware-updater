@@ -8,3 +8,7 @@ name = "observerip"
 path = "src/main.rs"
 
 [dependencies]
+
+[workspace]
+members = [".", "simulator/observerip-sim"]
+default-members = [".", "simulator/observerip-sim"]

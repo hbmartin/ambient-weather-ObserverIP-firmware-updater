@@ -1,0 +1,172 @@
+//! The CPU core attached to the board, stepping until something needs attention.
+
+use std::error::Error;
+use std::fmt;
+
+use crate::board::{Board, Fault, Reset};
+use crate::boot::TRAP_OPCODE;
+use crate::cpu::{Cpu, Interrupt, Step, UndefinedOpcodeError};
+
+/// Why the machine could not complete a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StepError {
+    /// The core fetched the one opcode the 80390 leaves undefined.
+    Undefined(UndefinedOpcodeError),
+    /// The core took an interrupt whose vector the boot region traps.
+    UnhandledInterrupt(Interrupt),
+    /// The instruction at `pc` touched hardware that is not modeled.
+    Fault {
+        /// Address of the instruction that faulted.
+        pc: u32,
+        /// What it touched.
+        fault: Fault,
+    },
+}
+
+impl fmt::Display for StepError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Undefined(error) => error.fmt(f),
+            Self::UnhandledInterrupt(source) => {
+                write!(f, "{source} interrupt taken, but its vector traps")
+            }
+            Self::Fault { pc, fault } => write!(f, "instruction at {pc:#08x}: {fault}"),
+        }
+    }
+}
+
+impl Error for StepError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Undefined(error) => Some(error),
+            Self::UnhandledInterrupt(_) | Self::Fault { .. } => None,
+        }
+    }
+}
+
+/// A CPU core and the board it runs on.
+#[derive(Debug)]
+pub struct Machine {
+    cpu: Cpu,
+    board: Board,
+    reset: Option<Reset>,
+}
+
+impl Machine {
+    /// Attaches a core in its reset state to `board`.
+    #[must_use]
+    pub fn new(board: Board) -> Self {
+        Self {
+            cpu: Cpu::new(),
+            board,
+            reset: None,
+        }
+    }
+
+    /// The CPU core.
+    #[must_use]
+    pub fn cpu(&self) -> &Cpu {
+        &self.cpu
+    }
+
+    /// Mutable access to the CPU core.
+    pub fn cpu_mut(&mut self) -> &mut Cpu {
+        &mut self.cpu
+    }
+
+    /// The board.
+    #[must_use]
+    pub fn board(&self) -> &Board {
+        &self.board
+    }
+
+    /// Mutable access to the board.
+    pub fn board_mut(&mut self) -> &mut Board {
+        &mut self.board
+    }
+
+    /// Executes one instruction or interrupt entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the opcode is undefined or the instruction touched hardware
+    /// that is not modeled. The instruction's other effects have already happened.
+    pub fn step(&mut self) -> Result<Step, StepError> {
+        let pc = self.cpu.pc();
+        let start = self.cpu.clocks();
+        let step = self.cpu.step(&mut self.board).map_err(|error| {
+            let vector = u8::try_from(error.pc).ok().and_then(Interrupt::from_vector);
+            match vector {
+                Some(source) if error.opcode == TRAP_OPCODE => {
+                    StepError::UnhandledInterrupt(source)
+                }
+                _ => StepError::Undefined(error),
+            }
+        })?;
+        let clocks = self.cpu.clocks() - start;
+        self.board.tick(clocks, self.cpu.ckcon(), self.cpu.pcon());
+        if let Some(kind) = self.board.take_reset() {
+            self.cpu.reset();
+            self.board.reset(kind);
+            self.reset = Some(kind);
+        }
+        match self.board.take_fault() {
+            Some(fault) => Err(StepError::Fault { pc, fault }),
+            None => Ok(step),
+        }
+    }
+
+    /// Removes and returns the last reset the machine applied since the previous
+    /// call.
+    pub fn take_reset(&mut self) -> Option<Reset> {
+        self.reset.take()
+    }
+
+    /// Steps until the next instruction is at `pc`, or `limit` instructions have run.
+    ///
+    /// Returns whether `pc` was reached.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`StepError`].
+    pub fn run_to(&mut self, pc: u32, limit: u64) -> Result<bool, StepError> {
+        for _ in 0..limit {
+            if self.cpu.pc() == pc {
+                return Ok(true);
+            }
+            self.step()?;
+        }
+        Ok(self.cpu.pc() == pc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::SystemClock;
+    use crate::cpu::AddressMode;
+    use crate::image::{ERASED, FLASH_SIZE};
+
+    #[test]
+    fn software_reset_restarts_the_cpu_and_keeps_internal_ram() {
+        let mut flash = vec![ERASED; FLASH_SIZE].into_boxed_slice();
+        let program = [
+            0x75, 0x81, 0x40, // MOV SP,#0x40
+            0x75, 0x30, 0x5A, // MOV 0x30,#0x5A
+            0x75, 0x8F, 0x01, // MOV CSREPR,#0x01  (SW_RST)
+        ];
+        flash[..program.len()].copy_from_slice(&program);
+        let mut machine = Machine::new(Board::new(flash, SystemClock::Mhz100));
+        for _ in 0..3 {
+            machine.step().expect("steps");
+        }
+        assert_eq!(machine.take_reset(), Some(Reset::Software));
+        assert_eq!(machine.take_reset(), None);
+        let registers = machine.cpu().registers();
+        assert_eq!(registers.pc, 0);
+        assert_eq!(registers.sp, 0x07);
+        assert_eq!(registers.mode, AddressMode::Large);
+        assert_eq!(machine.cpu().iram()[0x30], 0x5A);
+    }
+}
