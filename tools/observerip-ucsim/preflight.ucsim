@@ -1,0 +1,6 @@
+info memory
+memory create chip large_rom 0x80000 8
+memory create addressdecoder rom 0 0x7ffff large_rom 0
+pc 0x02d8ec
+pc 0x06162e
+quit

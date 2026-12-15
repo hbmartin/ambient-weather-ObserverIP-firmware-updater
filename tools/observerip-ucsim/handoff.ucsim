@@ -1,0 +1,9 @@
+set error invalid_address on
+set error unknown_code on
+pc 0x601f
+break 0x009a81
+step 250000
+state
+dump sfr 0x9d 0x9d
+dump /h rom 0x009a81 0x009a84
+quit

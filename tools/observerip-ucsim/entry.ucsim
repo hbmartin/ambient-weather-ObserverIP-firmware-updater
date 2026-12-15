@@ -1,0 +1,12 @@
+dump rom 0x601f 0x6022
+dump rom 0x9a52 0x9a5a
+dump rom 0x1fff0 0x1ffff
+set error invalid_address on
+set error unknown_code on
+pc 0x601f
+step 1
+state
+step 3
+dump sfr 0x9d 0x9d
+state
+quit

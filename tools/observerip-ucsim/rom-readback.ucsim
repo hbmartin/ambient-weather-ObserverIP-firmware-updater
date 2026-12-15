@@ -1,0 +1,2 @@
+dump /h rom 0x6000 0x1ffff 16
+quit
