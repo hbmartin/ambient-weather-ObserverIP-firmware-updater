@@ -598,7 +598,11 @@ impl Toe {
                 address: u32::from(TL2CR),
             });
         }
-        // Figure 110 makes every other PPPoE frame a Non-IP packet.
+        // Figure 110 makes every other PPPoE frame a Non-IP packet. Its rule names
+        // only the Ethertype and the PPP protocol field after the 6-byte PPPoE
+        // header. It does not say whether the L2 engine also checks the PPPoE
+        // length, so a frame with that protocol field stops the run, whatever its
+        // length says.
         if ethertype == ETHERTYPE_PPPOE_SESSION
             && frame.get(ETHERNET_HEADER + 6..ETHERNET_HEADER + 8) == Some(&PPP_IPV4[..])
         {
