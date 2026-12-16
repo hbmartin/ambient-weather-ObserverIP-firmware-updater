@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,9 +44,12 @@ exists the run boots from it instead, and the firmware image is left out.
 --trace prints the last N instructions or interrupt entries with registers.
 --forward attaches the module to a virtual LAN, whose router leases it
 192.168.0.100 over DHCP, and forwards TCP connections to HOST:PORT (HOST
-defaults to 127.0.0.1) to MODULE_PORT on the module. With --forward the run
-keeps to real time and has no instruction limit unless --max-instructions sets
-one: stop it with Ctrl-C.
+defaults to 127.0.0.1) to MODULE_PORT on the module. Forwarding needs the
+module to take that lease: a flash state set to a static IP address gets no
+forwarded connections. With --forward the run keeps to real time and has no
+instruction limit unless --max-instructions sets one.
+Ctrl-C ends a run the way its limit does: it saves the flash state and prints
+the trace and summary. A second Ctrl-C quits at once.
 --mac sets the MAC address the module finds in MACAR (default all zero).
 --receive-ring-end chooses what the TOE does with a received packet that does
 not fit before the end of its ring while TL4CR.ERCB is clear, which the
@@ -538,8 +541,17 @@ fn pace(elapsed: Duration, simulated: Duration) -> Pace {
     }
 }
 
+/// Set by the first Ctrl-C, which ends the run at the next step.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
 fn simulate(args: &[OsString]) -> CliResult {
     let options = RunOptions::parse(args)?;
+    ctrlc::set_handler(|| {
+        if INTERRUPTED.swap(true, Ordering::Relaxed) {
+            // The second Ctrl-C: quit without the final save.
+            process::exit(130);
+        }
+    })?;
     let max_instructions = options.instruction_limit();
     let mut board = Board::new(options.initial_flash()?, options.clock);
     board.set_mac_address(options.mac_address);
@@ -552,6 +564,10 @@ fn simulate(args: &[OsString]) -> CliResult {
     let mut next_flush = 1;
     let outcome = loop {
         if machine.cpu().instructions() >= max_instructions {
+            break Ok(());
+        }
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            eprintln!("observerip-sim: stopped by Ctrl-C");
             break Ok(());
         }
         let pc = machine.cpu().pc();

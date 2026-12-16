@@ -19,7 +19,9 @@ The firmware's UART0 console goes to stdout. The run summary and stops go to std
 target/release/observerip-sim run --flash-state module.flash --forward 8080:80
 ```
 
-Then open `http://127.0.0.1:8080/livedata.htm`. The run keeps to real time and has no instruction limit, so stop it with Ctrl-C. The virtual router's events, such as the lease and each forwarded connection, go to stderr:
+Forwarding needs the module to take its address from the virtual router over DHCP. A flash state whose saved network settings use a static IP address boots and starts its web server, but the router forwards nothing to it.
+
+Then open `http://127.0.0.1:8080/livedata.htm`. The run keeps to real time and has no instruction limit, so stop it with Ctrl-C. Ctrl-C ends the run the way an instruction limit does: it saves the flash state and prints the trace and summary. A second Ctrl-C quits at once, without saving. The virtual router's events, such as the lease and each forwarded connection, go to stderr:
 
 ```text
 observerip-sim: forwarding 127.0.0.1:8080 to module port 80
@@ -28,7 +30,7 @@ observerip-sim: connection from 127.0.0.1:52144 to module port 80
 observerip-sim: connection from 127.0.0.1:52144 closed after 516 ms of simulated time
 ```
 
-The image asks for its lease about 6 s after reset and starts its web server shortly after. A connection that arrives before the lease is closed at once.
+The image asks for its lease about 6 s after reset and starts its web server shortly after. A connection that arrives before the lease is closed at once. A connection that the module resets, or that stops getting answers, ends with a reset on the host side too, and its stderr line says `reset` instead of `closed`. The firmware marks the end of an HTML page only by closing the connection, so a cut-off page must not look like a whole one.
 
 ### Upgrade an older flash state
 
@@ -157,12 +159,12 @@ The datasheet does not say how soon a SW_RBT write takes effect. Applied at once
 | Virtual router | Value |
 | --- | --- |
 | Address | `192.168.0.1/24`, the image's default gateway, hardware address `02-00-00-00-00-01` |
-| DHCP | Leases `192.168.0.100` for 24 hours to the first client, with subnet mask, router and DNS server (the router itself). Replies are broadcast. |
+| DHCP | Leases `192.168.0.100` for 24 hours of simulated time to the first client, with subnet mask, router and DNS server (the router itself). Renewals extend the lease; without one it expires, and forwarding stops until the module leases again. An ACK to a client that already has its address goes to that address; other replies are broadcast. |
 | Services | ARP and ping. Nothing listens on port 53, so the image's DNS queries go unanswered. |
 | Uplink | None. Frames for any other address go nowhere, so uploads never leave the host. |
-| Port forwards | Each host connection to a forwarded port becomes a virtual router connection to the module. Bytes flow both ways until either side closes. |
+| Port forwards | Each host connection to a forwarded port becomes a virtual router connection to the module. Each direction closes on its own: a side that has finished sending still receives, and its FIN reaches the other side once the bytes before it have. A reset on either side resets the other. Each forwarded port accepts up to 8 connections per poll. |
 
-The LAN polls once per millisecond of simulated time and uses the simulated clock for its TCP timers. The run sleeps whenever simulated time gets more than 5 ms ahead of real time, so the firmware's timeouts match the browser's. A run that falls more than 5 ms behind, because it cannot keep up or the computer is busy, carries on from there. It does not run faster than real time to catch up, which would shorten the delays that host programs measure. Each closed connection's line on stderr gives how long it lasted in simulated time.
+The LAN polls once per millisecond of simulated time and uses the simulated clock for its TCP timers. The run sleeps whenever simulated time gets more than 5 ms ahead of real time, so the firmware's timeouts match the browser's. A run that falls more than 5 ms behind, because it cannot keep up or the computer is busy, carries on from there. It does not run faster than real time to catch up, which would shorten the delays that host programs measure. Each ended connection's line on stderr gives how long it lasted in simulated time, from when the router accepted it until both sides had finished sending or it was reset.
 
 ### What the image does
 
