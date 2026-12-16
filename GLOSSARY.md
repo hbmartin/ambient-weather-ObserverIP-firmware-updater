@@ -71,14 +71,19 @@ _Avoid_: Snapshot, disk image
 A stop the **Simulator** makes when the **Firmware image** uses hardware behavior that the **Simulator** does not model.
 _Avoid_: Crash, error
 
+**CPU core**
+
+The part of the AX11015 that the datasheet's SFR map marks as core related: the 80390 processor with its interrupt controls, watchdog, GPIO port latches, timers and UART0/1. ASIX's other on-chip peripherals, such as the flash remap control, the millisecond timer and the Ethernet blocks, lie outside it.
+_Avoid_: CPU
+
 **Watchdog reset**
 
-A restart of the AX11015 CPU core triggered by the watchdog timer. The GPIO port latches retain their values.
+A reset of the **CPU core** triggered by the watchdog timer. The rest of the chip keeps its state.
 
 **Software reset**
 
-A reset requested by the **Firmware image** that restarts the CPU and resets peripheral logic, including the GPIO port latches.
+A reset requested by the **Firmware image** that resets the **CPU core** and the chip's other peripheral logic.
 
 **Software reboot**
 
-A reset requested by the **Firmware image** that resets the CPU and peripheral logic and reruns the boot loader's program mirroring.
+A reset requested by the **Firmware image** that resets the **CPU core** and the chip's other peripheral logic, then reruns the boot loader's program mirroring.

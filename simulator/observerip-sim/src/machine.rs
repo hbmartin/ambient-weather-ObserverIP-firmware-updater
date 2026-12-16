@@ -225,32 +225,46 @@ mod tests {
         assert_eq!(machine.cpu().iram()[0x30], 0x5A);
     }
 
+    /// P2 and IE are among Table 9's "CPU core related" registers, so the watchdog
+    /// resets them along with the core.
     #[test]
-    fn watchdog_reset_keeps_the_movx_page() {
+    fn watchdog_reset_returns_the_movx_page_to_0xff() {
         let mut flash = vec![ERASED; FLASH_SIZE].into_boxed_slice();
         let program = [
-            0x20, 0xDA, 0x13, // JB WDCON.2,0x0016 (watchdog restart path)
+            0x20, 0xDA, 0x16, // JB WDCON.2,0x0019 (watchdog restart path)
             0x75, 0xA0, 0x12, // MOV P2,#0x12
             0x78, 0x34, // MOV R0,#0x34
             0x74, 0x56, // MOV A,#0x56
             0xF2, // MOVX @R0,A (store at 0x1234)
+            0x75, 0xA8, 0x80, // MOV IE,#EA
             0x75, 0xEB, 0xAA, // MOV TA,#0xAA
             0x75, 0xEB, 0x55, // MOV TA,#0x55
             0x75, 0xD8, 0x03, // MOV WDCON,#EWT|RWT
             0x80, 0xFE, // SJMP $ (wait for the watchdog)
             0x78, 0x34, // MOV R0,#0x34
-            0xE2, // MOVX A,@R0 (load from 0x1234 after reset)
+            0xE2, // MOVX A,@R0 (P2 reads 0xFF again)
         ];
         flash[..program.len()].copy_from_slice(&program);
         let mut machine = Machine::new(Board::new(flash, SystemClock::Mhz100));
 
         assert!(
             machine
-                .run_to(0x0019, 100_000)
-                .expect("read xDATA after the watchdog reset"),
+                .run_to(0x001B, 100_000)
+                .expect("reach the load after the watchdog reset"),
             "watchdog restart path did not complete"
         );
         assert_eq!(machine.take_reset(), Some(Reset::Watchdog));
-        assert_eq!(machine.cpu().registers().acc, 0x56);
+        assert_eq!(machine.cpu().ie(), 0, "IE cleared");
+        assert_eq!(machine.board().xram()[0x1234], 0x56, "xDATA kept");
+        assert_eq!(
+            machine.step(),
+            Err(StepError::Fault {
+                step: Step::Instruction {
+                    pc: 0x001B,
+                    opcode: 0xE2,
+                },
+                fault: Fault::UnmappedXdata { address: 0xFF34 },
+            })
+        );
     }
 }

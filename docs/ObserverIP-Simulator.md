@@ -49,7 +49,7 @@ The image starts at `0x6000`. Flash below it holds the vendor boot loader, which
 
 | Need | Evidence | Shim |
 | --- | --- | --- |
-| Reset | The core starts in LARGE mode at `0x0000`, but the image's reset jump at `0x601F` is a FLAT `LJMP` | `TA=AA,55; ACON=02`, then `LJMP 0x00601F` |
+| Reset | The core starts in LARGE mode at `0x0000`, but the image's reset jump at `0x601F` is a FLAT `LJMP`. A watchdog reset leaves CSREPR.FARM set if the configuration store had set it | `CSREPR.FARM=0; TA=AA,55; ACON=02`, then `LJMP 0x00601F` |
 | Interrupt vectors | Hardware vectors to `0x03 + 8·i` (Table 18); the image's handlers sit at `0x6020 + v` | `LJMP 0x6020+v` for the vectors in the table below |
 | INT2 (DMA) | The datasheet requires the INT2 routine in program SRAM (§4.6.2) | Grants the bus (`DBAR.BUS_GR`) and waits for `BUS_REQ` to clear |
 | Configuration store | See [Configuration block](#configuration-block) | Erases SA1 and programs the block at `0x4000` |
@@ -88,10 +88,10 @@ The shim's version of `0x003F00` runs from program SRAM with interrupts off. It 
 | Millisecond timer | §4.7.3, §4.11.4, Table 27 | MSTR through DCIR/DDR, SDSTSR, INT5 |
 | UART0/1 | §4.12 | Modes 0–3 timing; UART0 goes to stdout |
 | Watchdog | §4.9 | Intervals, WDIF interrupt, reset 512 clocks later, timed access |
-| Resets | §4.2, CSREPR, §4.9.3 | SW_RST and SW_RBT reset the CPU and peripheral logic. The watchdog resets the CPU core. |
+| Resets | §4.2, Figure 50, Table 9, CSREPR, §4.9.3 | Every reset restores the registers Table 9 marks as CPU core related to their reset values: the core, interrupt controls, P0–P3, Timers 0–2, UART0/1 and WDCON (except WTRF, and EWT after a watchdog reset). SW_RST and SW_RBT also reset CSREPR, the millisecond timer and the other peripheral registers. The watchdog leaves those as they were. |
 | Ethernet PHY | §4.16 | EPCR/EPDR register access and auto-negotiation to 100 Mb/s full duplex while powered |
 
-The startup stubs retain GPIO port latch values for P0–P3 and byte values for the MAC, TCP/IP offload engine, and I²C command and data registers. Each data register holds its last written byte. At power-on and on software reset or reboot, the port latches reset to `0xFF` and the other stubs to `0x00` (datasheet pp. 102, 165, 169, 195, 231). After those resets, `MOVX @R0`/`@R1` uses page `0xFF` until P2 is written. A watchdog reset preserves the latches and the current P2 page. These stubs supply no GPIO pin behavior, network traffic, or I²C transactions. The shim can grant the DMA bus through DBAR, whose request bit stays clear. Requests to enter STOP or power management mode (PMM) stop with a PCON diagnostic.
+The startup stubs retain GPIO port latch values for P0–P3 and byte values for the MAC, TCP/IP offload engine, and I²C command and data registers. Each data register holds its last written byte. Every reset returns the port latches to `0xFF` (datasheet p. 165), so `MOVX @R0`/`@R1` uses page `0xFF` until P2 is written. Power-on, software reset and reboot also return the other stubs to `0x00` (pp. 102, 169, 195, 231), but a watchdog reset leaves them as they were. These stubs supply no GPIO pin behavior, network traffic, or I²C transactions. The shim can grant the DMA bus through DBAR, whose request bit stays clear. Requests to enter STOP or power management mode (PMM) stop with a PCON diagnostic.
 
 The image programs MSTR once, to `0x900A`: an interrupt every 10 ms that advances a 32-bit tick count at xDATA `0x471B` (`0x049FD7`). It never starts a software DMA transfer during boot, so setting SDCSR.GO stops the run.
 

@@ -45,6 +45,8 @@ const CSREPR_ICD: u8 = 0x20;
 const P0: u8 = 0x80;
 const P1: u8 = 0x90;
 const P3: u8 = 0xB0;
+/// The GPIO port latches.
+const PORTS: [u8; 4] = [P0, P1, sfr::P2, P3];
 /// Reset value of the P0–P3 latches, which releases the open-drain outputs
 /// (datasheet p.165). The other startup latches reset to 0x00: DBAR (p.102),
 /// TCIR and TDR (p.169), MCIR and MDR (p.195), I2CCIR and I2CDR (p.231).
@@ -87,8 +89,16 @@ const EIF_WRITABLE: u8 = 0x18;
 const TCON_IE0: u8 = 1 << 1;
 const TCON_IE1: u8 = 1 << 3;
 
-/// A reset that restarts the CPU. Software reset and reboot also reset peripheral
-/// logic (§4.2, Figure 50). A watchdog reset targets the CPU core (§4.9).
+/// A reset that restarts the CPU core (§4.2, §4.9).
+///
+/// Every reset returns the registers that Table 9 prints in bold as "1T-80390 CPU
+/// core related" to their reset values. Those are the core registers of Table 10,
+/// the interrupt enables and priorities, EIF, WDCON (apart from the bits §4.9.3
+/// keeps), the P0–P3 latches, Timers 0–2 and UART0/1. Software reset and reboot
+/// also drive `system_rst_n` (Figure 50), which resets the rest of the chip's
+/// logic: CSREPR, the software DMA and millisecond timer block, and the other
+/// peripheral registers. The watchdog does not drive `system_rst_n`, so a watchdog
+/// reset leaves those as they were.
 ///
 /// None of them clears memory: the image relies on xDATA surviving a software reset
 /// (it sets `0x44D9` before CSREPR.SW_RST at `0x04F121` and tests it at
@@ -391,20 +401,25 @@ impl Board {
         self.reset.take()
     }
 
-    /// Applies the reset to the board. A watchdog reset only updates watchdog
-    /// state here. Software reset and reboot reset peripheral logic while keeping
-    /// memory, flash, the PHY and the bytes the host has not exchanged with the UARTs.
+    /// Applies the reset to the board's share of the CPU core's registers: the
+    /// watchdog, Timers 0–2, UART0/1, EIF and the P0–P3 latches. Software reset and
+    /// reboot also reset CSREPR, the millisecond timer and the other startup stubs.
+    /// Every reset keeps memory, flash, the PHY and the bytes the host has not
+    /// exchanged with the UARTs.
     pub fn reset(&mut self, kind: Reset) {
         self.watchdog.reset(kind == Reset::Watchdog);
+        self.timers = Timers::new();
+        self.uart0.reset();
+        self.uart1.reset();
+        self.eif = 0;
+        for port in PORTS {
+            self.sfr[usize::from(port & 0x7F)] = PORT_RESET;
+        }
         if kind == Reset::Watchdog {
             return;
         }
 
-        self.timers = Timers::new();
-        self.uart0.reset();
-        self.uart1.reset();
         self.dma_timer = DmaTimer::new();
-        self.eif = 0;
         self.csrepr = 0;
         self.sfr = Self::reset_sfr_latches();
         if kind == Reset::Reboot {
@@ -430,7 +445,7 @@ impl Board {
     /// The startup SFR latches as reset leaves them.
     fn reset_sfr_latches() -> [u8; 128] {
         let mut latches = [0; 128];
-        for port in [P0, P1, sfr::P2, P3] {
+        for port in PORTS {
             latches[usize::from(port & 0x7F)] = PORT_RESET;
         }
         latches
@@ -724,24 +739,96 @@ mod tests {
 
     #[test]
     fn port_latches_reset_high() {
-        const PORTS: [u8; 4] = [P0, P1, sfr::P2, P3];
         let mut board = board();
         for port in PORTS {
             assert_eq!(board.sfr_read(port, SfrRead::Value), 0xFF, "{port:#04x}");
             assert_eq!(board.sfr_read(port, SfrRead::Latch), 0xFF, "{port:#04x}");
         }
-        for kind in [Reset::Software, Reset::Reboot] {
+        for kind in [Reset::Software, Reset::Reboot, Reset::Watchdog] {
             for port in PORTS {
                 board.sfr_write(port, 0x00, SfrWrite::Normal);
             }
-            board.sfr_write(TDR, 0x42, SfrWrite::Normal);
             board.reset(kind);
             for port in PORTS {
                 assert_eq!(board.sfr_read(port, SfrRead::Value), 0xFF, "{kind}");
             }
-            assert_eq!(board.sfr_read(TDR, SfrRead::Value), 0x00, "{kind}");
         }
         assert_eq!(board.take_fault(), None);
+    }
+
+    /// Reads MSTR through DCIR and DDR, LSB first.
+    fn mstr(board: &mut Board) -> [u8; 2] {
+        board.sfr_write(dma_timer::DCIR, 0x0C, SfrWrite::Normal);
+        [
+            board.sfr_read(dma_timer::DDR, SfrRead::Value),
+            board.sfr_read(dma_timer::DDR, SfrRead::Value),
+        ]
+    }
+
+    /// Table 9's bold registers reset on every reset. The other peripheral logic
+    /// resets only with `system_rst_n` (Figure 50), which the watchdog does not drive.
+    #[test]
+    fn only_system_resets_clear_the_peripheral_logic() {
+        use crate::periph::timers::sfr::{TCON, TMOD};
+        const TCON_TR0_TF0: u8 = 0x30;
+        const SCON_TI: u8 = 0x02;
+        /// MSTR = 0x900A: INT5 every 10 ms, as the image programs it.
+        const MSTR_10_MS: [u8; 2] = [0x0A, 0x90];
+        const TEN_MS: u64 = 1_000_000;
+
+        for kind in [Reset::Software, Reset::Reboot, Reset::Watchdog] {
+            let mut board = board();
+            board.sfr_write(TMOD, 0x01, SfrWrite::Normal);
+            board.sfr_write(TCON, TCON_TR0_TF0, SfrWrite::Normal);
+            board.sfr_write(SCON0, SCON_TI, SfrWrite::Normal);
+            board.sfr_write(EIF, EIF_INT5F, SfrWrite::Normal);
+            board.sfr_write(CSREPR, CSREPR_FARM, SfrWrite::Normal);
+            board.sfr_write(DBAR, DBAR_BUS_GR, SfrWrite::Normal);
+            board.sfr_write(TDR, 0x42, SfrWrite::Normal);
+            for byte in MSTR_10_MS {
+                board.sfr_write(dma_timer::DDR, byte, SfrWrite::Normal);
+            }
+            board.sfr_write(dma_timer::DCIR, 0x0C, SfrWrite::Normal);
+            assert_eq!(
+                board.interrupt_requests(),
+                InterruptSet::EMPTY
+                    .with(Interrupt::Timer0)
+                    .with(Interrupt::Uart0)
+                    .with(Interrupt::Int5),
+                "{kind}: requests before the reset"
+            );
+
+            board.reset(kind);
+
+            assert_eq!(board.interrupt_requests(), InterruptSet::EMPTY, "{kind}");
+            for address in [TMOD, TCON, SCON0, EIF] {
+                assert_eq!(board.sfr_read(address, SfrRead::Value), 0, "{kind}");
+            }
+            let system = kind != Reset::Watchdog;
+            assert_eq!(board.farm(), !system, "{kind}: FARM");
+            assert_eq!(
+                board.sfr_read(DBAR, SfrRead::Value),
+                if system { 0 } else { DBAR_BUS_GR },
+                "{kind}: DBAR"
+            );
+            assert_eq!(
+                board.sfr_read(TDR, SfrRead::Value),
+                if system { 0 } else { 0x42 },
+                "{kind}: TDR"
+            );
+            assert_eq!(
+                mstr(&mut board),
+                if system { [0x01, 0x00] } else { MSTR_10_MS },
+                "{kind}: MSTR"
+            );
+            board.tick(TEN_MS, 0x07, 0);
+            assert_eq!(
+                board.sfr_read(EIF, SfrRead::Value) & EIF_INT5F != 0,
+                !system,
+                "{kind}: the millisecond timer keeps running"
+            );
+            assert_eq!(board.take_fault(), None, "{kind}");
+        }
     }
 
     #[test]
