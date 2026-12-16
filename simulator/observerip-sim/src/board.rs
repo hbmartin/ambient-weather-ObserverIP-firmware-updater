@@ -508,7 +508,9 @@ impl Board {
     /// block, the bus grant, the TOE, the MAC and the other startup stubs.
     /// The board keeps xDATA, flash, modeled PHY state and the host-side UART
     /// queues across every reset. Reboot reloads program SRAM from flash.
+    /// A reset request not yet taken is dropped: this reset replaces it.
     pub fn reset(&mut self, kind: Reset) {
+        self.reset = None;
         self.watchdog.reset(kind == Reset::Watchdog);
         self.timers = Timers::new();
         self.uart0.reset();

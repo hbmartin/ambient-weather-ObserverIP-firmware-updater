@@ -393,7 +393,7 @@ pub(crate) mod tests {
     }
 
     /// A client message from `client`, as a broadcast frame.
-    fn client_frame(
+    pub(crate) fn client_frame(
         client: EthernetAddress,
         message_type: DhcpMessageType,
         requested_ip: Option<Ipv4Addr>,

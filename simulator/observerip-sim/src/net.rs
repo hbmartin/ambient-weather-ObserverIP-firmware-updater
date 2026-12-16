@@ -243,7 +243,11 @@ struct Connection {
     socket: SocketHandle,
     /// Bytes from the host that the router socket has not taken yet.
     upstream: Vec<u8>,
-    /// Bytes from the module that the host has not taken yet.
+    /// Bytes from the module that the host has not taken yet. While the module
+    /// is still sending, the relay takes about [`SOCKET_BUFFER`] bytes and leaves
+    /// the rest in the router socket, whose closing window holds the module back.
+    /// After the module's FIN it takes everything: smoltcp discards a socket's
+    /// unread bytes when TIME-WAIT ends, however long the host takes to read.
     downstream: Vec<u8>,
     /// The host stopped sending.
     host_finished: bool,
@@ -368,7 +372,8 @@ impl VirtualLan {
         self.now = now;
         let micros = i64::try_from(now.as_micros()).unwrap_or(i64::MAX);
         let timestamp = Instant::from_micros(micros);
-        let mut changes = Vec::new();
+        // A lease that ran out by now is free for the requests below.
+        let mut changes: Vec<LeaseChange> = self.dhcp.expire(now).into_iter().collect();
         for frame in station.take_transmitted_frames() {
             let Some(handled) = self.dhcp.handle(&frame, now) else {
                 self.wire.inbound.push_back(frame);
@@ -377,7 +382,6 @@ impl VirtualLan {
             self.wire.outbound.extend(handled.reply);
             changes.extend(handled.change);
         }
-        changes.extend(self.dhcp.expire(now));
         self.events
             .extend(changes.into_iter().map(|change| match change {
                 LeaseChange::Bound { client, address } => Event::Leased { client, address },
@@ -606,7 +610,9 @@ impl Connection {
             socket.close();
             self.module_told = true;
         }
-        while socket.can_recv() && self.downstream.len() < SOCKET_BUFFER {
+        // After its FIN the module sends nothing more, so nothing needs holding
+        // back, and bytes left in the socket would not outlast TIME-WAIT.
+        while socket.can_recv() && (self.module_finished || self.downstream.len() < SOCKET_BUFFER) {
             let mut chunk = [0; 4096];
             match socket.recv_slice(&mut chunk) {
                 Ok(0) | Err(_) => break,
@@ -658,6 +664,8 @@ impl Connection {
 mod tests {
     use super::*;
     use smoltcp::socket::dhcpv4;
+    use smoltcp::wire::DhcpMessageType;
+    use socket2::{Domain, Socket, Type};
 
     const MODULE_MAC: [u8; 6] = [0; 6];
     const REQUEST: &[u8] = b"GET /livedata.htm HTTP/1.0\r\n\r\n";
@@ -676,6 +684,13 @@ mod tests {
         Reset,
         /// Receives and never answers.
         Silent,
+        /// Answers one request with this many bytes of [`bulk_byte`] and closes.
+        Bulk(usize),
+    }
+
+    /// Byte `index` of a [`Behavior::Bulk`] answer.
+    fn bulk_byte(index: usize) -> u8 {
+        u8::try_from(index % 251).expect("below 251")
     }
 
     /// A stand-in module: a smoltcp stack with a DHCP client and a server on
@@ -691,6 +706,8 @@ mod tests {
         answered: bool,
         /// What the server received.
         received: Vec<u8>,
+        /// Bytes of a [`Behavior::Bulk`] answer queued so far.
+        sent: usize,
         paused: bool,
     }
 
@@ -716,6 +733,7 @@ mod tests {
                 behavior,
                 answered: false,
                 received: Vec::new(),
+                sent: 0,
                 paused: false,
             }
         }
@@ -763,6 +781,24 @@ mod tests {
                 // Once the router has acknowledged the start of the answer.
                 Behavior::Reset if self.answered && http.send_queue() == 0 && http.is_open() => {
                     http.abort();
+                }
+                Behavior::Bulk(len) if !self.answered && !self.received.is_empty() => {
+                    let sent = &mut self.sent;
+                    if http.can_send() {
+                        http.send(|buffer| {
+                            let count = buffer.len().min(len - *sent);
+                            for (offset, byte) in buffer[..count].iter_mut().enumerate() {
+                                *byte = bulk_byte(*sent + offset);
+                            }
+                            *sent += count;
+                            (count, ())
+                        })
+                        .expect("send");
+                    }
+                    if *sent == len {
+                        http.close();
+                        self.answered = true;
+                    }
                 }
                 _ => {}
             }
@@ -911,6 +947,147 @@ mod tests {
             setup.lan.take_events().last(),
             Some(Event::Closed { .. })
         ));
+    }
+
+    /// How long smoltcp 0.14 keeps a socket in TIME-WAIT before it discards the
+    /// socket's state, unread bytes included.
+    const TIME_WAIT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn bytes_sent_before_the_module_fin_outlast_time_wait() {
+        const LEN: usize = 256 * 1024;
+        let mut setup = Setup::leased(Behavior::Bulk(LEN));
+        // Small kernel buffers, so that the router's own buffers fill up.
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).expect("socket");
+        socket.set_recv_buffer_size(4096).expect("receive buffer");
+        socket.connect(&setup.address.into()).expect("connect");
+        let mut client = TcpStream::from(socket);
+        assert!(setup.run(1_000, |lan, _| !lan.connections.is_empty()));
+        let stream = setup.lan.connections[0].stream.as_ref().expect("open");
+        SockRef::from(stream)
+            .set_send_buffer_size(4096)
+            .expect("send buffer");
+        client.write_all(REQUEST).expect("request");
+        // The router sends the first FIN, so its socket is the one in TIME-WAIT.
+        client.shutdown(Shutdown::Write).expect("half-close");
+        client.set_nonblocking(true).expect("non-blocking");
+
+        let router_state = |lan: &VirtualLan| {
+            let socket = lan.connections[0].socket;
+            lan.sockets.get::<tcp::Socket>(socket).state()
+        };
+        // Read more slowly than the module sends, until its FIN arrives.
+        let mut response = Vec::new();
+        let in_time_wait = setup.run(20_000, |lan, _| {
+            if router_state(lan) == tcp::State::TimeWait {
+                return true;
+            }
+            let mut chunk = [0; 1024];
+            match client.read(&mut chunk) {
+                Ok(0) => panic!("the stream ended after {} bytes", response.len()),
+                Ok(read) => response.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("{error}"),
+            }
+            false
+        });
+        assert!(in_time_wait, "the module finished after {}", response.len());
+        let connection = &setup.lan.connections[0];
+        let unread = setup
+            .lan
+            .sockets
+            .get::<tcp::Socket>(connection.socket)
+            .recv_queue();
+        let held = connection.downstream.len() + unread;
+        // More than the relay takes while the module is still sending, which is
+        // under SOCKET_BUFFER plus one 4 KiB read.
+        assert!(
+            held >= SOCKET_BUFFER + 4096,
+            "the router holds only {held} bytes for the host"
+        );
+
+        // The host reads nothing until TIME-WAIT is over.
+        let stalled = setup.clock;
+        while setup.clock < stalled + TIME_WAIT + Duration::from_secs(1) {
+            setup.clock += Duration::from_millis(100);
+            setup.module.poll(setup.clock);
+            setup.lan.poll(setup.clock, &mut setup.module);
+        }
+        assert_eq!(router_state(&setup.lan), tcp::State::Closed, "expired");
+        let connection = &setup.lan.connections[0];
+        assert!(connection.stream.is_some() && !connection.downstream.is_empty());
+
+        let (rest, ended) = setup.read_to_end(&mut client);
+        ended.expect("a clean end");
+        response.extend_from_slice(&rest);
+        assert_eq!(response.len(), LEN, "every byte before the module's FIN");
+        let wrong = response
+            .iter()
+            .enumerate()
+            .position(|(index, &byte)| byte != bulk_byte(index));
+        assert_eq!(wrong, None, "the bytes arrive in order");
+        assert!(setup.run(1_000, |lan, _| lan.connections.is_empty()));
+        assert!(matches!(
+            setup.lan.take_events().last(),
+            Some(Event::Closed { .. })
+        ));
+    }
+
+    /// A station that sends the frames it is given.
+    #[derive(Debug, Default)]
+    struct Script {
+        outgoing: Vec<Vec<u8>>,
+    }
+
+    impl Station for Script {
+        fn take_transmitted_frames(&mut self) -> Vec<Vec<u8>> {
+            std::mem::take(&mut self.outgoing)
+        }
+
+        fn receive_frame(&mut self, _: &[u8]) -> Delivery {
+            Delivery::Accepted
+        }
+    }
+
+    #[test]
+    fn a_lease_that_runs_out_is_free_for_a_request_at_that_moment() {
+        let request = |client| {
+            dhcp::tests::client_frame(
+                EthernetAddress(client),
+                DhcpMessageType::Request,
+                Some(DEFAULT_LEASE.address),
+                Some(DEFAULT_LEASE.router),
+            )
+        };
+        let (first, second) = ([2, 0, 0, 0, 0, 0x0A], [2, 0, 0, 0, 0, 0x0B]);
+        let address = DEFAULT_LEASE.address;
+        let mut lan = VirtualLan::new(DEFAULT_LEASE);
+        let taken = Duration::from_secs(1);
+        let mut station = Script {
+            outgoing: vec![request(first)],
+        };
+        lan.poll(taken, &mut station);
+        assert_eq!(
+            lan.take_events(),
+            [Event::Leased {
+                client: first,
+                address
+            }]
+        );
+
+        let expiry = taken + Duration::from_secs(u64::from(DEFAULT_LEASE.seconds));
+        station.outgoing.push(request(second));
+        lan.poll(expiry, &mut station);
+        assert_eq!(
+            lan.take_events(),
+            [
+                Event::LeaseExpired { client: first },
+                Event::Leased {
+                    client: second,
+                    address
+                },
+            ]
+        );
     }
 
     #[test]

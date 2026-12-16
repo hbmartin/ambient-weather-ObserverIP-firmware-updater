@@ -25,7 +25,7 @@ URL is http://HOST[:PORT][/PAGE], where PAGE has no query and defaults to
 /livedata.htm. The probe only sends GET requests for PAGE.
 
 A request counts as served only with a complete response: the end of its
-headers, as many body bytes as a Content-Length gives, an HTML page that ends
+headers, exactly the body bytes a Content-Length gives, an HTML page that ends
 in </html>, and for /livedata.htm the Live Data title. Each request gets 30 s
 from connecting to its last byte.
 
@@ -329,9 +329,11 @@ fn fetch(target: &Target, request: &[u8], deadline: Instant) -> Outcome {
     }
 }
 
-/// The status and body length of a whole response, or what is missing. The
-/// firmware ends an HTML page only by closing the connection, so an HTML body
-/// must end in `</html>`, and a page with a `marker` must contain it.
+/// The status and body length of a whole response, or what is wrong with it. A
+/// `Content-Length` gives the body's exact length (RFC 9112 §6.3). The firmware
+/// ends an HTML page only by closing the connection, so an HTML body must end
+/// in `</html>` whether or not it has a length, and a page with a `marker` must
+/// contain it.
 fn complete_response(response: &[u8], marker: Option<&str>) -> Result<(u16, usize), String> {
     let status = status(response).ok_or("no HTTP status line")?;
     let header_end = find(response, b"\r\n\r\n")
@@ -349,7 +351,14 @@ fn complete_response(response: &[u8], marker: Option<&str>) -> Result<(u16, usiz
                 body.len()
             ));
         }
-    } else if status == 200
+        if body.len() > length {
+            return Err(format!(
+                "{} bytes followed the {length}-byte body",
+                body.len() - length
+            ));
+        }
+    }
+    if status == 200
         && header(&headers, "content-type").is_some_and(|kind| kind.starts_with("text/html"))
         && !body
             .trim_ascii_end()
@@ -797,6 +806,41 @@ mod tests {
         ));
         assert_eq!(status(b"HTTP/1.1 404 Not Found\r\n"), Some(404));
         assert_eq!(status(b"SSH-2.0"), None);
+    }
+
+    #[test]
+    fn a_content_length_bounds_the_body_and_html_still_needs_its_end() {
+        let marker = target_marker();
+        for (response, error) in [
+            (
+                &b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\n\r\n\
+                   <html><title>LiveData</title></html>"[..],
+                "36 bytes followed the 0-byte body",
+            ),
+            (
+                b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nContent-Length: 29\r\n\r\n\
+                  <html><title>LiveData</title>",
+                "before </html>",
+            ),
+        ] {
+            match complete_response(response, marker) {
+                Err(got) => assert!(got.contains(error), "{got}"),
+                Ok(served) => panic!("{served:?} for {response:?}"),
+            }
+        }
+        let page = b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nContent-Length: 36\r\n\r\n\
+                     <html><title>LiveData</title></html>";
+        assert_eq!(complete_response(page, marker), Ok((200, 36)));
+        let asset = b"HTTP/1.0 200 OK\r\nContent-Type: text/css\r\nContent-Length: 11\r\n\r\n\
+                      p{margin:0}";
+        assert_eq!(complete_response(asset, None), Ok((200, 11)));
+    }
+
+    /// The marker a request for the default page checks.
+    fn target_marker() -> Option<&'static str> {
+        Target::parse("http://127.0.0.1:8080")
+            .expect("URL")
+            .marker()
     }
 
     #[test]
