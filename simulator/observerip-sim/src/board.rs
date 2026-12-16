@@ -1128,7 +1128,7 @@ mod tests {
         let address = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
         let mut board = board();
         board.set_mac_address(address);
-        board.set_receive_ring_end(RingEnd::Skip);
+        board.set_receive_ring_end(RingEnd::Drop);
         for kind in [Reset::Software, Reset::Reboot, Reset::Watchdog] {
             board.reset(kind);
             board.sfr_write(mac::MCIR, MACAR, SfrWrite::Normal);
@@ -1138,7 +1138,7 @@ mod tests {
             // MDR reads NODE_ADDR 0, the last octet on the wire, first.
             assert_eq!(macar, [0x55, 0x44, 0x33, 0x22, 0x11, 0x02], "after {kind}");
             assert_eq!(board.mac_address(), address, "after {kind}");
-            assert_eq!(board.toe.ring_end(), RingEnd::Skip, "after {kind}");
+            assert_eq!(board.toe.ring_end(), RingEnd::Drop, "after {kind}");
         }
         assert_eq!(board.take_fault(), None);
     }

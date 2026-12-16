@@ -683,9 +683,19 @@ impl Toe {
                 address: u32::from(head) << 8,
             });
         }
-        if !(ETHERNET_HEADER..=MAX_FRAME).contains(&length) || !ring.contains(next) {
+        let problem = if length < ETHERNET_HEADER {
+            // The image enqueues one when it answers TCP before it has an address.
+            Some("TPBR packet record shorter than an Ethernet header")
+        } else if length > MAX_FRAME {
+            Some("TPBR packet record longer than a frame")
+        } else if !ring.contains(next) {
+            Some("TPBR packet record whose NPR is outside the ring")
+        } else {
+            None
+        };
+        if let Some(what) = problem {
             return Err(Fault::Unmodeled {
-                what: "TPBR packet record",
+                what,
                 address: u32::from(head) << 8,
             });
         }
@@ -1328,6 +1338,39 @@ mod tests {
         write(&mut toe, TL4CMR, &[TL4CMR_SP]);
         toe.transfer(&mut xram, &mut mac, true).expect("empty ring");
         assert_eq!(read(&mut toe, TSR, 1), [TSR_TPBRE]);
+    }
+
+    #[test]
+    fn transmit_records_the_datasheet_leaves_open_stop() {
+        for (length, next, what) in [
+            (0, 0x71_u16, "shorter than an Ethernet header"),
+            (MAX_FRAME + 1, 0x77, "longer than a frame"),
+            (60, 0x6F, "NPR is outside the ring"),
+        ] {
+            let (mut toe, mut xram, mut mac) = setup();
+            let [length_high, length_low] = u16::try_from(length).expect("short").to_be_bytes();
+            let [next_high, next_low] = next.to_be_bytes();
+            let start = usize::from(TX.0) * PAGE;
+            xram[start..start + RECORD_HEADER].copy_from_slice(&[
+                next_high,
+                next_low,
+                length_high,
+                length_low,
+                TCP,
+                0,
+            ]);
+            put(&mut xram, BDP_THPR, TX.0);
+            put(&mut xram, BDP_TTPR, 0x71);
+            write(&mut toe, TL4CMR, &[TL4CMR_SP]);
+            match toe.transfer(&mut xram, &mut mac, true) {
+                Err(Fault::Unmodeled { what: got, address }) => {
+                    assert!(got.ends_with(what), "{got}");
+                    assert_eq!(address, u32::from(TX.0) << 8);
+                }
+                other => panic!("{other:?} for a {length}-byte record"),
+            }
+            assert!(mac.take_transmitted().is_empty());
+        }
     }
 
     #[test]
