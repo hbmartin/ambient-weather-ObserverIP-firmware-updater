@@ -70,3 +70,15 @@ _Avoid_: Snapshot, disk image
 
 A stop the **Simulator** makes when the **Firmware image** uses hardware behavior that the **Simulator** does not model.
 _Avoid_: Crash, error
+
+**Watchdog reset**
+
+A restart of the AX11015 CPU core triggered by the watchdog timer. The GPIO port latches retain their values.
+
+**Software reset**
+
+A reset requested by the **Firmware image** that restarts the CPU and resets peripheral logic, including the GPIO port latches.
+
+**Software reboot**
+
+A reset requested by the **Firmware image** that resets the CPU and peripheral logic and reruns the boot loader's program mirroring.

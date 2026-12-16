@@ -149,8 +149,8 @@ fn trace_includes_the_instruction_that_faulted() {
     let directory = ScratchDir::new("fault-trace");
     let firmware = firmware(&directory, 0x30);
     let boot = directory.path().join("loader.bin");
-    // MOV A,#0x01 ; MOV 0xB1,#0x42 (an unmodeled SFR, so the write faults).
-    fs::write(&boot, [0x74, 0x01, 0x75, 0xB1, 0x42]).expect("write boot fixture");
+    // MOV A,#0x01 ; MOV A,0xB1 (the unmodeled SFR read faults and returns zero).
+    fs::write(&boot, [0x74, 0x01, 0xE5, 0xB1]).expect("write boot fixture");
 
     let (output, diagnostics) = diag(
         sim()
@@ -158,13 +158,71 @@ fn trace_includes_the_instruction_that_faulted() {
             .arg(&firmware)
             .arg("--boot-image")
             .arg(&boot)
-            .args(["--trace", "4"]),
+            .args(["--trace", "1"]),
     );
     assert!(!output.status.success(), "{diagnostics}");
-    assert!(diagnostics.contains("000002  75 B1 42"), "{diagnostics}");
+    let mut lines = diagnostics.lines();
+    let trace = lines.next().expect("trace row");
+    assert!(trace.starts_with("000002  E5 B1"), "{diagnostics}");
+    assert!(trace.contains("PC=000004 A=00"), "{diagnostics}");
     assert!(
-        diagnostics.contains("instruction at 0x000002: unmodeled SFR write 0xb1"),
+        lines
+            .next()
+            .is_some_and(|line| line.starts_with("2 instructions,")),
         "{diagnostics}"
     );
-    assert!(diagnostics.contains("2 instructions,"), "{diagnostics}");
+    assert!(
+        diagnostics.contains("instruction at 0x000002: unmodeled SFR read 0xb1"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn trace_includes_faults_fetching_the_opcode_or_operand() {
+    let directory = ScratchDir::new("fetch-fault-trace");
+    let state = directory.path().join("module.flash");
+    let mut flash = vec![ERASED; FLASH_SIZE];
+    flash[..10].copy_from_slice(&[
+        0x75, 0xEB, 0xAA, // MOV TA,#0xAA
+        0x75, 0xEB, 0x55, // MOV TA,#0x55
+        0x75, 0x9D, 0x02, // MOV ACON,#0x02 (FLAT mode)
+        0x02, // LJMP to the address below
+    ]);
+    flash[FLASH_SIZE - 1] = 0x74; // MOV A,#immediate with an unmapped operand.
+
+    for (address, accumulator) in [(0x07FFFF_u32, "FF"), (0x080000, "00")] {
+        flash[10..13].copy_from_slice(&address.to_be_bytes()[1..]);
+        fs::write(&state, &flash).expect("write flash fixture");
+        let (output, diagnostics) = diag(
+            sim()
+                .args(["run", "--flash-state"])
+                .arg(&state)
+                .args(["--trace", "1"]),
+        );
+        assert!(!output.status.success(), "{diagnostics}");
+        let mut lines = diagnostics.lines();
+        let trace = lines.next().expect("trace row");
+        assert!(
+            trace.starts_with(&format!(
+                "{address:06X}  <unmapped program address 0x080000>"
+            )),
+            "{diagnostics}"
+        );
+        assert!(
+            trace.contains(&format!("PC=080001 A={accumulator}")),
+            "{diagnostics}"
+        );
+        assert!(
+            lines
+                .next()
+                .is_some_and(|line| line.starts_with("5 instructions,")),
+            "{diagnostics}"
+        );
+        assert!(
+            diagnostics.contains(&format!(
+                "instruction at {address:#08x}: program read at unmapped address 0x080000"
+            )),
+            "{diagnostics}"
+        );
+    }
 }

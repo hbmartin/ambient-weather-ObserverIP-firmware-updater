@@ -20,6 +20,8 @@ The firmware's UART0 console goes to stdout. The run summary and stops go to std
 | `--boot-image PATH` | Use a real boot loader below `0x6000` instead of the built-in shim |
 | `--break ADDR`, `--trace N` | Stop before ADDR and print the last N executed instructions or interrupt entries with registers |
 
+When a retired instruction has an unmapped opcode or operand fetch, the trace shows the instruction address, unavailable program address, and post-step registers.
+
 `observerip-sim dis <bin> <addr> [count]` disassembles mapped program bytes in FLAT mode. It reports the first unmapped address if an opcode or operand cannot be fetched. `info` prints the image header and CRC.
 
 ## First and second boot
@@ -86,10 +88,10 @@ The shim's version of `0x003F00` runs from program SRAM with interrupts off. It 
 | Millisecond timer | §4.7.3, §4.11.4, Table 27 | MSTR through DCIR/DDR, SDSTSR, INT5 |
 | UART0/1 | §4.12 | Modes 0–3 timing; UART0 goes to stdout |
 | Watchdog | §4.9 | Intervals, WDIF interrupt, reset 512 clocks later, timed access |
-| Resets | §4.2, CSREPR | SW_RST, SW_RBT, watchdog reset |
+| Resets | §4.2, CSREPR, §4.9.3 | SW_RST and SW_RBT reset the CPU and peripheral logic. The watchdog resets the CPU core. |
 | Ethernet PHY | §4.16 | EPCR/EPDR register access and auto-negotiation to 100 Mb/s full duplex while powered |
 
-The startup stubs retain GPIO port latch values for P0–P3 and byte values for the MAC, TCP/IP offload engine, and I²C command and data registers. Each data register holds its last written byte. The port latches reset to `0xFF` and the other stubs to `0x00` (datasheet pp. 102, 165, 169, 195, 231), so `MOVX @R0`/`@R1` addresses page `0xFF` until P2 is written. These stubs supply no GPIO pin behavior, network traffic, or I²C transactions. The shim can grant the DMA bus through DBAR, whose request bit stays clear. Requests to enter STOP or power management mode (PMM) stop with a PCON diagnostic.
+The startup stubs retain GPIO port latch values for P0–P3 and byte values for the MAC, TCP/IP offload engine, and I²C command and data registers. Each data register holds its last written byte. At power-on and on software reset or reboot, the port latches reset to `0xFF` and the other stubs to `0x00` (datasheet pp. 102, 165, 169, 195, 231). After those resets, `MOVX @R0`/`@R1` uses page `0xFF` until P2 is written. A watchdog reset preserves the latches and the current P2 page. These stubs supply no GPIO pin behavior, network traffic, or I²C transactions. The shim can grant the DMA bus through DBAR, whose request bit stays clear. Requests to enter STOP or power management mode (PMM) stop with a PCON diagnostic.
 
 The image programs MSTR once, to `0x900A`: an interrupt every 10 ms that advances a 32-bit tick count at xDATA `0x471B` (`0x049FD7`). It never starts a software DMA transfer during boot, so setting SDCSR.GO stops the run.
 

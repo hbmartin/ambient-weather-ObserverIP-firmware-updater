@@ -45,9 +45,9 @@ const CSREPR_ICD: u8 = 0x20;
 const P0: u8 = 0x80;
 const P1: u8 = 0x90;
 const P3: u8 = 0xB0;
-/// Reset value of the P0–P3 latches, whose pins float high (datasheet p.165). The
-/// other startup latches reset to 0x00: DBAR (p.102), TCIR and TDR (p.169), MCIR
-/// and MDR (p.195), I2CCIR and I2CDR (p.231).
+/// Reset value of the P0–P3 latches, which releases the open-drain outputs
+/// (datasheet p.165). The other startup latches reset to 0x00: DBAR (p.102),
+/// TCIR and TDR (p.169), MCIR and MDR (p.195), I2CCIR and I2CDR (p.231).
 const PORT_RESET: u8 = 0xFF;
 const I2CCIR: u8 = 0x96;
 const I2CDR: u8 = 0x97;
@@ -87,7 +87,8 @@ const EIF_WRITABLE: u8 = 0x18;
 const TCON_IE0: u8 = 1 << 1;
 const TCON_IE1: u8 = 1 << 3;
 
-/// A reset that restarts the CPU and the peripheral logic (§4.2, Figure 50).
+/// A reset that restarts the CPU. Software reset and reboot also reset peripheral
+/// logic (§4.2, Figure 50). A watchdog reset targets the CPU core (§4.9).
 ///
 /// None of them clears memory: the image relies on xDATA surviving a software reset
 /// (it sets `0x44D9` before CSREPR.SW_RST at `0x04F121` and tests it at
@@ -390,14 +391,19 @@ impl Board {
         self.reset.take()
     }
 
-    /// Returns the peripheral logic to its reset state, keeping memory, flash, the
-    /// PHY and the bytes the host has not exchanged with the UARTs.
+    /// Applies the reset to the board. A watchdog reset only updates watchdog
+    /// state here. Software reset and reboot reset peripheral logic while keeping
+    /// memory, flash, the PHY and the bytes the host has not exchanged with the UARTs.
     pub fn reset(&mut self, kind: Reset) {
+        self.watchdog.reset(kind == Reset::Watchdog);
+        if kind == Reset::Watchdog {
+            return;
+        }
+
         self.timers = Timers::new();
         self.uart0.reset();
         self.uart1.reset();
         self.dma_timer = DmaTimer::new();
-        self.watchdog.reset(kind == Reset::Watchdog);
         self.eif = 0;
         self.csrepr = 0;
         self.sfr = Self::reset_sfr_latches();
@@ -724,7 +730,7 @@ mod tests {
             assert_eq!(board.sfr_read(port, SfrRead::Value), 0xFF, "{port:#04x}");
             assert_eq!(board.sfr_read(port, SfrRead::Latch), 0xFF, "{port:#04x}");
         }
-        for kind in [Reset::Software, Reset::Reboot, Reset::Watchdog] {
+        for kind in [Reset::Software, Reset::Reboot] {
             for port in PORTS {
                 board.sfr_write(port, 0x00, SfrWrite::Normal);
             }
