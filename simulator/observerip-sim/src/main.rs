@@ -249,6 +249,7 @@ fn save_flash(path: &Path, flash: &[u8]) -> io::Result<()> {
 
 enum TraceEvent {
     Instruction(disasm::Instruction),
+    UndecodedInstruction { pc: u32, error: io::Error },
     Interrupt { pc: u32, source: Interrupt },
 }
 
@@ -256,6 +257,9 @@ impl TraceEvent {
     fn print(&self, registers: &Registers) {
         match self {
             Self::Instruction(instruction) => eprintln!("{instruction:<44} {registers}"),
+            Self::UndecodedInstruction { pc, error } => {
+                eprintln!("{pc:06X}  <{error}>  {registers}");
+            }
             Self::Interrupt { pc, source } => {
                 let vector = source.vector();
                 eprintln!("{pc:06X}  interrupt {source:?} -> {vector:#08x}  {registers}");
@@ -287,12 +291,14 @@ fn simulate(args: &[OsString]) -> CliResult {
         if let Some(decoded) = decoded {
             let event = match &result {
                 Ok(Step::Instruction { .. }) => Some(TraceEvent::Instruction(decoded?)),
-                // A fault stops the run after its instruction retired. Its bytes fail to
-                // decode only when the fetch itself was unmapped, which the fault names.
+                // A faulting instruction retired even if some of its bytes were unmapped.
                 Err(StepError::Fault {
-                    step: Step::Instruction { .. },
+                    step: Step::Instruction { pc, .. },
                     ..
-                }) => decoded.ok().map(TraceEvent::Instruction),
+                }) => Some(match decoded {
+                    Ok(instruction) => TraceEvent::Instruction(instruction),
+                    Err(error) => TraceEvent::UndecodedInstruction { pc: *pc, error },
+                }),
                 Ok(Step::Interrupt(source))
                 | Err(StepError::Fault {
                     step: Step::Interrupt(source),
