@@ -311,7 +311,8 @@ fn parse_mac_address(text: &OsString) -> Result<[u8; 6], Box<dyn Error>> {
     let mut octets = text.split(['-', ':']);
     for byte in &mut address {
         let octet = octets.next().ok_or_else(invalid)?;
-        if octet.len() != 2 {
+        // from_str_radix also takes a sign, as in "+1".
+        if octet.len() != 2 || !octet.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(invalid().into());
         }
         *byte = u8::from_str_radix(octet, 16).map_err(|_| invalid())?;
@@ -705,6 +706,8 @@ mod tests {
             "00-0E-C6-00-00",
             "00-0E-C6-00-00-01-02",
             "0-0E-C6-00-00-01",
+            "+1-0E-C6-00-00-01",
+            "00-0E-C6-00-00-+1",
             "01-00-5E-00-00-01",
         ] {
             assert_eq!(mac(invalid), None, "{invalid}");
