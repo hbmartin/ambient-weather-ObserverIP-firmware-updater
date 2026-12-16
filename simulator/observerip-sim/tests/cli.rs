@@ -143,3 +143,28 @@ fn trace_keeps_the_executed_bytes_after_a_flash_remap() {
     assert!(diagnostics.contains("004000  75 8F 04"), "{diagnostics}");
     assert!(diagnostics.contains("MOV CSREPR,#0x04"), "{diagnostics}");
 }
+
+#[test]
+fn trace_includes_the_instruction_that_faulted() {
+    let directory = ScratchDir::new("fault-trace");
+    let firmware = firmware(&directory, 0x30);
+    let boot = directory.path().join("loader.bin");
+    // MOV A,#0x01 ; MOV 0xB1,#0x42 (an unmodeled SFR, so the write faults).
+    fs::write(&boot, [0x74, 0x01, 0x75, 0xB1, 0x42]).expect("write boot fixture");
+
+    let (output, diagnostics) = diag(
+        sim()
+            .arg("run")
+            .arg(&firmware)
+            .arg("--boot-image")
+            .arg(&boot)
+            .args(["--trace", "4"]),
+    );
+    assert!(!output.status.success(), "{diagnostics}");
+    assert!(diagnostics.contains("000002  75 B1 42"), "{diagnostics}");
+    assert!(
+        diagnostics.contains("instruction at 0x000002: unmodeled SFR write 0xb1"),
+        "{diagnostics}"
+    );
+    assert!(diagnostics.contains("2 instructions,"), "{diagnostics}");
+}

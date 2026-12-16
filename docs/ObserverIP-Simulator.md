@@ -89,7 +89,7 @@ The shim's version of `0x003F00` runs from program SRAM with interrupts off. It 
 | Resets | §4.2, CSREPR | SW_RST, SW_RBT, watchdog reset |
 | Ethernet PHY | §4.16 | EPCR/EPDR register access and auto-negotiation to 100 Mb/s full duplex while powered |
 
-The startup stubs retain GPIO port latch values for P0–P3 and byte values for the MAC, TCP/IP offload engine, and I²C command and data registers. Each data register holds its last written byte. These stubs supply no GPIO pin behavior, network traffic, or I²C transactions. The shim can grant the DMA bus through DBAR, whose request bit stays clear. Requests to enter STOP or power management mode (PMM) stop with a PCON diagnostic.
+The startup stubs retain GPIO port latch values for P0–P3 and byte values for the MAC, TCP/IP offload engine, and I²C command and data registers. Each data register holds its last written byte. The port latches reset to `0xFF` and the other stubs to `0x00` (datasheet pp. 102, 165, 169, 195, 231), so `MOVX @R0`/`@R1` addresses page `0xFF` until P2 is written. These stubs supply no GPIO pin behavior, network traffic, or I²C transactions. The shim can grant the DMA bus through DBAR, whose request bit stays clear. Requests to enter STOP or power management mode (PMM) stop with a PCON diagnostic.
 
 The image programs MSTR once, to `0x900A`: an interrupt every 10 ms that advances a 32-bit tick count at xDATA `0x471B` (`0x049FD7`). It never starts a software DMA transfer during boot, so setting SDCSR.GO stops the run.
 

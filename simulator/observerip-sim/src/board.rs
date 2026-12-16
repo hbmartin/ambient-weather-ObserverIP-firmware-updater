@@ -45,6 +45,10 @@ const CSREPR_ICD: u8 = 0x20;
 const P0: u8 = 0x80;
 const P1: u8 = 0x90;
 const P3: u8 = 0xB0;
+/// Reset value of the P0–P3 latches, whose pins float high (datasheet p.165). The
+/// other startup latches reset to 0x00: DBAR (p.102), TCIR and TDR (p.169), MCIR
+/// and MDR (p.195), I2CCIR and I2CDR (p.231).
+const PORT_RESET: u8 = 0xFF;
 const I2CCIR: u8 = 0x96;
 const I2CDR: u8 = 0x97;
 const TCIR: u8 = 0xAE;
@@ -277,7 +281,7 @@ impl Board {
             flash: Flash::new(flash),
             program_sram: vec![0; PROGRAM_SRAM_SIZE].into_boxed_slice(),
             xram: vec![0; XRAM_SIZE].into_boxed_slice(),
-            sfr: [0; 128],
+            sfr: Self::reset_sfr_latches(),
             sfr_use: SfrUse::default(),
             clock,
             csrepr: 0,
@@ -396,7 +400,7 @@ impl Board {
         self.watchdog.reset(kind == Reset::Watchdog);
         self.eif = 0;
         self.csrepr = 0;
-        self.sfr = [0; 128];
+        self.sfr = Self::reset_sfr_latches();
         if kind == Reset::Reboot {
             self.boot_load();
         }
@@ -415,6 +419,15 @@ impl Board {
 
     fn record(&mut self, fault: Fault) {
         self.fault.get_or_insert(fault);
+    }
+
+    /// The startup SFR latches as reset leaves them.
+    fn reset_sfr_latches() -> [u8; 128] {
+        let mut latches = [0; 128];
+        for port in [P0, P1, sfr::P2, P3] {
+            latches[usize::from(port & 0x7F)] = PORT_RESET;
+        }
+        latches
     }
 
     fn sfr_value(&self, address: u8) -> u8 {
@@ -701,6 +714,28 @@ mod tests {
         assert_eq!(board.code_read(0x0010), 0x42);
         board.reset(Reset::Reboot);
         assert_eq!(board.code_read(0x0010), 0x10);
+    }
+
+    #[test]
+    fn port_latches_reset_high() {
+        const PORTS: [u8; 4] = [P0, P1, sfr::P2, P3];
+        let mut board = board();
+        for port in PORTS {
+            assert_eq!(board.sfr_read(port, SfrRead::Value), 0xFF, "{port:#04x}");
+            assert_eq!(board.sfr_read(port, SfrRead::Latch), 0xFF, "{port:#04x}");
+        }
+        for kind in [Reset::Software, Reset::Reboot, Reset::Watchdog] {
+            for port in PORTS {
+                board.sfr_write(port, 0x00, SfrWrite::Normal);
+            }
+            board.sfr_write(TDR, 0x42, SfrWrite::Normal);
+            board.reset(kind);
+            for port in PORTS {
+                assert_eq!(board.sfr_read(port, SfrRead::Value), 0xFF, "{kind}");
+            }
+            assert_eq!(board.sfr_read(TDR, SfrRead::Value), 0x00, "{kind}");
+        }
+        assert_eq!(board.take_fault(), None);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use observerip_sim::boot::BootRegion;
 use observerip_sim::cpu::{AddressMode, Interrupt, Registers, Step};
 use observerip_sim::disasm;
 use observerip_sim::image::{ENTRY_ADDRESS, FLASH_SIZE, FirmwareImage};
-use observerip_sim::machine::Machine;
+use observerip_sim::machine::{Machine, StepError};
 
 const USAGE: &str = "\
 Usage:
@@ -283,19 +283,36 @@ fn simulate(args: &[OsString]) -> CliResult {
         let decoded = (options.trace_len > 0)
             .then(|| decode_mapped(machine.board(), machine.cpu().mode(), pc));
 
-        let step = match machine.step() {
-            Ok(step) => step,
-            Err(error) => break Err(error),
-        };
+        let result = machine.step();
         if let Some(decoded) = decoded {
-            let event = match step {
-                Step::Instruction { .. } => TraceEvent::Instruction(decoded?),
-                Step::Interrupt(source) => TraceEvent::Interrupt { pc, source },
+            let event = match &result {
+                Ok(Step::Instruction { .. }) => Some(TraceEvent::Instruction(decoded?)),
+                // A fault stops the run after its instruction retired. Its bytes fail to
+                // decode only when the fetch itself was unmapped, which the fault names.
+                Err(StepError::Fault {
+                    step: Step::Instruction { .. },
+                    ..
+                }) => decoded.ok().map(TraceEvent::Instruction),
+                Ok(Step::Interrupt(source))
+                | Err(StepError::Fault {
+                    step: Step::Interrupt(source),
+                    ..
+                }) => Some(TraceEvent::Interrupt {
+                    pc,
+                    source: *source,
+                }),
+                // An undefined opcode or a trapped vector executed nothing.
+                Err(_) => None,
             };
-            if trace.len() == options.trace_len {
-                trace.pop_front();
+            if let Some(event) = event {
+                if trace.len() == options.trace_len {
+                    trace.pop_front();
+                }
+                trace.push_back((event, machine.cpu().registers()));
             }
-            trace.push_back((event, machine.cpu().registers()));
+        }
+        if let Err(error) = result {
+            break Err(error);
         }
 
         let retired = machine.cpu().instructions();
