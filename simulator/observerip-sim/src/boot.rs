@@ -8,9 +8,9 @@
 //! - **Reset.** The core starts at `0x000000` in LARGE mode (§4.4), but the image's
 //!   reset jump at [`ENTRY_ADDRESS`] is a FLAT-mode `LJMP`. The shim clears
 //!   CSREPR.FARM, switches to FLAT mode with the timed-access sequence the image
-//!   itself uses at `0x009A52`, then jumps there. A watchdog reset leaves FARM as it
-//!   was (Figure 50 gives the watchdog no path to the system reset), and with FARM
-//!   set the jump would land in the boot sector.
+//!   itself uses at `0x009A52`, then jumps there. The simulator keeps FARM across a
+//!   watchdog reset, following the reset split in Figure 50. With FARM set, the
+//!   jump would land in the boot sector.
 //! - **Interrupt vectors.** Hardware vectors to `0x03 + 8·i` (Table 18). The image
 //!   relocates its vector table to `VECTOR_BASE + v`, so each vector the image
 //!   implements jumps to its relocated slot. `docs/ObserverIP-Simulator.md` records

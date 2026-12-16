@@ -13,6 +13,19 @@ target/release/observerip-sim run WH26x2_v4.6.2_0xB064B0E2.bin --flash-state mod
 
 The firmware's UART0 console goes to stdout. The run summary and stops go to stderr. With `--flash-state`, the simulator saves complete flash states during and after the run and uses private file permissions on macOS and Linux. Each save replaces the destination atomically. If two runs write to the same path, the last successful save takes precedence. Start a fresh boot from an existing flash state by passing its path and leaving out the firmware argument.
 
+### Upgrade an older flash state
+
+An existing flash state boots the shim saved inside it. Use `upgrade-shim` to copy a state created with the built-in shim before the FARM fix, then pass the new path to `run`.
+
+```sh
+target/release/observerip-sim upgrade-shim module.flash module-upgraded.flash
+target/release/observerip-sim run --flash-state module-upgraded.flash
+```
+
+The upgrade checks the entire 16 KiB boot sector against the known old shim before replacing its reset code. The copy retains the saved configuration, firmware and every other flash byte. The command keeps the source file and requires a new destination on a filesystem that supports hard links. It rejects custom loaders and states that already contain the fix.
+
+### Run options
+
 | Option | Effect |
 | --- | --- |
 | `--max-instructions N` | Stop after N retired instructions (default 100,000,000). Interrupt entry uses clocks and does not count against this limit. |
@@ -49,7 +62,7 @@ The image starts at `0x6000`. Flash below it holds the vendor boot loader, which
 
 | Need | Evidence | Shim |
 | --- | --- | --- |
-| Reset | The core starts in LARGE mode at `0x0000`, but the image's reset jump at `0x601F` is a FLAT `LJMP`. A watchdog reset leaves CSREPR.FARM set if the configuration store had set it | `CSREPR.FARM=0; TA=AA,55; ACON=02`, then `LJMP 0x00601F` |
+| Reset | The core starts in LARGE mode at `0x0000`, and the image's reset jump at `0x601F` is a FLAT `LJMP`. The simulator keeps CSREPR.FARM across a watchdog reset if the configuration store had set it | `CSREPR.FARM=0; TA=AA,55; ACON=02`, then `LJMP 0x00601F` |
 | Interrupt vectors | Hardware vectors to `0x03 + 8·i` (Table 18); the image's handlers sit at `0x6020 + v` | `LJMP 0x6020+v` for the vectors in the table below |
 | INT2 (DMA) | The datasheet requires the INT2 routine in program SRAM (§4.6.2) | Grants the bus (`DBAR.BUS_GR`) and waits for `BUS_REQ` to clear |
 | Configuration store | See [Configuration block](#configuration-block) | Erases SA1 and programs the block at `0x4000` |
@@ -88,14 +101,18 @@ The shim's version of `0x003F00` runs from program SRAM with interrupts off. It 
 | Millisecond timer | §4.7.3, §4.11.4, Table 27 | MSTR through DCIR/DDR, SDSTSR, INT5 |
 | UART0/1 | §4.12 | Modes 0–3 timing; UART0 goes to stdout |
 | Watchdog | §4.9 | Intervals, WDIF interrupt, reset 512 clocks later, timed access |
-| Resets | §4.2, Figure 50, Table 9, CSREPR, §4.9.3 | Every reset restores the registers Table 9 marks as CPU core related to their reset values: the core, interrupt controls, P0–P3, Timers 0–2, UART0/1 and WDCON (except WTRF, and EWT after a watchdog reset). SW_RST and SW_RBT also reset CSREPR, the millisecond timer and the other peripheral registers. The watchdog leaves those as they were. |
+| Resets | §4.2, Figures 50 and 52, Table 9, §4.9.3 | Every reset restores the modeled core-related registers, including the interrupt controls, P0–P3, Timers 0–2 and UART0/1. WDCON follows the watchdog exceptions described below. SW_RST and SW_RBT also reset CSREPR, the millisecond timer and the other startup peripheral stubs. |
 | Ethernet PHY | §4.16 | EPCR/EPDR register access and auto-negotiation to 100 Mb/s full duplex while powered |
 
-The startup stubs retain GPIO port latch values for P0–P3 and byte values for the MAC, TCP/IP offload engine, and I²C command and data registers. Each data register holds its last written byte. Every reset returns the port latches to `0xFF` (datasheet p. 165), so `MOVX @R0`/`@R1` uses page `0xFF` until P2 is written. Power-on, software reset and reboot also return the other stubs to `0x00` (pp. 102, 169, 195, 231), but a watchdog reset leaves them as they were. These stubs supply no GPIO pin behavior, network traffic, or I²C transactions. The shim can grant the DMA bus through DBAR, whose request bit stays clear. Requests to enter STOP or power management mode (PMM) stop with a PCON diagnostic.
+ASIX §4.9 describes a watchdog reset of the CPU core. Figure 50 shows software resets driving `system_rst_n`. The simulator uses the modeled registers that Table 9 classifies as core-related to define its watchdog reset boundary. Figure 52 draws a narrower processor block with peripherals on the SFR bus, so the exact reset behavior of those registers on hardware remains unverified.
+
+The startup stubs retain GPIO port latch values for P0–P3 and byte values for the MAC, TCP/IP offload engine, and I²C command and data registers. Each data register holds its last written byte. In the simulator, every reset restores the port latches to `0xFF` (datasheet p. 165), so `MOVX @R0`/`@R1` uses page `0xFF` until P2 is written. Power-on, software reset and reboot also restore the other stubs to `0x00` (pp. 102, 169, 195, 231). A watchdog reset preserves those stubs. These stubs supply no GPIO pin behavior, network traffic, or I²C transactions. The shim can grant the DMA bus through DBAR, whose request bit stays clear. Requests to enter STOP or power management mode (PMM) stop with a PCON diagnostic.
 
 The image programs MSTR once, to `0x900A`: an interrupt every 10 ms that advances a 32-bit tick count at xDATA `0x471B` (`0x049FD7`). It never starts a software DMA transfer during boot, so setting SDCSR.GO stops the run.
 
-Software reset is how the image restarts itself: it sets xDATA `0x44D9` and writes CSREPR.SW_RST (`0x04F121`). After a watchdog reset it issues SW_RBT (`0x03FFA3`). Resets keep internal RAM and xDATA, and the image relies on that.
+The simulator preserves internal RAM, xDATA, flash and modeled Ethernet PHY state across software reset, software reboot and watchdog reset. Software reboot additionally reloads program SRAM from flash. The image relies on xDATA retention when it sets `0x44D9` before writing CSREPR.SW_RST at `0x04F121`.
+
+A watchdog reset sets WDCON.WTRF and keeps EWT enabled, while software resets preserve WTRF and clear EWT. The 4.6.2 image contains a watchdog recovery branch that writes CSREPR.SW_RBT at `0x03FFA3`. In the simulator, CKCON returns to `0x07` and the still-enabled watchdog times out again during the 32 KiB xDATA clear at `0x009A6C`, before the image reaches that branch. The corrected shim restores the image mapping so startup can begin even when FARM was set.
 
 ## Board facts
 
