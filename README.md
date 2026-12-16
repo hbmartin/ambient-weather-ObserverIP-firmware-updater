@@ -42,7 +42,7 @@ Power-on recovery is available through the vendor’s IP Tools. With the module 
 
 ## Development
 
-The automated tests use localhost and simulator ports. Run the same checks as Linux and macOS CI.
+The automated tests use only localhost and a loopback test peer, never a real module. Run the same checks as Linux and macOS CI.
 
 ```sh
 cargo fmt --all -- --check

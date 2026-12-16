@@ -40,6 +40,11 @@ A **Read session** ended by a TFTP error from the **Requester**. The updater sto
 
 The point at which the updater accepts an acknowledgment of the final block of the **Firmware image** in a **Read session**. Checking the running firmware version on the selected **ObserverIP module** after restart verifies installation separately.
 
+**Loopback test peer**
+
+A stand-in for an **ObserverIP module** on localhost that answers the updater with scripted packets in automated tests. Unlike the **Simulator**, it runs no **Firmware image**.
+_Avoid_: Simulator, fake module
+
 ## Simulation
 
 **Simulator**
