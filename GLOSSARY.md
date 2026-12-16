@@ -88,6 +88,10 @@ A reset requested by the **Firmware image** that restarts the **CPU core** and r
 
 A reset requested by the **Firmware image** that restarts the **CPU core**, resets system logic, and reruns the boot loader's program mirroring.
 
+**Watchdog recovery**
+
+How the **Firmware image** responds to a **Watchdog reset**: it sees that the watchdog caused the reset and requests a **Software reboot**, so the whole module restarts from a clean state.
+
 **TCP/IP offload engine**
 
 The AX11015 block between the Ethernet MAC and the **CPU core** that moves network packets through memory and checks and fills in their checksums.

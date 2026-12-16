@@ -32,7 +32,7 @@ The image asks for its lease about 6 s after reset and starts its web server sho
 
 ### Upgrade an older flash state
 
-An existing flash state boots the shim saved inside it. Use `upgrade-shim` to copy a state created with the built-in shim before the FARM fix, then pass the new path to `run`.
+An existing flash state boots the shim saved inside it. Use `upgrade-shim` to copy a state created with an earlier built-in shim, from before the FARM fix or the [watchdog reset handling](#boot-region), then pass the new path to `run`. A state with the current shim is refused.
 
 ```sh
 target/release/observerip-sim upgrade-shim module.flash module-upgraded.flash
@@ -82,7 +82,8 @@ The image starts at `0x6000`. Flash below it holds the vendor boot loader, which
 
 | Need | Evidence | Shim |
 | --- | --- | --- |
-| Reset | The core starts in LARGE mode at `0x0000`, and the image's reset jump at `0x601F` is a FLAT `LJMP`. The simulator keeps CSREPR.FARM across a watchdog reset if the configuration store had set it | `CSREPR.FARM=0; TA=AA,55; ACON=02`, then `LJMP 0x00601F` |
+| Reset | The core starts in LARGE mode at `0x0000`, and the image's reset jump at `0x601F` is a FLAT `LJMP`. The simulator keeps CSREPR.FARM across a watchdog reset if the configuration store had set it | `CSREPR.FARM=0; TA=AA,55; ACON=02`, then `LJMP 0x000090` |
+| Watchdog reset | The image can recover from a watchdog reset only if the watchdog reset is off when it starts; see [Watchdog recovery](#watchdog-recovery) | At `0x0090`: if WDCON.WTRF is set, `TA=AA,55; CLR EWT`, keeping WTRF. Then `LJMP 0x00601F` |
 | Interrupt vectors | Hardware vectors to `0x03 + 8·i` (Table 18); the image's handlers sit at `0x6020 + v` | `LJMP 0x6020+v` for the vectors in the table below |
 | INT2 (DMA) | The datasheet requires the INT2 routine in program SRAM (§4.6.2) | Grants the bus (`DBAR.BUS_GR`) and waits for `BUS_REQ` to clear |
 | Configuration store | See [Configuration block](#configuration-block) | Erases SA1 and programs the block at `0x4000` |
@@ -121,7 +122,7 @@ The shim's version of `0x003F00` runs from program SRAM with interrupts off. It 
 | Millisecond timer | §4.7.3, §4.11.4, Table 27 | MSTR through DCIR/DDR, SDSTSR, INT5 |
 | UART0/1 | §4.12 | Modes 0–3 timing; UART0 goes to stdout |
 | Watchdog | §4.9 | Intervals, WDIF interrupt, reset 512 clocks later, timed access |
-| Resets | §4.2, Figures 50 and 52, Table 9, §4.9.3 | Every reset restores the modeled core-related registers, including the interrupt controls, P0–P3, Timers 0–2 and UART0/1. WDCON follows the watchdog exceptions described below. SW_RST and SW_RBT also reset CSREPR, the millisecond timer and the other startup peripheral stubs. |
+| Resets | §4.2, Figures 50 and 52, Table 9, §4.9.3 | Every reset restores the modeled core-related registers, including the interrupt controls, P0–P3, Timers 0–2 and UART0/1. WDCON follows the watchdog exceptions described below. SW_RST and SW_RBT also reset CSREPR, the millisecond timer and the other startup peripheral stubs. SW_RBT takes effect one instruction after the write. |
 | Ethernet PHY | §4.16 | EPCR/EPDR register access and auto-negotiation to 100 Mb/s full duplex while powered; PCR.IPRL holds it in reset |
 | Ethernet MAC | §4.15 | MCIR/MDR registers, address filter (MACAR, broadcast, multicast hash, promiscuous), 8 KB receive buffer with pause or drop when full, padding to 60 bytes, link sampling every 200 ms into WPLS and INT4. MACAR's most significant byte is the first octet on the wire. |
 | TCP/IP offload engine | §4.14 | TCIR/TDR registers, ARP cache SRAM, transparent-mode RPBR and TPBR rings through the BDP, IPv4/TCP/UDP/ICMP/IGMP checksum checking (TCSR, TL4CR.DPCE) and insertion (TL4CR.EHCI), TSR/TIER interrupts, RPR and SP |
@@ -137,7 +138,15 @@ The image programs MSTR once, to `0x900A`: an interrupt every 10 ms that advance
 
 The simulator preserves internal RAM, xDATA, flash and modeled Ethernet PHY state across software reset, software reboot and watchdog reset. Software reboot additionally reloads program SRAM from flash. The image relies on xDATA retention when it sets `0x44D9` before writing CSREPR.SW_RST at `0x04F121`.
 
-A watchdog reset sets WDCON.WTRF and keeps EWT enabled, while software resets preserve WTRF and clear EWT. The 4.6.2 image contains a watchdog recovery branch that writes CSREPR.SW_RBT at `0x03FFA3`. In the simulator, CKCON returns to `0x07` and the still-enabled watchdog times out again during the 32 KiB xDATA clear at `0x009A6C`, before the image reaches that branch. The corrected shim restores the image mapping so startup can begin even when FARM was set.
+A watchdog reset sets WDCON.WTRF and keeps EWT enabled, while software resets preserve WTRF and clear EWT. The corrected shim restores the image mapping so startup can begin even when FARM was set.
+
+### Watchdog recovery
+
+The 4.6.2 image turns a watchdog reset into a software reboot. At `0x03FFA0`, CPU initialization (called from `0x02D9AB`) tests WTRF. If it is set, the image writes CSREPR.SW_RBT at `0x03FFA3` and clears WTRF at `0x03FFA6`. The image arms the watchdog only afterwards, at `0x02DA7C`: CKCON.WD = 11 (2^26 clocks), EWT set, EWDI clear. Its main loop restarts the watchdog at `0x02DD4A`, and that call also clears WDIF and WTRF (`0x04FDEA`). Its other reboot requests go through the SW_RBT helper at `0x00606F`, which has eight call sites.
+
+Reaching the WTRF check takes 2,276,636 clocks from reset in the simulator, at 25 and at 100 MHz. The 32 KiB xDATA clear at `0x009A6C` alone takes 1,348,960. A watchdog reset leaves EWT set and returns CKCON to `0x07`, so the next time-out comes after 131,072 clocks (§4.9.3, CKCON). With nothing turning the watchdog reset off, the image is reset again inside its xDATA clear, every time. Its recovery can work only if the watchdog reset is off when it starts. The image's own entry code doesn't touch the watchdog, so whatever runs before it must turn it off. On hardware that is the vendor boot loader, whose handling is unknown. The shim clears EWT when WTRF is set, which is the least the image needs. It keeps WTRF so the image can see it.
+
+The datasheet does not say how soon a SW_RBT write takes effect. Applied at once, the reboot skips the image's `CLR WTRF`. WTRF survives every reset except the reset pin, so the image then reboots forever. In a test that ran 80 million instructions, it rebooted 471 times and never reached its main loop. The simulator applies SW_RBT after the next instruction, so the image's own clear runs. Interrupt entries don't count as that instruction, and any other reset in the meantime replaces the reboot. Clearing EWT in the shim and the one-instruction delay are the project's rulings, not datasheet facts. With both, a watchdog reset costs one software reboot. The image then boots normally and arms the watchdog again.
 
 ## Networking
 
@@ -163,7 +172,13 @@ The image's web server serves four connections at a time. While four are open, i
 
 ### The MAC address
 
-The image never writes MACAR during startup: it reads the MAC address from it at `0x034BCA`. On a real module, something that runs before the image has loaded it with the module's ASIX-assigned address (`00-0E-C6-…`): the configuration EEPROM's Node ID (Table 6), or the vendor boot loader. Which of the two, and where the address is stored, is not known. The simulator loads no EEPROM, so MACAR reads 0 and the module uses `00-00-00-00-00-00` unless `--mac` sets an address. The address survives every reset, as an EEPROM-loaded one does ("Reset value is determined by the I2C EEPROM"). The virtual LAN works with the all-zero address. A real network would not.
+The image never writes MACAR during startup: it reads the MAC address from it at `0x034BCA`. It copies the address into its network record, with no check for an all-zero address and no other source to fall back on. Neither Ghidra nor a byte search finds a caller for its only MACAR write, at `0x04961D`. On a real module, something that runs before the image has loaded it with the module's ASIX-assigned address (`00-0E-C6-…`): the configuration EEPROM's Node ID (Table 6), or the vendor boot loader. Neither IP Tools can set a MAC address. Both log the address from the boot loader's BOOTP request, so the module has it before the image runs. Which of the two loads it, and where the address is stored, is not known.
+
+The image talks to two I²C devices:
+- **The configuration EEPROM's address.** At wire address `0xA0`, the 7-bit `0x50` that the hardware loader reads, it keeps its own data at offsets `0x44`–`0x61`. That range is inside Table 6's area for software settings (`0x30`–`0x7F`). The reads go through `0x04DC1E` and the writes through `0x04589E`. Neither touches the Node ID at `0x06`–`0x0B`.
+- **A real-time clock.** At wire address `0x64`, it reads seven BCD registers (`0x036BD7`).
+
+The simulator loads no EEPROM, so MACAR reads 0 and the module uses `00-00-00-00-00-00` unless `--mac` sets an address. The address survives every reset, as an EEPROM-loaded one does ("Reset value is determined by the I2C EEPROM"). The virtual LAN works with the all-zero address. A real network would not.
 
 MACAR holds the address with its first octet in NODE_ADDR 5, the most significant byte. The image reads MDR least significant byte first, as §4.15 specifies, into the end of a buffer (`0x04B567`), then sends that buffer from its start as its own address. The datasheet's unicast filtering figure instead pairs NODE_ADDR 0 with the first octet received. That reading would make a real module reject frames addressed to it, because the image does not enable RCR.PRO.
 
@@ -226,13 +241,13 @@ The same sweep against the other ring-end behaviors in the simulator:
 | `drop` | 2 requests fail and 2 take up to 7.5 s, waiting for other traffic to move RTPR past the ring's end |
 | `halt` | The module stops answering in round 2, and watchdog resets follow |
 
-Times differ between the two columns for reasons other than the CPU. The module's peer is macOS on a real LAN in one column and the virtual router in the other, and the two acknowledge the module's segments at different speeds. Running the simulator at 50 MHz changed neither the first-byte time nor how quickly the extra connections closed, so these timings do not settle the [system clock](#board-facts).
+Times differ between the two columns for reasons other than the CPU. The module's peer is macOS on a real LAN in one column and the virtual router in the other, and the two acknowledge the module's segments at different speeds. The clock speed changes the simulator's medians very little: the first byte takes 19, 18 and 17 ms, and the whole page 556, 539 and 521 ms, at 25, 50 and 100 MHz. Neither the first-byte time nor how quickly the extra connections close changes with it. So these timings do not settle the [system clock](#board-facts).
 
 ## Board facts
 
 | Fact | Model | Evidence |
 | --- | --- | --- |
-| System clock | 100 MHz | `docs/DEVICE.md` reports the 100 MHz part. The image supports all three settings (it reads CSREPR.SCS at `0x03FEF5`, `0x03FF40`, `0x043677` and `0x04D986`), so the board's SYSCK_SEL pins are not confirmed. |
+| System clock | 100 MHz | `docs/DEVICE.md` reports the 100 MHz part. The image supports all three settings. It reads CSREPR.SCS at `0x03FEF5`, `0x03FF40`, `0x043677` and `0x04D986`. From it the image derives:<br>• CKCON and WTST (WTST = 1 only at 100 MHz)<br>• the clock in MHz, at xDATA `0x4720` (`0x04A40C`), which scales its timer constants (`0x04A460`, `0x0476FE`)<br>• the I²C prescaler<br>Nothing in the image or its timing reveals the setting, so the board's SYSCK_SEL pins are not confirmed. |
 | PMS (external program SRAM) | 0 | `docs/DEVICE.md`: no memory outside the chip |
 | ICD (boot-time I2C EEPROM) | 1, disabled | No EEPROM is loaded at boot, so TSIAR and TSMR read 0 and MACAR holds `--mac`. A real module starts the image with its MAC address in MACAR, which the EEPROM or the vendor boot loader puts there. |
 
@@ -245,7 +260,7 @@ OBSERVERIP_FIRMWARE=/path/to/WH26x2_v4.6.2_0xB064B0E2.bin \
 
 | Test | Checks |
 | --- | --- |
-| `firmware_boot` | Executes the main-loop back edge and verifies a UART interrupt trace. Cold and warm CLI boots at 25, 50, and 100 MHz reach service initialization, accept saved configuration on the second boot, and preserve the loaded firmware bytes. |
+| `firmware_boot` | Executes the main-loop back edge and verifies a UART interrupt trace. Cold and warm CLI boots at 25, 50, and 100 MHz reach service initialization, accept saved configuration on the second boot, and preserve the loaded firmware bytes. After a watchdog reset at 25 and 100 MHz, the image reboots once and returns to its main loop with the watchdog armed and WTRF clear. |
 | `ucsim_lockstep` | From the firmware's FLAT entry, compares PC, the active R0–R7 bank, A, B, SP, both DPTRs, and PSW excluding parity against µCsim 0.9.9's DS390F model after each of 169,357 instructions. Compares internal RAM and xDATA at the handoff, then checks the simulator's jump to `0x02D8EC`. |
 | `ucsim_differential` | 40 seeds of random instruction sequences match µCsim step by step |
 | `livedata` | A cold boot with `--forward 127.0.0.1:0:80` and `--mac` takes the DHCP lease under that address and serves `/livedata.htm` with `HTTP/1.0 200 OK` and the `CurrTime` field, then serves ten 1200-byte requests, at least one of which reaches the end of the receive ring. With `--receive-ring-end fault` the run stops at one of them. |
@@ -260,8 +275,8 @@ Comparing against µCsim exposed these µCsim quirks:
 
 ## Open questions
 
-- **System clock.** The SYSCK_SEL setting of the ObserverIP board needs confirming; see [Board facts](#board-facts).
+- **System clock.** The SYSCK_SEL setting of the ObserverIP board needs confirming. The image adapts to all three settings, and page timing doesn't reveal it, so only the board's strap pins can settle it. See [Board facts](#board-facts).
 - **PUSH and POP in FLAT mode.** The datasheet lists PUSH, POP and RET among the instructions that differ in FLAT mode without saying how. The core treats PUSH and POP as in LARGE mode, which matches µCsim and the image's startup; the ASIX CPU instruction guide, which is not public, would settle it.
-- **MAC address source.** Whether a real module's configuration EEPROM or its vendor boot loader loads MACAR, and from where; see [the MAC address](#the-mac-address). Opening a module to look for an 8-pin EEPROM beside the AX11015 would settle it.
+- **MAC address source.** Whether a real module's configuration EEPROM or its vendor boot loader loads MACAR, and from where. See [the MAC address](#the-mac-address). The image uses an EEPROM at the configuration EEPROM's address but never touches its Node ID, so the address must already be in MACAR when the image starts. The `I2C_BOOT_DIS` strap, a dump of the EEPROM's first `0x30` bytes, or the boot loader would settle it.
 - **Receive ring end.** A real module rules out dropping or halting, and the simulator writes a skip record. A TOE that stores the packet across the ring's end looks the same to the image; see [The receive ring end](#the-receive-ring-end).
-- **Watchdog recovery.** After a watchdog reset the image does not recover in the simulator, which depends on what the vendor boot loader does.
+- **Watchdog recovery.** The simulator now recovers by clearing EWT in the shim and delaying SW_RBT by one instruction; see [Watchdog recovery](#watchdog-recovery). Whether the vendor boot loader clears EWT itself, and how soon SW_RBT takes effect on hardware, are unknown. A dump of the boot region would answer the first.

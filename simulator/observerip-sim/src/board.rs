@@ -124,6 +124,8 @@ pub enum Reset {
     /// CSREPR.SW_RST.
     Software,
     /// CSREPR.SW_RBT: also reruns the boot loader's program mirroring (§4.6.1).
+    /// The [`Machine`](crate::machine::Machine) applies it one instruction after
+    /// the write.
     Reboot,
     /// A watchdog time-out with WDCON.EWT set (§4.9.3).
     Watchdog,
