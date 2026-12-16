@@ -18,6 +18,7 @@ name = "observerip-probe"
 path = "src/bin/observerip-probe.rs"
 
 [dependencies]
+ctrlc = "3"
 smoltcp = { version = "0.14.0", default-features = false, features = [
     "std",
     "medium-ethernet",
@@ -25,6 +26,7 @@ smoltcp = { version = "0.14.0", default-features = false, features = [
     "proto-dhcpv4",
     "socket-tcp",
 ] }
+socket2 = "0.6"
 
 [dev-dependencies]
 # The LAN tests check the DHCP server against smoltcp's own client.

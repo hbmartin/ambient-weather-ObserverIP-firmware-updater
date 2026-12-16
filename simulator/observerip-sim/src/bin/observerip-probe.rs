@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
-use std::io::{Read as _, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::process::ExitCode;
 use std::sync::{Arc, Barrier};
@@ -24,14 +24,22 @@ Usage:
 URL is http://HOST[:PORT][/PAGE], where PAGE has no query and defaults to
 /livedata.htm. The probe only sends GET requests for PAGE.
 
-timing   fetches PAGE N times (default 10), one at a time, and reports how long
-         the first byte and the whole page took.
-sweep    fetches PAGE with requests padded to 1 to 5 pages of the module's
-         receive ring, in a different order each of N rounds (default 12), and
+A request counts as served only with a complete response: the end of its
+headers, as many body bytes as a Content-Length gives, an HTML page that ends
+in </html>, and for /livedata.htm the Live Data title. Each request gets 30 s
+from connecting to its last byte.
+
+timing   fetches PAGE N times (default 10, at most 10000), one at a time, and
+         reports how long the first byte and the whole page took.
+sweep    fetches PAGE with requests of 176, 432, 688, 944 and 1200 bytes, in a
+         different order each of N rounds (default 12, at most 10000), and
          reports, for each size, the requests that failed or took more than
-         three times the median.
-load     fetches PAGE with 1, 2, 4, ... concurrent requests up to N (default 8),
-         each level N rounds (default 3), and then checks that PAGE is still
+         three times the median. With the usual Ethernet, IPv4 and TCP headers,
+         a request in one segment fills about 1 to 5 pages of the module's
+         receive ring; the probe cannot see the frames, so that is an estimate.
+load     checks that PAGE is served, then fetches it with 1, 2, 4, ...
+         concurrent requests up to N (default 8, at most 16), each level N
+         rounds (default 3, at most 10000), and then checks that PAGE is still
          served. Requests beyond the module's connection limit fail at once
          without stopping it. If PAGE stops being served, the probe stops raising
          the load and waits up to 120 s for PAGE to come back, which a module
@@ -41,12 +49,17 @@ load     fetches PAGE with 1, 2, 4, ... concurrent requests up to N (default 8),
 /// TOE's 6-byte record header put each in 1 to 5 receive ring pages.
 const SWEEP_SIZES: [usize; 5] = [176, 432, 688, 944, 1200];
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const READ_TIMEOUT: Duration = Duration::from_secs(20);
+/// The most time one request may take, from connecting to its last byte.
+const FETCH_LIMIT: Duration = Duration::from_secs(30);
 /// Pause between sequential requests.
 const INTERVAL: Duration = Duration::from_millis(100);
 const RECOVERY_LIMIT: Duration = Duration::from_secs(120);
 const RECOVERY_POLL: Duration = Duration::from_secs(1);
 const MAX_CONCURRENCY: usize = 16;
+/// The most requests `--count` and `--rounds` ask for.
+const MAX_SAMPLES: usize = 10_000;
+/// The page whose title the probe checks, and the title.
+const LIVE_DATA: (&str, &str) = ("/livedata.htm", "<title>LiveData</title>");
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -62,20 +75,20 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let (command, rest) = args.split_first().ok_or(USAGE)?;
     let (url, options) = rest.split_first().ok_or(USAGE)?;
+    let options = Options::parse(command, options)?;
     let target = Target::parse(url)?;
-    let options = Options::parse(options)?;
     println!(
         "target {} ({}) page {}",
         target.host, target.address, target.path
     );
     match command.as_str() {
         "timing" => timing(&target, options.count.unwrap_or(10)),
-        "sweep" => sweep(&target, options.rounds.unwrap_or(12)),
+        "sweep" => sweep(&target, options.rounds.unwrap_or(12))?,
         "load" => load(
             &target,
             options.max_concurrency.unwrap_or(8),
             options.rounds.unwrap_or(3),
-        ),
+        )?,
         _ => return Err(USAGE.into()),
     }
     Ok(())
@@ -89,29 +102,39 @@ struct Options {
 }
 
 impl Options {
-    fn parse(args: &[String]) -> Result<Self, Box<dyn Error>> {
+    /// Parses the options of `command`, which takes only its own.
+    fn parse(command: &str, args: &[String]) -> Result<Self, Box<dyn Error>> {
+        let allowed: &[&str] = match command {
+            "timing" => &["--count"],
+            "sweep" => &["--rounds"],
+            "load" => &["--max-concurrency", "--rounds"],
+            _ => return Err(USAGE.into()),
+        };
         let mut options = Self::default();
         let mut args = args.iter();
         while let Some(arg) = args.next() {
+            if !allowed.contains(&arg.as_str()) {
+                return Err(format!("{command} does not take {arg}\n{USAGE}").into());
+            }
             let value: usize = args
                 .next()
                 .ok_or(USAGE)?
                 .parse()
                 .map_err(|_| format!("{arg} takes a number"))?;
-            if value == 0 {
-                return Err(format!("{arg} must be at least 1").into());
+            let most = if arg == "--max-concurrency" {
+                MAX_CONCURRENCY
+            } else {
+                MAX_SAMPLES
+            };
+            if !(1..=most).contains(&value) {
+                return Err(format!("{arg} takes 1 to {most}").into());
             }
-            match arg.as_str() {
-                "--count" => options.count = Some(value),
-                "--rounds" => options.rounds = Some(value),
-                "--max-concurrency" if value <= MAX_CONCURRENCY => {
-                    options.max_concurrency = Some(value);
-                }
-                "--max-concurrency" => {
-                    return Err(format!("--max-concurrency is at most {MAX_CONCURRENCY}").into());
-                }
-                _ => return Err(format!("unknown option {arg}\n{USAGE}").into()),
-            }
+            let slot = match arg.as_str() {
+                "--count" => &mut options.count,
+                "--rounds" => &mut options.rounds,
+                _ => &mut options.max_concurrency,
+            };
+            *slot = Some(value);
         }
         Ok(options)
     }
@@ -157,24 +180,43 @@ impl Target {
         })
     }
 
-    /// A `GET` request for the page, padded with an `X-Pad` header to `len`
-    /// bytes when `len` is longer than the unpadded request.
-    fn request(&self, len: usize) -> Vec<u8> {
-        let mut request = format!(
-            "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: observerip-probe\r\n",
+    /// A `GET` request for the page.
+    fn request(&self) -> Vec<u8> {
+        format!(
+            "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: observerip-probe\r\n\r\n",
             self.path, self.host
         )
-        .into_bytes();
+        .into_bytes()
+    }
+
+    /// A `GET` request for the page, padded with an `X-Pad` header to exactly
+    /// `len` bytes.
+    fn padded_request(&self, len: usize) -> Result<Vec<u8>, String> {
         const PAD_HEADER: &[u8] = b"X-Pad: ";
-        let unpadded = request.len() + 2;
-        let padded_min = unpadded + PAD_HEADER.len() + 3;
-        if len >= padded_min {
-            request.extend_from_slice(PAD_HEADER);
-            request.resize(request.len() + len - padded_min + 1, b'x');
-            request.extend_from_slice(b"\r\n");
+        let mut request = self.request();
+        let unpadded = request.len();
+        if len == unpadded {
+            return Ok(request);
         }
-        request.extend_from_slice(b"\r\n");
-        request
+        let shortest = unpadded + PAD_HEADER.len() + 2;
+        if len < shortest {
+            return Err(format!(
+                "a request for {}{} takes {unpadded} bytes, and padding it takes at least \
+                 {shortest}, so it cannot be {len} bytes: use a shorter host or page",
+                self.host, self.path
+            ));
+        }
+        request.truncate(unpadded - 2);
+        request.extend_from_slice(PAD_HEADER);
+        request.resize(request.len() + len - shortest, b'x');
+        request.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(request.len(), len, "padding is exact");
+        Ok(request)
+    }
+
+    /// What a served page must contain to be the page asked for.
+    fn marker(&self) -> Option<&'static str> {
+        (self.path == LIVE_DATA.0).then_some(LIVE_DATA.1)
     }
 }
 
@@ -225,38 +267,49 @@ impl std::fmt::Display for Outcome {
     }
 }
 
-/// Fetches the page with a request of `request_len` bytes and reads the
-/// response until the server closes the connection.
-fn fetch(target: &Target, request_len: usize) -> Outcome {
+/// Sends `request` and reads the response until the server closes the
+/// connection, giving up at `deadline`.
+fn fetch(target: &Target, request: &[u8], deadline: Instant) -> Outcome {
     let start = Instant::now();
     let failed = |error: String| Outcome::Failed {
         error,
         elapsed: start.elapsed(),
     };
-    let mut stream = match TcpStream::connect_timeout(&target.address, CONNECT_TIMEOUT) {
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+    };
+    let Some(left) = remaining() else {
+        return failed("no time left to connect".to_owned());
+    };
+    let mut stream = match TcpStream::connect_timeout(&target.address, left.min(CONNECT_TIMEOUT)) {
         Ok(stream) => stream,
         Err(error) => return failed(format!("connect: {error}")),
     };
-    let setup = stream
-        .set_nodelay(true)
-        .and_then(|()| stream.set_read_timeout(Some(READ_TIMEOUT)))
-        .and_then(|()| stream.set_write_timeout(Some(READ_TIMEOUT)));
-    if let Err(error) = setup {
-        return failed(format!("socket: {error}"));
-    }
-    if let Err(error) = stream.write_all(&target.request(request_len)) {
+    let _ = stream.set_nodelay(true);
+    let sent = remaining()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+        .and_then(|left| stream.set_write_timeout(Some(left)))
+        .and_then(|()| stream.write_all(request));
+    if let Err(error) = sent {
         return failed(format!("send: {error}"));
     }
     let mut response = Vec::new();
     let mut first_byte = None;
     let mut chunk = [0; 4096];
     loop {
-        match stream.read(&mut chunk) {
+        let read = remaining()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+            .and_then(|left| stream.set_read_timeout(Some(left)))
+            .and_then(|()| stream.read(&mut chunk));
+        match read {
             Ok(0) => break,
             Ok(n) => {
                 first_byte.get_or_insert_with(|| start.elapsed());
                 response.extend_from_slice(&chunk[..n]);
             }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => {
                 return failed(format!("receive after {} bytes: {error}", response.len()));
             }
@@ -265,19 +318,70 @@ fn fetch(target: &Target, request_len: usize) -> Outcome {
     let Some(first_byte) = first_byte else {
         return failed("closed without a response".to_owned());
     };
-    let Some(status) = status(&response) else {
-        return failed("no HTTP status line".to_owned());
-    };
-    let header_end = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map_or(response.len(), |end| end + 4);
-    Outcome::Served {
-        status,
-        bytes: response.len() - header_end,
-        first_byte,
-        total: start.elapsed(),
+    match complete_response(&response, target.marker()) {
+        Ok((status, bytes)) => Outcome::Served {
+            status,
+            bytes,
+            first_byte,
+            total: start.elapsed(),
+        },
+        Err(error) => failed(error),
     }
+}
+
+/// The status and body length of a whole response, or what is missing. The
+/// firmware ends an HTML page only by closing the connection, so an HTML body
+/// must end in `</html>`, and a page with a `marker` must contain it.
+fn complete_response(response: &[u8], marker: Option<&str>) -> Result<(u16, usize), String> {
+    let status = status(response).ok_or("no HTTP status line")?;
+    let header_end = find(response, b"\r\n\r\n")
+        .ok_or_else(|| format!("the headers never ended ({} bytes)", response.len()))?
+        + 4;
+    let (headers, body) = response.split_at(header_end);
+    let headers = String::from_utf8_lossy(headers);
+    if let Some(length) = header(&headers, "content-length") {
+        let length: usize = length
+            .parse()
+            .map_err(|_| format!("unreadable Content-Length {length}"))?;
+        if body.len() < length {
+            return Err(format!(
+                "the body ended after {} of its {length} bytes",
+                body.len()
+            ));
+        }
+    } else if status == 200
+        && header(&headers, "content-type").is_some_and(|kind| kind.starts_with("text/html"))
+        && !body
+            .trim_ascii_end()
+            .to_ascii_lowercase()
+            .ends_with(b"</html>")
+    {
+        return Err(format!(
+            "the HTML ended after {} bytes, before </html>",
+            body.len()
+        ));
+    }
+    if status == 200
+        && let Some(marker) = marker
+        && find(body, marker.as_bytes()).is_none()
+    {
+        return Err(format!("the page has no {marker}"));
+    }
+    Ok((status, body.len()))
+}
+
+/// The value of the first header called `name`, ignoring case.
+fn header<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    headers.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 /// The status code of an `HTTP/1.x` response.
@@ -292,8 +396,9 @@ fn status(response: &[u8]) -> Option<u16> {
 
 fn timing(target: &Target, count: usize) {
     let mut outcomes = Vec::with_capacity(count);
+    let get = target.request();
     for request in 1..=count {
-        let outcome = fetch(target, 0);
+        let outcome = fetch(target, &get, Instant::now() + FETCH_LIMIT);
         println!("request {request}: {outcome}");
         outcomes.push(outcome);
         thread::sleep(INTERVAL);
@@ -317,11 +422,15 @@ fn timing(target: &Target, count: usize) {
     }
 }
 
-fn sweep(target: &Target, rounds: usize) {
+fn sweep(target: &Target, rounds: usize) -> Result<(), Box<dyn Error>> {
+    let requests: BTreeMap<usize, Vec<u8>> = SWEEP_SIZES
+        .iter()
+        .map(|&size| Ok((size, target.padded_request(size)?)))
+        .collect::<Result<_, String>>()?;
     let mut results: Vec<(usize, Outcome)> = Vec::new();
     for round in 1..=rounds {
         for size in round_order(round) {
-            let outcome = fetch(target, size);
+            let outcome = fetch(target, &requests[&size], Instant::now() + FETCH_LIMIT);
             println!("round {round}, {size}-byte request: {outcome}");
             results.push((size, outcome));
             thread::sleep(INTERVAL);
@@ -330,7 +439,7 @@ fn sweep(target: &Target, rounds: usize) {
     let all: Vec<Duration> = results.iter().filter_map(|(_, o)| o.served_ok()).collect();
     let Some(spread) = Spread::of(&all) else {
         println!("no request was served");
-        return;
+        return Ok(());
     };
     let slow = slow_threshold(spread.median);
     println!(
@@ -349,11 +458,12 @@ fn sweep(target: &Target, rounds: usize) {
         let failed = outcomes.len() - served.len();
         let spread = Spread::of(&served).map_or_else(String::new, |spread| format!(", {spread}"));
         println!(
-            "{size}-byte requests ({} ring pages): {} served, {slow_count} slow, {failed} failed{spread}",
+            "{size}-byte requests (about {} ring pages): {} served, {slow_count} slow, {failed} failed{spread}",
             ring_pages(size),
             served.len(),
         );
     }
+    Ok(())
 }
 
 /// The sweep sizes in an order that depends on `round`. Every connection moves
@@ -376,8 +486,9 @@ fn round_order(round: usize) -> [usize; 5] {
     order
 }
 
-/// Receive ring pages a request of `len` bytes uses: the TOE's 6-byte record
-/// header and 54 bytes of Ethernet, IPv4 and TCP headers come first.
+/// Receive ring pages a request of `len` bytes uses if it arrives in one segment
+/// with 54 bytes of Ethernet, IPv4 and TCP headers, after the TOE's 6-byte
+/// record header. TCP options and segmentation can change it.
 fn ring_pages(len: usize) -> usize {
     (6 + 54 + len).div_ceil(256)
 }
@@ -388,7 +499,12 @@ fn slow_threshold(median: Duration) -> Duration {
     (median * 3).max(median + Duration::from_millis(500))
 }
 
-fn load(target: &Target, max_concurrency: usize, rounds: usize) {
+fn load(target: &Target, max_concurrency: usize, rounds: usize) -> Result<(), Box<dyn Error>> {
+    let get = target.request();
+    let baseline = fetch(target, &get, Instant::now() + FETCH_LIMIT);
+    if baseline.served_ok().is_none() {
+        return Err(format!("{} is not served before any load: {baseline}", target.path).into());
+    }
     let mut concurrency = 1;
     loop {
         let mut outcomes = Vec::new();
@@ -406,13 +522,16 @@ fn load(target: &Target, max_concurrency: usize, rounds: usize) {
         for (error, spread) in failures(&outcomes) {
             println!("  {} failed: {error} ({spread})", spread.count);
         }
-        if fetch(target, 0).served_ok().is_none() {
+        if fetch(target, &get, Instant::now() + FETCH_LIMIT)
+            .served_ok()
+            .is_none()
+        {
             println!("the page stopped being served");
             recover(target);
-            return;
+            return Ok(());
         }
         if concurrency >= max_concurrency {
-            return;
+            return Ok(());
         }
         concurrency = (concurrency * 2).min(max_concurrency);
     }
@@ -437,14 +556,14 @@ impl std::fmt::Display for FailureSpread {
     }
 }
 
-/// The failed requests among `outcomes`, grouped by error.
-fn failures(outcomes: &[Outcome]) -> BTreeMap<&str, FailureSpread> {
+/// The failed requests among `outcomes`, grouped by error or HTTP status.
+fn failures(outcomes: &[Outcome]) -> BTreeMap<String, FailureSpread> {
     let mut failures = BTreeMap::new();
     for outcome in outcomes {
         let (error, elapsed) = match outcome {
-            Outcome::Failed { error, elapsed } => (error.as_str(), *elapsed),
-            Outcome::Served { .. } if outcome.served_ok().is_none() => {
-                ("not 200 OK", Duration::ZERO)
+            Outcome::Failed { error, elapsed } => (error.clone(), *elapsed),
+            Outcome::Served { status, total, .. } if *status != 200 => {
+                (format!("HTTP {status}"), *total)
             }
             Outcome::Served { .. } => continue,
         };
@@ -473,7 +592,7 @@ fn concurrent(target: &Target, count: usize) -> Vec<Outcome> {
             let barrier = Arc::clone(&barrier);
             thread::spawn(move || {
                 barrier.wait();
-                fetch(&target, 0)
+                fetch(&target, &target.request(), Instant::now() + FETCH_LIMIT)
             })
         })
         .collect();
@@ -488,22 +607,29 @@ fn concurrent(target: &Target, count: usize) -> Vec<Outcome> {
         .collect()
 }
 
-/// Polls the page once a second until it is served again.
+/// Polls the page once a second until it is served again, for at most
+/// [`RECOVERY_LIMIT`] in all.
 fn recover(target: &Target) {
     let start = Instant::now();
-    while start.elapsed() < RECOVERY_LIMIT {
-        if fetch(target, 0).served_ok().is_some() {
+    let deadline = start + RECOVERY_LIMIT;
+    let get = target.request();
+    loop {
+        let fetch_deadline = (Instant::now() + FETCH_LIMIT).min(deadline);
+        if fetch(target, &get, fetch_deadline).served_ok().is_some() {
             println!(
                 "served again {} s after the failures",
                 start.elapsed().as_secs()
             );
             return;
         }
-        thread::sleep(RECOVERY_POLL);
+        match deadline.checked_duration_since(Instant::now()) {
+            Some(left) if !left.is_zero() => thread::sleep(RECOVERY_POLL.min(left)),
+            _ => break,
+        }
     }
     println!(
         "still not served {} s after the failures",
-        RECOVERY_LIMIT.as_secs()
+        start.elapsed().as_secs()
     );
 }
 
@@ -564,17 +690,29 @@ mod tests {
     }
 
     #[test]
-    fn padded_requests_have_the_requested_length() {
+    fn padded_requests_have_exactly_the_requested_length() {
         let target = Target::parse("http://127.0.0.1:8080").expect("URL");
-        let unpadded = target.request(0);
+        let unpadded = target.request();
         assert!(unpadded.ends_with(b"\r\n\r\n"));
-        for len in [unpadded.len() + 12, 432, 1200] {
-            let request = target.request(len);
+        assert_eq!(target.padded_request(unpadded.len()), Ok(unpadded.clone()));
+        for len in [unpadded.len() + 9, unpadded.len() + 12]
+            .into_iter()
+            .chain(SWEEP_SIZES)
+        {
+            let request = target.padded_request(len).expect("pads");
             assert_eq!(request.len(), len);
-            assert!(request.ends_with(b"xx\r\n\r\n"));
+            assert!(request.ends_with(b"\r\n\r\n"));
+            assert!(find(&request, b"\r\nX-Pad: ").is_some());
         }
-        // Too short to pad: the request keeps its natural length.
-        assert_eq!(target.request(unpadded.len() + 1), unpadded);
+        for len in [unpadded.len() - 1, unpadded.len() + 1, unpadded.len() + 8] {
+            assert!(target.padded_request(len).is_err(), "{len} bytes");
+        }
+        let long = format!("http://127.0.0.1:8080/{}.htm", "x".repeat(200));
+        let error = Target::parse(&long)
+            .expect("URL")
+            .padded_request(SWEEP_SIZES[0])
+            .expect_err("too long for 176 bytes");
+        assert!(error.contains("shorter host or page"), "{error}");
         let mut order = round_order(3);
         assert_ne!(order, round_order(4));
         order.sort_unstable();
@@ -583,58 +721,151 @@ mod tests {
         assert_eq!(ring_pages(1200), 5);
     }
 
-    #[test]
-    fn fetch_reports_status_body_and_failures() {
+    /// A server that answers one connection with `response`, sent in `pieces`
+    /// with `pause` between them, then closes.
+    fn serve(response: &'static [u8], pieces: usize, pause: Duration) -> Target {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address");
-        let server = thread::spawn(move || {
+        thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
             let mut request = [0; 2048];
             let len = stream.read(&mut request).expect("request");
             assert!(request[..len].starts_with(b"GET /livedata.htm HTTP/1.0\r\n"));
-            stream
-                .write_all(b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n<html></html>")
-                .expect("response");
+            for piece in response.chunks(response.len().div_ceil(pieces)) {
+                if stream.write_all(piece).is_err() {
+                    return;
+                }
+                thread::sleep(pause);
+            }
         });
-        let target = Target::parse(&format!("http://{address}")).expect("URL");
-        let outcome = fetch(&target, 300);
-        server.join().expect("server");
+        Target::parse(&format!("http://{address}")).expect("URL")
+    }
+
+    fn fetch_from(response: &'static [u8]) -> Outcome {
+        let target = serve(response, 1, Duration::ZERO);
+        fetch(&target, &target.request(), Instant::now() + FETCH_LIMIT)
+    }
+
+    const PAGE: &[u8] = b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n\
+        <html><title>LiveData</title></html>\r\n";
+
+    #[test]
+    fn only_complete_responses_count_as_served() {
+        let outcome = fetch_from(PAGE);
         assert!(
             matches!(
                 outcome,
                 Outcome::Served {
                     status: 200,
-                    bytes: 13,
+                    bytes: 38,
                     ..
                 }
             ),
             "{outcome:?}"
         );
+        let sized = b"HTTP/1.0 200 OK\r\nContent-Length: 23\r\n\r\n<title>LiveData</title>";
+        assert!(fetch_from(sized).served_ok().is_some());
+        for (response, error) in [
+            (&b"HTTP/1.0 200 OK\r\n"[..], "headers never ended"),
+            (
+                b"HTTP/1.0 200 OK\r\nContent-Length: 100\r\n\r\na",
+                "after 1 of its 100 bytes",
+            ),
+            (
+                b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n<html><title>LiveData",
+                "before </html>",
+            ),
+            (
+                b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n<html>Resource</html>",
+                "no <title>LiveData</title>",
+            ),
+        ] {
+            match fetch_from(response) {
+                Outcome::Failed { error: got, .. } => assert!(got.contains(error), "{got}"),
+                served => panic!("{served:?} for {response:?}"),
+            }
+        }
+        let not_found = fetch_from(b"HTTP/1.0 404 Not Found\r\n\r\n");
+        assert!(matches!(not_found, Outcome::Served { status: 404, .. }));
 
         // Nothing listens on the port any more.
-        assert!(matches!(fetch(&target, 0), Outcome::Failed { .. }));
+        let target = serve(PAGE, 1, Duration::ZERO);
+        fetch(&target, &target.request(), Instant::now() + FETCH_LIMIT);
+        assert!(matches!(
+            fetch(&target, &target.request(), Instant::now() + FETCH_LIMIT),
+            Outcome::Failed { .. }
+        ));
         assert_eq!(status(b"HTTP/1.1 404 Not Found\r\n"), Some(404));
         assert_eq!(status(b"SSH-2.0"), None);
     }
 
     #[test]
-    fn failures_group_by_error() {
+    fn a_slowly_arriving_response_stops_at_the_deadline() {
+        let target = serve(PAGE, PAGE.len(), Duration::from_millis(50));
+        let start = Instant::now();
+        let outcome = fetch(
+            &target,
+            &target.request(),
+            start + Duration::from_millis(300),
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
+        let late = fetch(&target, &target.request(), start);
+        assert!(
+            matches!(&late, Outcome::Failed { error, .. } if error.contains("no time left")),
+            "{late:?}"
+        );
+    }
+
+    #[test]
+    fn options_belong_to_their_command_and_have_limits() {
+        let args = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let options = Options::parse("load", &args(&["--rounds", "2", "--max-concurrency", "4"]))
+            .expect("load options");
+        assert_eq!(
+            (options.rounds, options.max_concurrency),
+            (Some(2), Some(4))
+        );
+        for (command, list) in [
+            ("timing", &["--rounds", "2"][..]),
+            ("sweep", &["--count", "2"]),
+            ("load", &["--count", "2"]),
+            ("timing", &["--count", "0"]),
+            ("timing", &["--count", "18446744073709551615"]),
+            ("load", &["--max-concurrency", "17"]),
+            ("other", &[]),
+        ] {
+            assert!(
+                Options::parse(command, &args(list)).is_err(),
+                "{command} {list:?}"
+            );
+        }
+        let most = MAX_SAMPLES.to_string();
+        assert!(Options::parse("timing", &args(&["--count", &most])).is_ok());
+    }
+
+    #[test]
+    fn failures_group_by_error_or_status() {
         let failed = |error: &str, ms| Outcome::Failed {
             error: error.to_owned(),
             elapsed: Duration::from_millis(ms),
         };
-        let served = |status| Outcome::Served {
+        let served = |status, ms| Outcome::Served {
             status,
             bytes: 1,
             first_byte: Duration::ZERO,
-            total: Duration::ZERO,
+            total: Duration::from_millis(ms),
         };
         let outcomes = [
             failed("reset", 120),
-            served(200),
+            served(200, 5),
             failed("reset", 110),
             failed("timeout", 20_000),
-            served(404),
+            served(404, 7),
         ];
         let failures = failures(&outcomes);
         assert_eq!(failures.len(), 3);
@@ -643,7 +874,11 @@ mod tests {
             (reset.count, reset.min, reset.max),
             (2, Duration::from_millis(110), Duration::from_millis(120))
         );
-        assert_eq!(failures["not 200 OK"].count, 1);
+        let not_found = failures["HTTP 404"];
+        assert_eq!(
+            (not_found.count, not_found.max),
+            (1, Duration::from_millis(7))
+        );
     }
 
     #[test]

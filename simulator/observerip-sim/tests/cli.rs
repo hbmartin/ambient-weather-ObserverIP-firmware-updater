@@ -401,3 +401,55 @@ fn trace_includes_faults_fetching_the_opcode_or_operand() {
         );
     }
 }
+
+/// Ctrl-C ends a forwarding run the way its limit would: with the final flash
+/// save, the trace and the summary.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_saves_the_flash_state_and_prints_the_summary() {
+    use std::io::{BufRead as _, BufReader, Read as _};
+    use std::process::Stdio;
+
+    let directory = ScratchDir::new("ctrl-c");
+    let firmware = firmware(&directory, 0x30);
+    let boot = directory.path().join("loader.bin");
+    fs::write(&boot, [0x80, 0xFE]).expect("write boot fixture"); // SJMP $
+    let state = directory.path().join("module.flash");
+    let mut child = sim()
+        .arg("run")
+        .arg(&firmware)
+        .arg("--boot-image")
+        .arg(&boot)
+        .arg("--flash-state")
+        .arg(&state)
+        .args(["--forward", "127.0.0.1:0:80", "--trace", "2"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the simulator");
+    let mut diagnostics = BufReader::new(child.stderr.take().expect("stderr"));
+    let mut first = String::new();
+    diagnostics.read_line(&mut first).expect("read stderr");
+    assert!(first.contains("forwarding"), "{first}");
+    assert!(
+        !state.exists(),
+        "nothing in flash changed, so nothing saved yet"
+    );
+    let interrupt = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("send SIGINT");
+    assert!(interrupt.success());
+    let mut rest = String::new();
+    diagnostics.read_to_string(&mut rest).expect("read stderr");
+    let status = child.wait().expect("the run ends");
+    assert!(status.success(), "{status}: {rest}");
+    assert!(rest.contains("stopped by Ctrl-C"), "{rest}");
+    assert!(rest.contains("SJMP"), "the trace: {rest}");
+    assert!(rest.contains(" instructions, "), "the summary: {rest}");
+    assert_eq!(
+        fs::read(&state).expect("the final save").len(),
+        FLASH_SIZE,
+        "{rest}"
+    );
+}

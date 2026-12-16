@@ -428,8 +428,10 @@ impl Board {
         if self.dma_timer.tick(clocks, self.clock) {
             self.eif |= EIF_INT5F;
         }
-        if self.watchdog.tick(clocks, ckcon) {
-            self.reset.get_or_insert(Reset::Watchdog);
+        // A watchdog reset applies when this step ends, so it replaces a software
+        // reboot requested in the same step, which would apply one instruction later.
+        if self.watchdog.tick(clocks, ckcon) && self.reset != Some(Reset::Software) {
+            self.reset = Some(Reset::Watchdog);
         }
         let link = self.phy.link_up();
         self.mac.tick(clocks, self.clock, link);
@@ -527,6 +529,7 @@ impl Board {
         self.toe.set_ring_end(self.ring_end);
         self.mac = Mac::new();
         self.mac.set_address(self.mac_address);
+        self.phy.hold_in_reset(!self.mac.phy_running());
         self.bus_request = false;
         self.bus_granted = false;
         self.csrepr = 0;
@@ -746,10 +749,8 @@ impl Bus for Board {
                 if let Err(fault) = self.mac.write_command(value) {
                     self.record(fault);
                 }
-                if self.mac.take_phy_reset() {
-                    // PCR.IPRL holds the embedded PHY in reset (p.211).
-                    self.phy = Phy::new();
-                }
+                // PCR.IPRL holds the embedded PHY in reset (p.211).
+                self.phy.hold_in_reset(!self.mac.phy_running());
             }
             mac::MDR => self.mac.write_data(value),
             P0 | P1 | sfr::P2 | P3 | I2CCIR | I2CDR => {
@@ -1112,6 +1113,11 @@ mod tests {
             board.sfr_write(mac::MDR, pcr, SfrWrite::Normal);
             board.sfr_write(mac::MCIR, PCR, SfrWrite::Normal);
             assert_eq!(board.receive_frame(&broadcast), delivery, "PCR {pcr:#04x}");
+            assert_eq!(
+                board.phy().link_up(),
+                delivery == Delivery::Accepted,
+                "PCR {pcr:#04x}: the link follows IPRL"
+            );
         }
         assert_eq!(board.take_fault(), None);
     }
@@ -1122,7 +1128,7 @@ mod tests {
         let address = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
         let mut board = board();
         board.set_mac_address(address);
-        board.set_receive_ring_end(RingEnd::Skip);
+        board.set_receive_ring_end(RingEnd::Drop);
         for kind in [Reset::Software, Reset::Reboot, Reset::Watchdog] {
             board.reset(kind);
             board.sfr_write(mac::MCIR, MACAR, SfrWrite::Normal);
@@ -1132,7 +1138,7 @@ mod tests {
             // MDR reads NODE_ADDR 0, the last octet on the wire, first.
             assert_eq!(macar, [0x55, 0x44, 0x33, 0x22, 0x11, 0x02], "after {kind}");
             assert_eq!(board.mac_address(), address, "after {kind}");
-            assert_eq!(board.toe.ring_end(), RingEnd::Skip, "after {kind}");
+            assert_eq!(board.toe.ring_end(), RingEnd::Drop, "after {kind}");
         }
         assert_eq!(board.take_fault(), None);
     }

@@ -9,11 +9,14 @@
 
 pub mod dhcp;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::ops::RangeInclusive;
 use std::time::Duration;
+
+use socket2::SockRef;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
@@ -41,7 +44,10 @@ pub const DEFAULT_LEASE: Lease = Lease {
 /// The bytes each forwarded connection buffers in each direction.
 const SOCKET_BUFFER: usize = 16 * 1024;
 /// Ports the router connects from.
-const LOCAL_PORTS: std::ops::RangeInclusive<u16> = 49_152..=65_535;
+const LOCAL_PORTS: RangeInclusive<u16> = 49_152..=65_535;
+/// Connections each forwarded port accepts per poll, so that a busy listener
+/// still leaves the poll time for the connections already open.
+const ACCEPT_BUDGET: usize = 8;
 /// How long a connection may go without acknowledgment before it is aborted.
 const CONNECTION_TIMEOUT: NetDuration = NetDuration::from_secs(30);
 /// Seed for the router's TCP initial sequence numbers.
@@ -80,6 +86,11 @@ pub enum Event {
         /// The module's hardware address.
         client: [u8; 6],
     },
+    /// The module's lease ran out without a renewal.
+    LeaseExpired {
+        /// The module's hardware address.
+        client: [u8; 6],
+    },
     /// A host program connected to a forwarded port.
     Connected {
         /// The host program's address.
@@ -87,12 +98,24 @@ pub enum Event {
         /// The module port it was forwarded to.
         port: u16,
     },
-    /// A forwarded connection ended.
+    /// A forwarded connection ended normally: both sides finished sending.
     Closed {
         /// The host program's address.
         peer: SocketAddr,
-        /// How long it lasted on the station's clock.
+        /// On the station's clock, from when the router accepted the host's
+        /// connection until both sides had finished sending.
         lasted: Duration,
+    },
+    /// A forwarded connection ended abnormally, and the router reset the other
+    /// side's connection too.
+    Reset {
+        /// The host program's address.
+        peer: SocketAddr,
+        /// On the station's clock, from when the router accepted the host's
+        /// connection until it ended.
+        lasted: Duration,
+        /// Which side ended it.
+        reason: &'static str,
     },
     /// A host program's connection could not be forwarded.
     Refused {
@@ -119,12 +142,24 @@ impl fmt::Display for Event {
             Self::LeaseEnded { client } => {
                 write!(f, "{} gave up its lease", EthernetAddress(*client))
             }
+            Self::LeaseExpired { client } => {
+                write!(f, "the lease of {} expired", EthernetAddress(*client))
+            }
             Self::Connected { peer, port } => {
                 write!(f, "connection from {peer} to module port {port}")
             }
             Self::Closed { peer, lasted } => write!(
                 f,
                 "connection from {peer} closed after {} ms of simulated time",
+                lasted.as_millis()
+            ),
+            Self::Reset {
+                peer,
+                lasted,
+                reason,
+            } => write!(
+                f,
+                "connection from {peer} reset after {} ms of simulated time: {reason}",
                 lasted.as_millis()
             ),
             Self::Refused { peer, reason } => {
@@ -199,10 +234,11 @@ struct Forward {
     module_port: u16,
 }
 
-/// A host program's connection, relayed through a router socket.
+/// A host program's connection, relayed through a router socket. Each
+/// direction closes on its own: a side that finished sending can still receive.
 struct Connection {
     peer: SocketAddr,
-    /// The host side, until the relay closes it.
+    /// The host side, until the connection ends.
     stream: Option<TcpStream>,
     socket: SocketHandle,
     /// Bytes from the host that the router socket has not taken yet.
@@ -211,10 +247,27 @@ struct Connection {
     downstream: Vec<u8>,
     /// The host stopped sending.
     host_finished: bool,
+    /// The router sent the module the host's FIN.
+    module_told: bool,
+    /// The module stopped sending: its FIN arrived.
+    module_finished: bool,
+    /// The router shut down the host stream's write half after the module's FIN.
+    host_told: bool,
     /// The module ever accepted the connection.
     established: bool,
     /// When the router opened it, on the station's clock.
     opened: Duration,
+}
+
+/// How a relayed connection ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// Both sides finished sending.
+    Closed,
+    /// The module never accepted it.
+    Refused,
+    /// One side failed or reset it.
+    Reset(&'static str),
 }
 
 /// The virtual LAN: the router, its DHCP server and the forwarded ports.
@@ -225,6 +278,7 @@ pub struct VirtualLan {
     sockets: SocketSet<'static>,
     forwards: Vec<Forward>,
     connections: Vec<Connection>,
+    local_ports: RangeInclusive<u16>,
     next_port: u16,
     events: Vec<Event>,
     /// The station's clock at the last poll.
@@ -273,6 +327,7 @@ impl VirtualLan {
             sockets: SocketSet::new(Vec::new()),
             forwards: Vec::new(),
             connections: Vec::new(),
+            local_ports: LOCAL_PORTS,
             next_port: *LOCAL_PORTS.start(),
             events: Vec::new(),
             now: Duration::ZERO,
@@ -313,22 +368,22 @@ impl VirtualLan {
         self.now = now;
         let micros = i64::try_from(now.as_micros()).unwrap_or(i64::MAX);
         let timestamp = Instant::from_micros(micros);
+        let mut changes = Vec::new();
         for frame in station.take_transmitted_frames() {
-            let Some(handled) = self.dhcp.handle(&frame) else {
+            let Some(handled) = self.dhcp.handle(&frame, now) else {
                 self.wire.inbound.push_back(frame);
                 continue;
             };
             self.wire.outbound.extend(handled.reply);
-            match handled.change {
-                Some(LeaseChange::Bound { client, address }) => {
-                    self.events.push(Event::Leased { client, address });
-                }
-                Some(LeaseChange::Ended { client }) => {
-                    self.events.push(Event::LeaseEnded { client });
-                }
-                None => {}
-            }
+            changes.extend(handled.change);
         }
+        changes.extend(self.dhcp.expire(now));
+        self.events
+            .extend(changes.into_iter().map(|change| match change {
+                LeaseChange::Bound { client, address } => Event::Leased { client, address },
+                LeaseChange::Ended { client } => Event::LeaseEnded { client },
+                LeaseChange::Expired { client } => Event::LeaseExpired { client },
+            }));
         self.accept();
         self.relay();
         self.interface
@@ -353,10 +408,11 @@ impl VirtualLan {
         }
     }
 
-    /// Accepts new host connections on the forwarded ports.
+    /// Accepts new host connections on the forwarded ports, up to
+    /// [`ACCEPT_BUDGET`] per port.
     fn accept(&mut self) {
         for index in 0..self.forwards.len() {
-            loop {
+            for _ in 0..ACCEPT_BUDGET {
                 let forward = &self.forwards[index];
                 let module_port = forward.module_port;
                 match forward.listener.accept() {
@@ -376,36 +432,34 @@ impl VirtualLan {
 
     /// Starts relaying a host connection to `module_port`.
     fn open(&mut self, stream: TcpStream, peer: SocketAddr, module_port: u16) {
+        let refuse = |reason| Event::Refused { peer, reason };
         let Some(address) = self.dhcp.bound_address() else {
-            self.events.push(Event::Refused {
-                peer,
-                reason: "the module has no address yet",
-            });
+            self.events.push(refuse("the module has no address yet"));
             return;
         };
         if stream.set_nonblocking(true).is_err() {
-            self.events.push(Event::Refused {
-                peer,
-                reason: "the host connection cannot be made non-blocking",
-            });
+            self.events
+                .push(refuse("the host connection cannot be made non-blocking"));
             return;
         }
+        let Some(local_port) = self.local_port() else {
+            self.events
+                .push(refuse("the router has no free local port"));
+            return;
+        };
         let _ = stream.set_nodelay(true);
         let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER]),
             tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER]),
         );
         socket.set_timeout(Some(CONNECTION_TIMEOUT));
-        let local_port = self.local_port();
         let remote = (IpAddress::Ipv4(address), module_port);
         if socket
             .connect(self.interface.context(), remote, local_port)
             .is_err()
         {
-            self.events.push(Event::Refused {
-                peer,
-                reason: "the router cannot open a connection",
-            });
+            self.events
+                .push(refuse("the router cannot open a connection"));
             return;
         }
         let socket = self.sockets.add(socket);
@@ -416,6 +470,9 @@ impl VirtualLan {
             upstream: Vec::new(),
             downstream: Vec::new(),
             host_finished: false,
+            module_told: false,
+            module_finished: false,
+            host_told: false,
             established: false,
             opened: self.now,
         });
@@ -425,52 +482,56 @@ impl VirtualLan {
         });
     }
 
-    /// The next local port that no open connection uses.
-    fn local_port(&mut self) -> u16 {
-        loop {
-            let port = self.next_port;
-            self.next_port = if port == *LOCAL_PORTS.end() {
-                *LOCAL_PORTS.start()
-            } else {
-                port + 1
-            };
-            let in_use = self.connections.iter().any(|connection| {
-                self.sockets
-                    .get::<tcp::Socket>(connection.socket)
-                    .local_endpoint()
-                    .is_some_and(|endpoint| endpoint.port == port)
-            });
-            if !in_use {
-                return port;
+    /// The next local port that no router socket holds, if there is one.
+    fn local_port(&mut self) -> Option<u16> {
+        let in_use: BTreeSet<u16> = self
+            .connections
+            .iter()
+            .filter_map(|connection| {
+                let socket = self.sockets.get::<tcp::Socket>(connection.socket);
+                socket.local_endpoint().map(|endpoint| endpoint.port)
+            })
+            .collect();
+        let (first, last) = (*self.local_ports.start(), *self.local_ports.end());
+        for _ in self.local_ports.clone() {
+            let port = self.next_port.clamp(first, last);
+            self.next_port = if port == last { first } else { port + 1 };
+            if !in_use.contains(&port) {
+                return Some(port);
             }
         }
+        None
     }
 
-    /// Moves bytes between each host connection and its router socket, and
-    /// retires connections that both sides have finished.
+    /// Moves bytes between each host connection and its router socket, reports
+    /// connections that ended, and reclaims a router socket once smoltcp has
+    /// finished with it: after TIME-WAIT, and after sending a reset.
     fn relay(&mut self) {
         let mut index = 0;
         while index < self.connections.len() {
             let connection = &mut self.connections[index];
             let socket = self.sockets.get_mut::<tcp::Socket>(connection.socket);
-            connection.relay(socket);
-            let state = socket.state();
-            if connection.stream.is_none()
-                && matches!(state, tcp::State::Closed | tcp::State::TimeWait)
-            {
+            if let Some(ending) = connection.relay(socket) {
+                let (peer, lasted) = (connection.peer, self.now.saturating_sub(connection.opened));
+                self.events.push(match ending {
+                    Ending::Closed => Event::Closed { peer, lasted },
+                    Ending::Refused => Event::Refused {
+                        peer,
+                        reason: "the module did not accept the connection",
+                    },
+                    Ending::Reset(reason) => Event::Reset {
+                        peer,
+                        lasted,
+                        reason,
+                    },
+                });
+            }
+            let retired = connection.stream.is_none()
+                && socket.state() == tcp::State::Closed
+                && socket.remote_endpoint().is_none();
+            if retired {
                 let connection = self.connections.swap_remove(index);
                 self.sockets.remove(connection.socket);
-                self.events.push(if connection.established {
-                    Event::Closed {
-                        peer: connection.peer,
-                        lasted: self.now.saturating_sub(connection.opened),
-                    }
-                } else {
-                    Event::Refused {
-                        peer: connection.peer,
-                        reason: "the module did not accept the connection",
-                    }
-                });
             } else {
                 index += 1;
             }
@@ -479,19 +540,71 @@ impl VirtualLan {
 }
 
 impl Connection {
-    fn relay(&mut self, socket: &mut tcp::Socket<'_>) {
-        if socket.state() == tcp::State::Established {
+    /// Relays what each side has for the other. Returns how the connection
+    /// ended, once, when the host stream is let go.
+    fn relay(&mut self, socket: &mut tcp::Socket<'_>) -> Option<Ending> {
+        let state = socket.state();
+        if state == tcp::State::Established {
             self.established = true;
         }
-        self.read_host(socket);
+        if matches!(
+            state,
+            tcp::State::CloseWait
+                | tcp::State::LastAck
+                | tcp::State::Closing
+                | tcp::State::TimeWait
+        ) {
+            self.module_finished = true;
+        }
+        self.stream.as_ref()?;
+        if let Err(ending) = self.move_bytes(socket) {
+            self.end(socket, ending);
+            return Some(ending);
+        }
+        if socket.state() == tcp::State::Closed && !(self.module_told && self.module_finished) {
+            // The module reset the connection, or it timed out: unlike a FIN,
+            // this must not look like the end of a close-delimited response.
+            let ending = if self.established {
+                Ending::Reset("the module reset it or stopped answering")
+            } else {
+                Ending::Refused
+            };
+            self.end(socket, ending);
+            return Some(ending);
+        }
+        if self.host_finished && self.module_told && self.host_told {
+            self.end(socket, Ending::Closed);
+            return Some(Ending::Closed);
+        }
+        None
+    }
+
+    /// Moves bytes both ways and passes each side's FIN on once the bytes before
+    /// it have been delivered. Returns an ending if the host stream failed.
+    fn move_bytes(&mut self, socket: &mut tcp::Socket<'_>) -> Result<(), Ending> {
+        const HOST_FAILED: Ending = Ending::Reset("the host connection failed");
+        let stream = self.stream.as_mut().expect("the host stream is open");
+        while !self.host_finished && self.upstream.len() < SOCKET_BUFFER {
+            let mut chunk = [0; 4096];
+            match stream.read(&mut chunk) {
+                Ok(0) => self.host_finished = true,
+                Ok(read) => self.upstream.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(HOST_FAILED),
+            }
+        }
         if !self.upstream.is_empty()
             && socket.can_send()
             && let Ok(sent) = socket.send_slice(&self.upstream)
         {
             self.upstream.drain(..sent);
         }
-        if self.host_finished && self.upstream.is_empty() {
+        // A FIN before the handshake completes would cancel the connection.
+        if self.host_finished && self.upstream.is_empty() && !self.module_told && socket.may_send()
+        {
             socket.close();
+            self.module_told = true;
         }
         while socket.can_recv() && self.downstream.len() < SOCKET_BUFFER {
             let mut chunk = [0; 4096];
@@ -500,50 +613,6 @@ impl Connection {
                 Ok(received) => self.downstream.extend_from_slice(&chunk[..received]),
             }
         }
-        self.write_host(socket);
-        // The module finished sending, or the connection failed: once the host
-        // has every byte, close the host side.
-        let module_finished = matches!(
-            socket.state(),
-            tcp::State::CloseWait
-                | tcp::State::LastAck
-                | tcp::State::Closing
-                | tcp::State::TimeWait
-                | tcp::State::Closed
-        );
-        if module_finished && self.downstream.is_empty() && !socket.can_recv() {
-            if let Some(stream) = self.stream.take() {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-            socket.close();
-        }
-    }
-
-    fn read_host(&mut self, socket: &mut tcp::Socket<'_>) {
-        let Some(stream) = &mut self.stream else {
-            return;
-        };
-        while !self.host_finished && self.upstream.len() < SOCKET_BUFFER {
-            let mut chunk = [0; 4096];
-            match stream.read(&mut chunk) {
-                Ok(0) => self.host_finished = true,
-                Ok(read) => self.upstream.extend_from_slice(&chunk[..read]),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => {
-                    self.stream = None;
-                    socket.abort();
-                    return;
-                }
-            }
-        }
-    }
-
-    fn write_host(&mut self, socket: &mut tcp::Socket<'_>) {
-        let Some(stream) = &mut self.stream else {
-            self.downstream.clear();
-            return;
-        };
         while !self.downstream.is_empty() {
             match stream.write(&self.downstream) {
                 Ok(0) => break,
@@ -552,14 +621,36 @@ impl Connection {
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => {
-                    self.stream = None;
-                    self.downstream.clear();
-                    socket.abort();
-                    return;
-                }
+                Err(_) => return Err(HOST_FAILED),
             }
         }
+        if self.module_finished
+            && !self.host_told
+            && self.downstream.is_empty()
+            && !socket.can_recv()
+        {
+            // Keep the read half: the host may still be sending.
+            stream.shutdown(Shutdown::Write).map_err(|_| HOST_FAILED)?;
+            self.host_told = true;
+        }
+        Ok(())
+    }
+
+    /// Lets the host stream go. After anything but a normal close, the side that
+    /// did not end the connection gets a reset.
+    fn end(&mut self, socket: &mut tcp::Socket<'_>, ending: Ending) {
+        let Some(stream) = self.stream.take() else {
+            return;
+        };
+        self.upstream.clear();
+        self.downstream.clear();
+        if ending == Ending::Closed {
+            return;
+        }
+        // smoltcp sends its reset at the next poll, before the socket is reclaimed.
+        socket.abort();
+        // Closing with a zero linger time resets the host's connection.
+        let _ = SockRef::from(&stream).set_linger(Some(Duration::ZERO));
     }
 }
 
@@ -569,21 +660,42 @@ mod tests {
     use smoltcp::socket::dhcpv4;
 
     const MODULE_MAC: [u8; 6] = [0; 6];
+    const REQUEST: &[u8] = b"GET /livedata.htm HTTP/1.0\r\n\r\n";
     const RESPONSE: &[u8] = b"HTTP/1.0 200 OK\r\n\r\n<title>LiveData</title>";
+    const GREETING: &[u8] = b"220 ready\r\n";
 
-    /// A stand-in module: a smoltcp stack with a DHCP client and a web server
-    /// that answers one request and closes, as the firmware does.
+    /// What the stand-in module's server on port 80 does.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Behavior {
+        /// Answers one request with [`RESPONSE`] and closes, as the firmware does.
+        Answer,
+        /// Sends [`GREETING`] and closes its side as soon as it accepts, then
+        /// keeps receiving.
+        Greet,
+        /// Answers the start of [`RESPONSE`], then resets the connection.
+        Reset,
+        /// Receives and never answers.
+        Silent,
+    }
+
+    /// A stand-in module: a smoltcp stack with a DHCP client and a server on
+    /// port 80.
     struct Module {
         wire: Wire,
         interface: Interface,
         sockets: SocketSet<'static>,
         dhcp: SocketHandle,
         http: SocketHandle,
+        behavior: Behavior,
+        /// The server sent what it sends.
+        answered: bool,
+        /// What the server received.
+        received: Vec<u8>,
         paused: bool,
     }
 
     impl Module {
-        fn new() -> Self {
+        fn new(behavior: Behavior) -> Self {
             let mut wire = Wire::default();
             let config = Config::new(HardwareAddress::Ethernet(EthernetAddress(MODULE_MAC)));
             let interface = Interface::new(config, &mut wire, Instant::ZERO);
@@ -601,8 +713,15 @@ mod tests {
                 sockets,
                 dhcp,
                 http,
+                behavior,
+                answered: false,
+                received: Vec::new(),
                 paused: false,
             }
+        }
+
+        fn http_state(&self) -> tcp::State {
+            self.sockets.get::<tcp::Socket>(self.http).state()
         }
 
         fn poll(&mut self, now: Duration) {
@@ -617,10 +736,35 @@ mod tests {
                 });
             }
             let http = self.sockets.get_mut::<tcp::Socket>(self.http);
-            if http.can_recv() {
-                http.recv(|data| (data.len(), ())).expect("recv");
-                http.send_slice(RESPONSE).expect("send");
-                http.close();
+            let mut received = Vec::new();
+            while http.can_recv() {
+                http.recv(|data| {
+                    received.extend_from_slice(data);
+                    (data.len(), ())
+                })
+                .expect("recv");
+            }
+            self.received.extend_from_slice(&received);
+            match self.behavior {
+                Behavior::Answer if !self.answered && !received.is_empty() => {
+                    http.send_slice(RESPONSE).expect("send");
+                    http.close();
+                    self.answered = true;
+                }
+                Behavior::Greet if !self.answered && http.state() == tcp::State::Established => {
+                    http.send_slice(GREETING).expect("send");
+                    http.close();
+                    self.answered = true;
+                }
+                Behavior::Reset if !self.answered && !received.is_empty() => {
+                    http.send_slice(&RESPONSE[..10]).expect("send");
+                    self.answered = true;
+                }
+                // Once the router has acknowledged the start of the answer.
+                Behavior::Reset if self.answered && http.send_queue() == 0 && http.is_open() => {
+                    http.abort();
+                }
+                _ => {}
             }
             self.interface
                 .poll(timestamp, &mut self.wire, &mut self.sockets);
@@ -641,90 +785,240 @@ mod tests {
         }
     }
 
-    /// Runs the LAN and module for up to `limit` milliseconds of station time,
-    /// until `done` holds.
-    fn run(
-        lan: &mut VirtualLan,
-        module: &mut Module,
-        clock: &mut Duration,
-        limit: u64,
-        mut done: impl FnMut(&mut VirtualLan) -> bool,
-    ) -> bool {
-        for _ in 0..limit {
-            *clock += Duration::from_millis(1);
-            module.poll(*clock);
-            lan.poll(*clock, module);
-            if done(lan) {
-                return true;
+    /// A LAN, its forwarded port 80, a stand-in module and the station's clock.
+    struct Setup {
+        lan: VirtualLan,
+        module: Module,
+        clock: Duration,
+        address: SocketAddr,
+    }
+
+    impl Setup {
+        fn new(behavior: Behavior) -> Self {
+            let mut lan = VirtualLan::new(DEFAULT_LEASE);
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let address = listener.local_addr().expect("address");
+            lan.forward(listener, 80).expect("forward");
+            Self {
+                lan,
+                module: Module::new(behavior),
+                clock: Duration::ZERO,
+                address,
             }
-            std::thread::sleep(Duration::from_micros(100));
         }
-        false
+
+        /// A setup whose module already holds its lease.
+        fn leased(behavior: Behavior) -> Self {
+            let mut setup = Self::new(behavior);
+            assert!(setup.run(20_000, |lan, _| lan.leased_address().is_some()));
+            setup.lan.take_events();
+            setup
+        }
+
+        /// Runs the LAN and module for up to `limit` milliseconds of station
+        /// time, until `done` holds.
+        fn run(
+            &mut self,
+            limit: u64,
+            mut done: impl FnMut(&mut VirtualLan, &Module) -> bool,
+        ) -> bool {
+            for _ in 0..limit {
+                self.clock += Duration::from_millis(1);
+                self.module.poll(self.clock);
+                self.lan.poll(self.clock, &mut self.module);
+                if done(&mut self.lan, &self.module) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            false
+        }
+
+        /// Reads `client` until the end of the stream or an error, running the
+        /// LAN meanwhile. Returns the bytes and how the stream ended.
+        fn read_to_end(&mut self, client: &mut TcpStream) -> (Vec<u8>, io::Result<()>) {
+            client.set_nonblocking(true).expect("non-blocking");
+            let mut response = Vec::new();
+            let mut ended = None;
+            let finished = self.run(20_000, |_, _| {
+                let mut chunk = [0; 1024];
+                match client.read(&mut chunk) {
+                    Ok(0) => ended = Some(Ok(())),
+                    Ok(read) => response.extend_from_slice(&chunk[..read]),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => ended = Some(Err(error)),
+                }
+                ended.is_some()
+            });
+            assert!(finished, "the stream ends; got {response:?}");
+            (response, ended.expect("ended"))
+        }
     }
 
     #[test]
     fn a_dhcp_client_gets_the_lease_and_serves_a_forwarded_port() {
-        let mut lan = VirtualLan::new(DEFAULT_LEASE);
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
-        lan.forward(listener, 80).expect("forward");
-        let mut module = Module::new();
-        let mut clock = Duration::ZERO;
+        let mut setup = Setup::new(Behavior::Answer);
 
         // The module is not polled yet, so it has not asked for a lease.
-        let early = TcpStream::connect(address).expect("connect");
+        let early = TcpStream::connect(setup.address).expect("connect");
         let refused = (0..1_000).any(|_| {
-            lan.poll(clock, &mut module);
+            setup.lan.poll(setup.clock, &mut setup.module);
             std::thread::sleep(Duration::from_millis(1));
-            lan.events
+            setup
+                .lan
+                .events
                 .iter()
                 .any(|event| matches!(event, Event::Refused { .. }))
         });
-        assert!(refused, "{:?}", lan.events);
+        assert!(refused, "{:?}", setup.lan.events);
         let mut rest = Vec::new();
         let _ = (&early).read_to_end(&mut rest);
         assert!(rest.is_empty(), "no address yet: the host sees a close");
 
-        assert!(run(&mut lan, &mut module, &mut clock, 20_000, |lan| lan
-            .leased_address()
-            .is_some()));
-        assert!(lan.take_events().contains(&Event::Leased {
+        assert!(setup.run(20_000, |lan, _| lan.leased_address().is_some()));
+        assert!(setup.lan.take_events().contains(&Event::Leased {
             client: MODULE_MAC,
             address: DEFAULT_LEASE.address
         }));
 
-        let mut client = TcpStream::connect(address).expect("connect");
-        client
-            .write_all(b"GET /livedata.htm HTTP/1.0\r\n\r\n")
-            .expect("request");
-        client.set_nonblocking(true).expect("non-blocking");
-        let mut response = Vec::new();
-        let finished = run(&mut lan, &mut module, &mut clock, 20_000, |_| {
-            let mut chunk = [0; 1024];
-            match client.read(&mut chunk) {
-                Ok(0) => true,
-                Ok(read) => {
-                    response.extend_from_slice(&chunk[..read]);
-                    false
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
-                Err(error) => panic!("{error}"),
-            }
-        });
-        assert!(finished, "the module closes the connection");
+        let mut client = TcpStream::connect(setup.address).expect("connect");
+        client.write_all(REQUEST).expect("request");
+        let (response, ended) = setup.read_to_end(&mut client);
+        ended.expect("the module closes the connection");
         assert_eq!(response, RESPONSE);
-        assert!(run(&mut lan, &mut module, &mut clock, 5_000, |lan| lan
-            .connections
-            .is_empty()));
-        let events = lan.take_events();
+        drop(client);
+        assert!(setup.run(15_000, |lan, _| lan.connections.is_empty()));
+        let events = setup.lan.take_events();
         assert!(matches!(events[0], Event::Connected { port: 80, .. }));
-        assert!(matches!(events.last(), Some(Event::Closed { .. })));
+        assert!(
+            matches!(events.last(), Some(Event::Closed { lasted, .. }) if !lasted.is_zero()),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_host_that_stops_sending_before_the_handshake_still_gets_its_answer() {
+        let mut setup = Setup::leased(Behavior::Answer);
+        let mut client = TcpStream::connect(setup.address).expect("connect");
+        client.write_all(REQUEST).expect("request");
+        client.shutdown(Shutdown::Write).expect("half-close");
+        let (response, ended) = setup.read_to_end(&mut client);
+        ended.expect("a clean end");
+        assert_eq!(response, RESPONSE);
+        assert_eq!(setup.module.received, REQUEST);
+        assert!(setup.run(15_000, |lan, _| lan.connections.is_empty()));
+        assert!(matches!(
+            setup.lan.take_events().last(),
+            Some(Event::Closed { .. })
+        ));
+    }
+
+    #[test]
+    fn a_module_that_stops_sending_first_still_hears_the_host() {
+        let mut setup = Setup::leased(Behavior::Greet);
+        let mut client = TcpStream::connect(setup.address).expect("connect");
+        let (greeting, ended) = setup.read_to_end(&mut client);
+        ended.expect("the module's half-close");
+        assert_eq!(greeting, GREETING);
+        client.write_all(b"after the greeting").expect("write");
+        client.shutdown(Shutdown::Write).expect("half-close");
+        assert!(setup.run(5_000, |lan, _| lan.connections.is_empty()));
+        assert_eq!(setup.module.received, b"after the greeting");
+        assert!(matches!(
+            setup.lan.take_events().last(),
+            Some(Event::Closed { .. })
+        ));
+    }
+
+    #[test]
+    fn a_module_reset_reaches_the_host_as_a_reset() {
+        let mut setup = Setup::leased(Behavior::Reset);
+        let mut client = TcpStream::connect(setup.address).expect("connect");
+        client.write_all(REQUEST).expect("request");
+        let (response, ended) = setup.read_to_end(&mut client);
+        assert!(RESPONSE.starts_with(&response), "{response:?}");
+        assert_eq!(
+            ended.map_err(|error| error.kind()),
+            Err(io::ErrorKind::ConnectionReset),
+            "not a clean end of a close-delimited response"
+        );
+        assert!(setup.run(1_000, |lan, _| lan.connections.is_empty()));
+        assert!(setup.lan.take_events().iter().any(|event| matches!(
+            event,
+            Event::Reset { reason, .. } if reason.contains("module")
+        )));
+    }
+
+    #[test]
+    fn a_failed_host_connection_resets_the_module() {
+        let mut setup = Setup::leased(Behavior::Silent);
+        let mut client = TcpStream::connect(setup.address).expect("connect");
+        client.write_all(REQUEST).expect("request");
+        assert!(setup.run(5_000, |_, module| module.received == REQUEST));
+        SockRef::from(&client)
+            .set_linger(Some(Duration::ZERO))
+            .expect("linger");
+        drop(client);
+        assert!(
+            setup.run(1_000, |_, module| module.http_state() == tcp::State::Closed),
+            "the module's connection was reset, not left open"
+        );
+        assert!(setup.run(1_000, |lan, _| lan.connections.is_empty()));
+        assert!(setup.lan.take_events().iter().any(|event| matches!(
+            event,
+            Event::Reset { reason, .. } if reason.contains("host")
+        )));
+    }
+
+    #[test]
+    fn running_out_of_local_ports_refuses_without_stalling() {
+        let mut setup = Setup::leased(Behavior::Silent);
+        setup.lan.local_ports = 50_000..=50_000;
+        let _first = TcpStream::connect(setup.address).expect("connect");
+        assert!(setup.run(1_000, |_, module| module.http_state()
+            == tcp::State::Established));
+        let _second = TcpStream::connect(setup.address).expect("connect");
+        assert!(
+            setup.run(1_000, |lan, _| lan.events.iter().any(|event| matches!(
+                event,
+                Event::Refused { reason, .. } if reason.contains("local port")
+            )))
+        );
+        assert_eq!(setup.lan.connections.len(), 1);
+    }
+
+    #[test]
+    fn each_poll_accepts_a_bounded_number_of_connections() {
+        let mut setup = Setup::new(Behavior::Answer);
+        let clients: Vec<TcpStream> = (0..ACCEPT_BUDGET + 2)
+            .map(|_| TcpStream::connect(setup.address).expect("connect"))
+            .collect();
+        // Without a lease, every accepted connection is refused at once.
+        let refused = |lan: &mut VirtualLan| {
+            lan.take_events()
+                .iter()
+                .filter(|event| matches!(event, Event::Refused { .. }))
+                .count()
+        };
+        setup.lan.poll(setup.clock, &mut setup.module);
+        assert_eq!(refused(&mut setup.lan), ACCEPT_BUDGET);
+        let mut rest = 0;
+        for _ in 0..100 {
+            setup.lan.poll(setup.clock, &mut setup.module);
+            rest += refused(&mut setup.lan);
+            if rest == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(rest, 2);
+        drop(clients);
     }
 
     #[test]
     fn a_paused_station_keeps_its_frames_queued() {
         let mut lan = VirtualLan::new(DEFAULT_LEASE);
-        let mut module = Module::new();
+        let mut module = Module::new(Behavior::Answer);
         module.paused = true;
         lan.wire.outbound.push_back(vec![0xFF; 20]);
         lan.poll(Duration::ZERO, &mut module);

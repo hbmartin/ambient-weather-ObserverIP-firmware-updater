@@ -18,7 +18,11 @@
 //! source follows the receive packet buffer ring, and with TAIT the target follows
 //! the transmit ring, wrapping from the ring's last page to its first. The
 //! datasheet lists the requests that end in DMAERR but not how such a transfer
-//! completes, so they stop the run.
+//! completes, so they stop the run. Its overlap rule names linear address ranges;
+//! for a ring-aware transfer the model applies it to the bytes the transfer
+//! actually reads and writes, so a copy never overwrites its own unread source.
+
+use std::ops::Range;
 
 use crate::board::Fault;
 use crate::board::SystemClock;
@@ -48,7 +52,8 @@ const SDCSR_FS: u8 = 1 << 1;
 const SDCSR_SAIR: u8 = 1 << 4;
 const SDCSR_TAIT: u8 = 1 << 5;
 const SDCSR_EI_SDC: u8 = 1 << 7;
-/// The SDCSR bits that clear when a transfer ends or stops.
+/// The SDCSR bits that clear when a transfer ends or stops. Software can only
+/// set them: writing 0 leaves them as they are (p.114).
 const SDCSR_ACTIVE: u8 = SDCSR_GO | SDCSR_FS | SDCSR_SAIR | SDCSR_TAIT;
 const SDSSAR: u8 = 0x02;
 const SDTSAR: u8 = 0x06;
@@ -153,16 +158,26 @@ impl DmaTimer {
         if pending.is_empty() {
             return Ok(());
         }
+        if index == SDCSR {
+            self.write_sdcsr(pending[0]);
+            return Ok(());
+        }
         self.file[start..start + pending.len()].copy_from_slice(&pending);
         match index {
-            SDCSR if self.file[start] & SDCSR_FS != 0 => {
-                // Transfers run when the bus is granted, so stopping one only
-                // withdraws a request that has not started.
-                self.file[start] &= !SDCSR_ACTIVE;
-                Ok(())
-            }
             MSTR => self.write_mstr(),
             _ => Ok(()),
+        }
+    }
+
+    /// Writes SDCSR. GO, FS, SAIR and TAIT accept only 1s, EI_SDC takes the
+    /// written value, and DMAERR and the reserved bits ignore writes (p.114).
+    fn write_sdcsr(&mut self, value: u8) {
+        let sdcsr = &mut self.file[usize::from(SDCSR)];
+        *sdcsr = (*sdcsr & SDCSR_ACTIVE) | (value & SDCSR_ACTIVE) | (value & SDCSR_EI_SDC);
+        if *sdcsr & SDCSR_FS != 0 {
+            // Transfers run when the bus is granted, so stopping one only
+            // withdraws a request that has not started.
+            *sdcsr &= !SDCSR_ACTIVE;
         }
     }
 
@@ -225,13 +240,6 @@ impl DmaTimer {
         if target_ring.is_some_and(|ring| !ring.contains(page_of(target))) {
             return Err(error("software DMA target outside the TPBR (DMAERR)"));
         }
-        if source_ring.is_none()
-            && target_ring.is_none()
-            && source < target.saturating_add(count)
-            && target < source.saturating_add(count)
-        {
-            return Err(error("software DMA between overlapping blocks (DMAERR)"));
-        }
         let locate = |ring: Option<Ring>, start: u32, offset: u32| -> usize {
             let linear = start.saturating_add(offset);
             let index = |value: u32| usize::try_from(value).unwrap_or(usize::MAX);
@@ -240,6 +248,29 @@ impl DmaTimer {
                 None => index(linear),
             }
         };
+        // The bytes each side touches, following a ring through its wrap. For two
+        // linear blocks this is the datasheet's overlap test.
+        let span = |ring: Option<Ring>, start: u32| -> Vec<Range<usize>> {
+            let mut ranges: Vec<Range<usize>> = Vec::new();
+            for offset in 0..count {
+                let index = locate(ring, start, offset);
+                match ranges.last_mut() {
+                    Some(range) if range.end == index => range.end += 1,
+                    _ => ranges.push(index..index.saturating_add(1)),
+                }
+            }
+            ranges
+        };
+        let sources = span(source_ring, source);
+        let targets = span(target_ring, target);
+        let overlaps = sources.iter().any(|from| {
+            targets
+                .iter()
+                .any(|to| from.start < to.end && to.start < from.end)
+        });
+        if overlaps {
+            return Err(error("software DMA between overlapping blocks (DMAERR)"));
+        }
         let unmapped = |index: usize| Fault::UnmappedXdata {
             address: u32::try_from(index).unwrap_or(u32::MAX),
         };
@@ -416,16 +447,8 @@ mod tests {
     #[test]
     fn ring_aware_source_wraps_at_the_end_of_the_rpbr() {
         let mut block = DmaTimer::new();
-        let mut toe = Toe::new();
         let mut xram = vec![0; 0x8000];
-        // BDP at page 0x57: RPBR 0x58–0x6F.
-        for (offset, page) in [(0x02, 0x58_u16), (0x04, 0x6F)] {
-            xram[0x5700 + offset..0x5702 + offset].copy_from_slice(&page.to_be_bytes());
-        }
-        for byte in [0x57, 0x00] {
-            toe.write_data(byte);
-        }
-        toe.write_command(0x22).expect("TL4BDPR");
+        let toe = rpbr(&mut xram);
         xram[0x6FFE..0x7000].copy_from_slice(&[1, 2]);
         xram[0x5800..0x5802].copy_from_slice(&[3, 4]);
         request(&mut block, 0x6FFE, 0x1000, 4, SDCSR_SAIR | SDCSR_GO);
@@ -437,6 +460,70 @@ mod tests {
             block.transfer(&mut xram, &toe).is_err(),
             "source outside the RPBR"
         );
+    }
+
+    /// A TOE with its BDP at page 0x57 and the RPBR at pages 0x58–0x6F.
+    fn rpbr(xram: &mut [u8]) -> Toe {
+        let mut toe = Toe::new();
+        for (offset, page) in [(0x02, 0x58_u16), (0x04, 0x6F)] {
+            xram[0x5700 + offset..0x5702 + offset].copy_from_slice(&page.to_be_bytes());
+        }
+        for byte in [0x57, 0x00] {
+            toe.write_data(byte);
+        }
+        toe.write_command(0x22).expect("TL4BDPR");
+        toe
+    }
+
+    #[test]
+    fn overlapping_ring_aware_copies_stop_before_writing() {
+        let mut xram = vec![0; 0x8000];
+        let toe = rpbr(&mut xram);
+        // (source in the RPBR, linear target, bytes): within one span, then a
+        // target that the source reaches only after wrapping to the ring's start.
+        for (source, target, count) in [(0x6000, 0x6002, 4), (0x6FFE, 0x5801, 4)] {
+            let mut block = DmaTimer::new();
+            xram[0x5800..0x7000].fill(0xA5);
+            request(&mut block, source, target, count, SDCSR_SAIR | SDCSR_GO);
+            assert!(
+                block.transfer(&mut xram, &toe).is_err(),
+                "{source:#x} to {target:#x}"
+            );
+            assert!(
+                xram[0x5800..0x7000].iter().all(|&byte| byte == 0xA5),
+                "{source:#x} to {target:#x}: nothing written"
+            );
+            assert_eq!(block.read_status(), 0, "no completion");
+        }
+        let mut block = DmaTimer::new();
+        request(&mut block, 0x6FFE, 0x5802, 4, SDCSR_SAIR | SDCSR_GO);
+        assert_eq!(
+            block.transfer(&mut xram, &toe),
+            Ok(false),
+            "the wrapped source ends just before the target"
+        );
+    }
+
+    #[test]
+    fn sdcsr_writes_keep_a_requested_transfer() {
+        let mut block = DmaTimer::new();
+        request(&mut block, 0x100, 0x200, 4, SDCSR_GO);
+        for byte in [SDCSR_EI_SDC, 0x04 | 0x08 | 0x40] {
+            block.write_data(byte);
+            block.write_command(SDCSR).expect("write SDCSR");
+            assert!(block.dma_requested(), "writing {byte:#04x} keeps GO");
+        }
+        block.write_command(SDCSR).expect("select");
+        assert_eq!(
+            block.read_data(),
+            SDCSR_GO,
+            "EI_SDC follows the last write; DMAERR and reserved bits stay 0"
+        );
+        let toe = Toe::new();
+        let mut xram = vec![0; 0x8000];
+        xram[0x100..0x104].copy_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(block.transfer(&mut xram, &toe), Ok(false));
+        assert_eq!(&xram[0x200..0x204], &[1, 2, 3, 4]);
     }
 
     #[test]

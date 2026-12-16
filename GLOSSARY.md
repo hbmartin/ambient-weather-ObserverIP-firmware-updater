@@ -90,12 +90,26 @@ A reset requested by the **Firmware image** that restarts the **CPU core**, rese
 
 **Watchdog recovery**
 
-How the **Firmware image** responds to a **Watchdog reset**: it sees that the watchdog caused the reset and requests a **Software reboot**, so the whole module restarts from a clean state.
+How the **Firmware image** responds to a **Watchdog reset**: it sees that the watchdog caused the reset and requests a **Software reboot**. Internal RAM, xDATA and flash keep their contents through both resets.
 
 **TCP/IP offload engine**
 
 The AX11015 block between the Ethernet MAC and the **CPU core** that moves network packets through memory and checks and fills in their checksums.
 _Avoid_: Network stack, NIC
+
+**Receive ring**
+
+The pages of memory where the **TCP/IP offload engine** stores received packets, in order, for the **Firmware image** to take. After the last page it starts again at the first.
+_Avoid_: Receive buffer (the Ethernet MAC's own buffer)
+
+**Skip record**
+
+An empty entry that the **Simulator**'s **TCP/IP offload engine** writes at the end of the **Receive ring** when the next packet does not fit before the end, so that the packet starts on the first page. The datasheet does not say what the hardware does there; a real module's behavior in the tested runs is consistent with it.
+
+**Transmit ring**
+
+The pages of memory where the **Firmware image** queues packets for the **TCP/IP offload engine** to send. Each packet starts with a record giving its length and the page of the next one.
+_Avoid_: Transmit buffer (the Ethernet MAC's own buffer)
 
 **Virtual LAN**
 
@@ -104,10 +118,15 @@ _Avoid_: Virtual network, bridge, tap
 
 **Virtual router**
 
-The member of the **Virtual LAN** that leases the simulated module its address and relays **Port forward** connections to it.
+The member of the **Virtual LAN** that gives the simulated module its **Lease** and relays **Port forward** connections to it.
 _Avoid_: Gateway, host stack
+
+**Lease**
+
+The address the **Virtual router** lends the simulated module over DHCP. It lasts 24 hours of simulated time unless the module renews it, and it is the only way the module gets an address the router forwards to.
+_Avoid_: Static address
 
 **Port forward**
 
-A host address whose connections the **Virtual router** relays to one port on the simulated module.
+A host address whose connections the **Virtual router** relays to one port on the simulated module while the module holds its **Lease**.
 _Avoid_: Tunnel, proxy
