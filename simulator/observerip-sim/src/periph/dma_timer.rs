@@ -12,10 +12,17 @@
 //! clock by 25,000, 50,000 or 100,000 for SYSCK_SEL 25, 50 or 100 MHz (Table 27).
 //! When the count reaches MS_TMR, the timer restarts from 0.
 //!
-//! The 4.6.2 image only programs MSTR, so the model does not run software DMA
-//! transfers. Setting SDCSR.GO stops the machine instead.
+//! Software DMA (§4.7.3) copies a block of xDATA. Setting SDCSR.GO requests the
+//! xDATA bus like the TOE does; once software grants it, the
+//! [`Board`](crate::board::Board) runs [`DmaTimer::transfer`]. With SDCSR.SAIR the
+//! source follows the receive packet buffer ring, and with TAIT the target follows
+//! the transmit ring, wrapping from the ring's last page to its first. The
+//! datasheet lists the requests that end in DMAERR but not how such a transfer
+//! completes, so they stop the run.
 
-use crate::board::{Fault, SystemClock};
+use crate::board::Fault;
+use crate::board::SystemClock;
+use crate::periph::toe::{Ring, Toe};
 
 /// DMA command index register.
 pub const DCIR: u8 = 0x9B;
@@ -33,16 +40,19 @@ pub const SDSTSR_STT: u8 = 1 << 1;
 const ABORT: u8 = 0xFF;
 
 /// The registers of Table 17, by index and width in bytes.
-const REGISTERS: [(u8, usize); 5] = [
-    (SDCSR, 1),
-    (0x02, 3), // SDSSAR
-    (0x06, 3), // SDTSAR
-    (0x0A, 2), // SDBCR
-    (MSTR, 2),
-];
+const REGISTERS: [(u8, usize); 5] = [(SDCSR, 1), (SDSSAR, 3), (SDTSAR, 3), (SDBCR, 2), (MSTR, 2)];
 
 const SDCSR: u8 = 0x00;
 const SDCSR_GO: u8 = 1 << 0;
+const SDCSR_FS: u8 = 1 << 1;
+const SDCSR_SAIR: u8 = 1 << 4;
+const SDCSR_TAIT: u8 = 1 << 5;
+const SDCSR_EI_SDC: u8 = 1 << 7;
+/// The SDCSR bits that clear when a transfer ends or stops.
+const SDCSR_ACTIVE: u8 = SDCSR_GO | SDCSR_FS | SDCSR_SAIR | SDCSR_TAIT;
+const SDSSAR: u8 = 0x02;
+const SDTSAR: u8 = 0x06;
+const SDBCR: u8 = 0x0A;
 const MSTR: u8 = 0x0C;
 
 /// MSTR.MS_TMR, the timeout in milliseconds.
@@ -118,8 +128,7 @@ impl DmaTimer {
     /// # Errors
     ///
     /// Returns [`Fault::Unmodeled`] for an index that is not in Table 17, for more
-    /// DDR bytes than the register holds, for an MSTR timeout of 0, and for starting
-    /// a software DMA transfer.
+    /// DDR bytes than the register holds, and for an MSTR timeout of 0.
     pub fn write_command(&mut self, index: u8) -> Result<(), Fault> {
         let pending = std::mem::take(&mut self.pending);
         if index == ABORT {
@@ -146,13 +155,103 @@ impl DmaTimer {
         }
         self.file[start..start + pending.len()].copy_from_slice(&pending);
         match index {
-            SDCSR if self.file[start] & SDCSR_GO != 0 => Err(Fault::Unmodeled {
-                what: "software DMA transfer",
-                address: u32::from(index),
-            }),
+            SDCSR if self.file[start] & SDCSR_FS != 0 => {
+                // Transfers run when the bus is granted, so stopping one only
+                // withdraws a request that has not started.
+                self.file[start] &= !SDCSR_ACTIVE;
+                Ok(())
+            }
             MSTR => self.write_mstr(),
             _ => Ok(()),
         }
+    }
+
+    fn register(&self, index: u8, width: usize) -> u32 {
+        let start = usize::from(index);
+        let mut bytes = [0; 4];
+        bytes[..width].copy_from_slice(&self.file[start..start + width]);
+        u32::from_le_bytes(bytes)
+    }
+
+    /// Whether a software DMA transfer waits for the xDATA bus.
+    #[must_use]
+    pub fn dma_requested(&self) -> bool {
+        self.file[usize::from(SDCSR)] & SDCSR_GO != 0
+    }
+
+    /// Runs the requested software DMA transfer once software granted the bus.
+    /// Returns whether its completion raises INT5.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Fault::Unmodeled`] for a request that the datasheet says ends in
+    /// DMAERR, and [`Fault::UnmappedXdata`] for an address outside xDATA.
+    pub fn transfer(&mut self, xram: &mut [u8], toe: &Toe) -> Result<bool, Fault> {
+        let command = self.file[usize::from(SDCSR)];
+        if command & SDCSR_GO == 0 {
+            return Ok(false);
+        }
+        let source = self.register(SDSSAR, 3);
+        let target = self.register(SDTSAR, 3);
+        let count = self.register(SDBCR, 2);
+        let error = |reason| Fault::Unmodeled {
+            what: reason,
+            address: source,
+        };
+        if count == 0 {
+            return Err(error("software DMA of 0 bytes (DMAERR)"));
+        }
+        if source == target {
+            return Err(error("software DMA onto its source (DMAERR)"));
+        }
+        let ring = |selected: bool, transmit: bool| -> Result<Option<Ring>, Fault> {
+            if !selected {
+                return Ok(None);
+            }
+            let bdp = toe.bdp(xram.len())?;
+            let ring = if transmit {
+                bdp.transmit_ring(xram)?
+            } else {
+                bdp.receive_ring(xram)?
+            };
+            Ok(Some(ring))
+        };
+        let source_ring = ring(command & SDCSR_SAIR != 0, false)?;
+        let target_ring = ring(command & SDCSR_TAIT != 0, true)?;
+        let page_of = |address: u32| u16::try_from(address >> 8).unwrap_or(u16::MAX);
+        if source_ring.is_some_and(|ring| !ring.contains(page_of(source))) {
+            return Err(error("software DMA source outside the RPBR (DMAERR)"));
+        }
+        if target_ring.is_some_and(|ring| !ring.contains(page_of(target))) {
+            return Err(error("software DMA target outside the TPBR (DMAERR)"));
+        }
+        if source_ring.is_none()
+            && target_ring.is_none()
+            && source < target.saturating_add(count)
+            && target < source.saturating_add(count)
+        {
+            return Err(error("software DMA between overlapping blocks (DMAERR)"));
+        }
+        let locate = |ring: Option<Ring>, start: u32, offset: u32| -> usize {
+            let linear = start.saturating_add(offset);
+            let index = |value: u32| usize::try_from(value).unwrap_or(usize::MAX);
+            match ring {
+                Some(ring) => ring.address(page_of(start), index(start % 0x100 + offset)),
+                None => index(linear),
+            }
+        };
+        let unmapped = |index: usize| Fault::UnmappedXdata {
+            address: u32::try_from(index).unwrap_or(u32::MAX),
+        };
+        for offset in 0..count {
+            let from = locate(source_ring, source, offset);
+            let to = locate(target_ring, target, offset);
+            let byte = *xram.get(from).ok_or_else(|| unmapped(from))?;
+            *xram.get_mut(to).ok_or_else(|| unmapped(to))? = byte;
+        }
+        self.file[usize::from(SDCSR)] &= !SDCSR_ACTIVE;
+        self.status |= SDSTSR_SDC;
+        Ok(command & SDCSR_EI_SDC != 0)
     }
 
     fn mstr(&self) -> u16 {
@@ -272,8 +371,6 @@ mod tests {
         let mut block = DmaTimer::new();
         assert!(program_mstr(&mut block, 0x1000).is_err(), "timeout 0");
         assert!(block.write_command(0x01).is_err(), "not a register");
-        block.write_data(SDCSR_GO);
-        assert!(block.write_command(SDCSR).is_err(), "software DMA");
         for byte in [1, 2, 3] {
             block.write_data(byte);
         }
@@ -281,5 +378,81 @@ mod tests {
         block.write_data(1);
         assert_eq!(block.write_command(ABORT), Ok(()));
         assert_eq!(block.write_command(SDCSR), Ok(()), "abort dropped the byte");
+    }
+
+    /// Programs a software DMA request: SDSSAR, SDTSAR, SDBCR, then SDCSR.
+    fn request(block: &mut DmaTimer, source: u32, target: u32, count: u16, command: u8) {
+        for (index, bytes) in [
+            (SDSSAR, &source.to_le_bytes()[..3]),
+            (SDTSAR, &target.to_le_bytes()[..3]),
+            (SDBCR, &count.to_le_bytes()[..]),
+            (SDCSR, &[command][..]),
+        ] {
+            for &byte in bytes {
+                block.write_data(byte);
+            }
+            block.write_command(index).expect("program");
+        }
+    }
+
+    #[test]
+    fn software_dma_copies_once_the_bus_is_granted() {
+        let mut block = DmaTimer::new();
+        let toe = Toe::new();
+        let mut xram = vec![0; 0x8000];
+        xram[0x1000..0x1100].fill(0x5A);
+        request(&mut block, 0x1000, 0x2000, 0x100, SDCSR_EI_SDC | SDCSR_GO);
+        assert!(block.dma_requested());
+        assert_eq!(xram[0x2000], 0, "nothing moves before the grant");
+        assert_eq!(block.transfer(&mut xram, &toe), Ok(true), "INT5");
+        assert!(!block.dma_requested());
+        assert!(xram[0x2000..0x2100].iter().all(|&byte| byte == 0x5A));
+        assert_eq!(xram[0x2100], 0);
+        assert_eq!(block.read_status(), SDSTSR_SDC);
+        block.write_command(SDCSR).expect("select");
+        assert_eq!(block.read_data(), SDCSR_EI_SDC, "GO cleared");
+    }
+
+    #[test]
+    fn ring_aware_source_wraps_at_the_end_of_the_rpbr() {
+        let mut block = DmaTimer::new();
+        let mut toe = Toe::new();
+        let mut xram = vec![0; 0x8000];
+        // BDP at page 0x57: RPBR 0x58–0x6F.
+        for (offset, page) in [(0x02, 0x58_u16), (0x04, 0x6F)] {
+            xram[0x5700 + offset..0x5702 + offset].copy_from_slice(&page.to_be_bytes());
+        }
+        for byte in [0x57, 0x00] {
+            toe.write_data(byte);
+        }
+        toe.write_command(0x22).expect("TL4BDPR");
+        xram[0x6FFE..0x7000].copy_from_slice(&[1, 2]);
+        xram[0x5800..0x5802].copy_from_slice(&[3, 4]);
+        request(&mut block, 0x6FFE, 0x1000, 4, SDCSR_SAIR | SDCSR_GO);
+        assert_eq!(block.transfer(&mut xram, &toe), Ok(false));
+        assert_eq!(&xram[0x1000..0x1004], &[1, 2, 3, 4]);
+
+        request(&mut block, 0x1000, 0x2000, 4, SDCSR_SAIR | SDCSR_GO);
+        assert!(
+            block.transfer(&mut xram, &toe).is_err(),
+            "source outside the RPBR"
+        );
+    }
+
+    #[test]
+    fn dmaerr_requests_stop_and_force_stop_withdraws() {
+        let mut block = DmaTimer::new();
+        let toe = Toe::new();
+        let mut xram = vec![0; 0x8000];
+        for (source, target, count) in [(0x100, 0x200, 0), (0x100, 0x100, 4), (0x100, 0x102, 4)] {
+            request(&mut block, source, target, count, SDCSR_GO);
+            assert!(
+                block.transfer(&mut xram, &toe).is_err(),
+                "{source:#x} {target:#x} {count}"
+            );
+        }
+        request(&mut block, 0x100, 0x200, 4, SDCSR_GO);
+        request(&mut block, 0x100, 0x200, 4, SDCSR_FS);
+        assert!(!block.dma_requested());
     }
 }

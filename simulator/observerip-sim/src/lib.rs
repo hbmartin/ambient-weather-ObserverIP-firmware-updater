@@ -13,4 +13,5 @@ pub mod disasm;
 pub mod flash;
 pub mod image;
 pub mod machine;
+pub mod net;
 pub mod periph;
