@@ -339,7 +339,13 @@ mod tests {
             machine
                 .board_mut()
                 .tick((1 << 17) + 511 - counted, ckcon, pcon);
-            assert_eq!(machine.take_reset(), None, "case {case}: not yet");
+            // The machine applies a board request only when it steps, so ask the
+            // board. On this path there is nothing for the check to consume.
+            assert_eq!(
+                machine.board_mut().take_reset(),
+                None,
+                "case {case}: not yet"
+            );
 
             machine.step().expect("the expiring instruction");
             assert_eq!(

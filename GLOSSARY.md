@@ -109,7 +109,7 @@ _Avoid_: Receive buffer (the Ethernet MAC's own buffer)
 
 **Skip record**
 
-An empty entry that the **Simulator**'s **TCP/IP offload engine** writes at the end of the **Receive ring** when the next packet does not fit before the end, so that the packet starts on the first page. The datasheet does not say what the hardware does there; a real module's behavior in the tested runs is consistent with it.
+An empty entry that the **Simulator**'s **TCP/IP offload engine** writes at the end of the **Receive ring** when the next packet does not fit before the end, so that the packet starts on the first page.
 
 **Transmit ring**
 
