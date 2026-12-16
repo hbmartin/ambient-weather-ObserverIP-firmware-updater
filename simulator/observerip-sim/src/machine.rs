@@ -15,10 +15,10 @@ pub enum StepError {
     Undefined(UndefinedOpcodeError),
     /// The core took an interrupt whose vector the boot region traps.
     UnhandledInterrupt(Interrupt),
-    /// The instruction at `pc` touched hardware that is not modeled.
+    /// A step took effect, then touched hardware that is not modeled.
     Fault {
-        /// Address of the instruction that faulted.
-        pc: u32,
+        /// What the step executed: an instruction, or an interrupt entry.
+        step: Step,
         /// What it touched.
         fault: Fault,
     },
@@ -31,7 +31,14 @@ impl fmt::Display for StepError {
             Self::UnhandledInterrupt(source) => {
                 write!(f, "{source} interrupt taken, but its vector traps")
             }
-            Self::Fault { pc, fault } => write!(f, "instruction at {pc:#08x}: {fault}"),
+            Self::Fault {
+                step: Step::Instruction { pc, .. },
+                fault,
+            } => write!(f, "instruction at {pc:#08x}: {fault}"),
+            Self::Fault {
+                step: Step::Interrupt(source),
+                fault,
+            } => write!(f, "{source} interrupt entry: {fault}"),
         }
     }
 }
@@ -90,10 +97,10 @@ impl Machine {
     ///
     /// # Errors
     ///
-    /// Returns an error if the opcode is undefined or the instruction touched hardware
-    /// that is not modeled. The instruction's other effects have already happened.
+    /// Returns an error if the opcode is undefined or the step touched hardware that
+    /// is not modeled. A [`StepError::Fault`] names the step, whose other effects have
+    /// already happened.
     pub fn step(&mut self) -> Result<Step, StepError> {
-        let pc = self.cpu.pc();
         let start = self.cpu.clocks();
         let step = self.cpu.step(&mut self.board).map_err(|error| {
             let vector = u8::try_from(error.pc).ok().and_then(Interrupt::from_vector);
@@ -112,7 +119,7 @@ impl Machine {
             self.reset = Some(kind);
         }
         match self.board.take_fault() {
-            Some(fault) => Err(StepError::Fault { pc, fault }),
+            Some(fault) => Err(StepError::Fault { step, fault }),
             None => Ok(step),
         }
     }
@@ -156,12 +163,32 @@ mod tests {
             assert_eq!(
                 machine.step(),
                 Err(StepError::Fault {
-                    pc: 0,
+                    step: Step::Instruction {
+                        pc: 0,
+                        opcode: 0x75,
+                    },
                     fault: Fault::UnsupportedPowerMode { pcon },
                 })
             );
             assert_eq!(machine.cpu().registers().acc, 0);
         }
+    }
+
+    #[test]
+    fn movx_at_ri_before_p2_is_written_uses_page_0xff() {
+        let mut flash = vec![ERASED; FLASH_SIZE].into_boxed_slice();
+        flash[0] = 0xE2; // MOVX A,@R0 with R0 = 0 and MXAX = 0.
+        let mut machine = Machine::new(Board::new(flash, SystemClock::Mhz100));
+        assert_eq!(
+            machine.step(),
+            Err(StepError::Fault {
+                step: Step::Instruction {
+                    pc: 0,
+                    opcode: 0xE2,
+                },
+                fault: Fault::UnmappedXdata { address: 0xFF00 },
+            })
+        );
     }
 
     #[test]
