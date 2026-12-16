@@ -428,8 +428,10 @@ impl Board {
         if self.dma_timer.tick(clocks, self.clock) {
             self.eif |= EIF_INT5F;
         }
-        if self.watchdog.tick(clocks, ckcon) {
-            self.reset.get_or_insert(Reset::Watchdog);
+        // A watchdog reset applies when this step ends, so it replaces a software
+        // reboot requested in the same step, which would apply one instruction later.
+        if self.watchdog.tick(clocks, ckcon) && self.reset != Some(Reset::Software) {
+            self.reset = Some(Reset::Watchdog);
         }
         let link = self.phy.link_up();
         self.mac.tick(clocks, self.clock, link);

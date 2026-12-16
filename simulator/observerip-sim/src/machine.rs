@@ -140,6 +140,13 @@ impl Machine {
         }
     }
 
+    /// Applies a `kind` reset to the core and the board at once, as if the step
+    /// that just ended had requested it, and cancels a pending software reboot.
+    /// [`Machine::take_reset`] reports it.
+    pub fn reset(&mut self, kind: Reset) {
+        self.apply_reset(kind);
+    }
+
     fn apply_reset(&mut self, kind: Reset) {
         self.reboot_pending = false;
         self.cpu.reset();
@@ -173,7 +180,7 @@ impl Machine {
 mod tests {
     use super::*;
     use crate::board::SystemClock;
-    use crate::cpu::AddressMode;
+    use crate::cpu::{AddressMode, Bus as _, SfrRead};
     use crate::image::{ERASED, FLASH_SIZE};
 
     #[test]
@@ -296,6 +303,58 @@ mod tests {
         assert_eq!(machine.take_reset(), Some(Reset::Reboot));
         assert_eq!(machine.cpu().iram()[0x30], 0x5A);
         assert_eq!(machine.cpu().iram()[0x31], 0x00);
+    }
+
+    /// A watchdog time-out applies at the end of its step even when that step, or
+    /// the one before it, requested a software reboot.
+    #[test]
+    fn a_watchdog_time_out_replaces_a_software_reboot() {
+        const SW_RBT: [u8; 3] = [0x75, 0x8F, 0x02]; // MOV CSREPR,#0x02
+        const STORE: [u8; 3] = [0x75, 0x30, 0x5A]; // MOV 0x30,#0x5A
+        // (instruction after the arming code, expiring instruction)
+        let cases = [(SW_RBT, STORE), (STORE, SW_RBT), (SW_RBT, SW_RBT)];
+        for (case, (first, second)) in cases.into_iter().enumerate() {
+            let mut flash = vec![ERASED; FLASH_SIZE].into_boxed_slice();
+            let mut program = vec![
+                0x75, 0xEB, 0xAA, // MOV TA,#0xAA
+                0x75, 0xEB, 0x55, // MOV TA,#0x55
+                0x75, 0xD8, 0x03, // MOV WDCON,#EWT|RWT
+            ];
+            program.extend(first);
+            program.extend(second);
+            program.extend([0x75, 0x31, 0xA5]); // MOV 0x31,#0xA5
+            flash[..program.len()].copy_from_slice(&program);
+            let mut machine = Machine::new(Board::new(flash, SystemClock::Mhz100));
+            machine.step().expect("timed access");
+            machine.step().expect("timed access");
+            // RWT restarts the count during this step, which then counts its clocks.
+            let before = machine.cpu().clocks();
+            machine.step().expect("arm the watchdog");
+            machine.step().expect("first instruction");
+            let counted = machine.cpu().clocks() - before;
+            // Leave one clock before the reset, which comes 512 clocks after WDIF.
+            let (ckcon, pcon) = (machine.cpu().ckcon(), machine.cpu().pcon());
+            machine
+                .board_mut()
+                .tick((1 << 17) + 511 - counted, ckcon, pcon);
+            assert_eq!(machine.take_reset(), None, "case {case}: not yet");
+
+            machine.step().expect("the expiring instruction");
+            assert_eq!(
+                machine.take_reset(),
+                Some(Reset::Watchdog),
+                "case {case}: at the end of the expiring instruction"
+            );
+            assert_eq!(machine.cpu().pc(), 0, "case {case}");
+            assert_eq!(
+                machine.board_mut().sfr_read(0xD8, SfrRead::Value) & 0x04,
+                0x04,
+                "case {case}: WTRF records the watchdog"
+            );
+            machine.step().expect("restart");
+            assert_eq!(machine.take_reset(), None, "case {case}: no late reboot");
+            assert_eq!(machine.cpu().iram()[0x31], 0, "case {case}");
+        }
     }
 
     /// P2 and IE are among Table 9's "CPU core related" registers, so the watchdog

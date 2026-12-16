@@ -32,14 +32,14 @@ The image asks for its lease about 6 s after reset and starts its web server sho
 
 ### Upgrade an older flash state
 
-An existing flash state boots the shim saved inside it. Use `upgrade-shim` to copy a state created with an earlier built-in shim, from before the FARM fix or the [watchdog reset handling](#boot-region), then pass the new path to `run`. A state with the current shim is refused.
+An existing flash state boots the shim saved inside it. Use `upgrade-shim` to copy a state created with either earlier built-in shim, from before the FARM fix or from before the [watchdog reset handling](#boot-region), then pass the new path to `run`. A state with the current shim is refused.
 
 ```sh
 target/release/observerip-sim upgrade-shim module.flash module-upgraded.flash
 target/release/observerip-sim run --flash-state module-upgraded.flash
 ```
 
-The upgrade checks the entire 16 KiB boot sector against the known old shim before replacing its reset code. The copy retains the saved configuration, firmware and every other flash byte. The command keeps the source file and requires a new destination on a filesystem that supports hard links. It rejects custom loaders and states that already contain the fix.
+The upgrade checks the entire 16 KiB boot sector against the two known earlier shims, then replaces the whole sector with the current shim, padded with erased bytes. The copy retains the saved configuration, firmware and every other flash byte. The command keeps the source file and requires a new destination on a filesystem that supports hard links. It rejects custom loaders and states that already contain the fix.
 
 ### Run options
 
@@ -144,9 +144,9 @@ A watchdog reset sets WDCON.WTRF and keeps EWT enabled, while software resets pr
 
 The 4.6.2 image turns a watchdog reset into a software reboot. At `0x03FFA0`, CPU initialization (called from `0x02D9AB`) tests WTRF. If it is set, the image writes CSREPR.SW_RBT at `0x03FFA3` and clears WTRF at `0x03FFA6`. The image arms the watchdog only afterwards, at `0x02DA7C`: CKCON.WD = 11 (2^26 clocks), EWT set, EWDI clear. Its main loop restarts the watchdog at `0x02DD4A`, and that call also clears WDIF and WTRF (`0x04FDEA`). Its other reboot requests go through the SW_RBT helper at `0x00606F`, which has eight call sites.
 
-Reaching the WTRF check takes 2,276,636 clocks from reset in the simulator, at 25 and at 100 MHz. The 32 KiB xDATA clear at `0x009A6C` alone takes 1,348,960. A watchdog reset leaves EWT set and returns CKCON to `0x07`, so the next time-out comes after 131,072 clocks (§4.9.3, CKCON). With nothing turning the watchdog reset off, the image is reset again inside its xDATA clear, every time. Its recovery can work only if the watchdog reset is off when it starts. The image's own entry code doesn't touch the watchdog, so whatever runs before it must turn it off. On hardware that is the vendor boot loader, whose handling is unknown. The shim clears EWT when WTRF is set, which is the least the image needs. It keeps WTRF so the image can see it.
+Reaching the WTRF check takes about 2.28 million clocks from reset in the simulator, at 25, 50 and 100 MHz alike. The 32 KiB xDATA clear at `0x009A6C` alone takes 1,348,960. A watchdog reset leaves EWT set and returns CKCON to `0x07`, so the watchdog sets WDIF again 131,072 clocks later and resets the CPU 512 clocks after that (§4.9.3, CKCON). With nothing turning the watchdog reset off, the image is reset again inside its xDATA clear, every time. Its recovery can work only if the watchdog reset is off when it starts. The image's own entry code doesn't touch the watchdog, so whatever runs before it must turn it off. On hardware that is the vendor boot loader, whose handling is unknown. The shim clears EWT when WTRF is set, which is the least the image needs. It keeps WTRF so the image can see it.
 
-The datasheet does not say how soon a SW_RBT write takes effect. Applied at once, the reboot skips the image's `CLR WTRF`. WTRF survives every reset except the reset pin, so the image then reboots forever. In a test that ran 80 million instructions, it rebooted 471 times and never reached its main loop. The simulator applies SW_RBT after the next instruction, so the image's own clear runs. Interrupt entries don't count as that instruction, and any other reset in the meantime replaces the reboot. Clearing EWT in the shim and the one-instruction delay are the project's rulings, not datasheet facts. With both, a watchdog reset costs one software reboot. The image then boots normally and arms the watchdog again.
+The datasheet does not say how soon a SW_RBT write takes effect. Applied at once, the reboot skips the image's `CLR WTRF`. WTRF survives every reset except the reset pin, so the image then reboots forever. In a test that ran 80 million instructions, it rebooted 471 times and never reached its main loop. The simulator applies SW_RBT after the next instruction, so the image's own clear runs. Interrupt entries don't count as that instruction. Any other reset in the meantime replaces the reboot, and so does a watchdog time-out during the SW_RBT write itself. Clearing EWT in the shim and the one-instruction delay are the project's rulings, not datasheet facts. With both, a watchdog reset costs one software reboot. The image then boots normally and arms the watchdog again.
 
 ## Networking
 

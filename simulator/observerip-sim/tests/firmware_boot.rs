@@ -195,8 +195,8 @@ fn recovers_from_a_watchdog_reset_with_one_software_reboot() {
         );
 
         // A watchdog time-out, applied as the machine applies one.
-        machine.cpu_mut().reset();
-        machine.board_mut().reset(Reset::Watchdog);
+        machine.reset(Reset::Watchdog);
+        assert_eq!(machine.take_reset(), Some(Reset::Watchdog));
         let mut resets = Vec::new();
         let start = machine.cpu().instructions();
         while machine.cpu().pc() != LOOP_BACK_EDGE {

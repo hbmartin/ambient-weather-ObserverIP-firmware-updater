@@ -90,7 +90,7 @@ A reset requested by the **Firmware image** that restarts the **CPU core**, rese
 
 **Watchdog recovery**
 
-How the **Firmware image** responds to a **Watchdog reset**: it sees that the watchdog caused the reset and requests a **Software reboot**, so the whole module restarts from a clean state.
+How the **Firmware image** responds to a **Watchdog reset**: it sees that the watchdog caused the reset and requests a **Software reboot**. Internal RAM, xDATA and flash keep their contents through both resets.
 
 **TCP/IP offload engine**
 

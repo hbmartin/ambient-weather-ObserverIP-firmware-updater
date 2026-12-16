@@ -19,7 +19,7 @@ use observerip_sim::board::{Board, PROGRAM_SRAM_SIZE, SystemClock};
 use observerip_sim::boot::BootRegion;
 use observerip_sim::cpu::{AddressMode, Interrupt, Registers, Step};
 use observerip_sim::disasm;
-use observerip_sim::image::{ENTRY_ADDRESS, FLASH_SIZE, FirmwareImage};
+use observerip_sim::image::{ENTRY_ADDRESS, ERASED, FLASH_SIZE, FirmwareImage};
 use observerip_sim::machine::{Machine, StepError};
 use observerip_sim::net::{DEFAULT_LEASE, VirtualLan};
 use observerip_sim::periph::toe::RingEnd;
@@ -352,32 +352,15 @@ fn load_flash_state(path: &Path) -> Result<Box<[u8]>, Box<dyn Error>> {
 fn upgrade_shim(args: &[OsString]) -> CliResult {
     // SA0 from a flash state created by the simulator at cd4c71a, including erased bytes.
     const LEGACY_SHIM: &[u8; PROGRAM_SRAM_SIZE] = include_bytes!("boot/pre-farm-shim.rom");
-    // The shim's layout in each generation, fixed here independent of future
-    // shim layouts: the reset slot, and the watchdog routine it now enters.
+    // The reset slot of the FARM fix (0c3dc78), entering the image directly. Earlier
+    // shims stay fixed here, whatever the current shim's layout becomes.
     const RESET_START: usize = 0x70;
-    const WATCHDOG_START: usize = 0x90;
-    // The reset slot with the FARM fix (0c3dc78), entering the image directly.
     const FARM_RESET_CODE: [u8; 16] = [
         0x53, 0x8F, 0xFB, // ANL CSREPR,#~FARM
         0x75, 0xEB, 0xAA, // MOV TA,#0xAA
         0x75, 0xEB, 0x55, // MOV TA,#0x55
         0x75, 0x9D, 0x02, // MOV ACON,#0x02 (FLAT mode)
         0x02, 0x00, 0x60, 0x1F, // LJMP 0x00601F
-    ];
-    // The current reset slot, entering the image through the watchdog routine.
-    const RESET_CODE: [u8; 16] = [
-        0x53, 0x8F, 0xFB, // ANL CSREPR,#~FARM
-        0x75, 0xEB, 0xAA, // MOV TA,#0xAA
-        0x75, 0xEB, 0x55, // MOV TA,#0x55
-        0x75, 0x9D, 0x02, // MOV ACON,#0x02 (FLAT mode)
-        0x02, 0x00, 0x00, 0x90, // LJMP 0x000090
-    ];
-    const WATCHDOG_CODE: [u8; 15] = [
-        0x30, 0xDA, 0x08, // JNB WDCON.2,enter (WTRF: after a watchdog reset only)
-        0x75, 0xEB, 0xAA, // MOV TA,#0xAA
-        0x75, 0xEB, 0x55, // MOV TA,#0x55
-        0xC2, 0xD9, // CLR WDCON.1 (EWT)
-        0x02, 0x00, 0x60, 0x1F, // enter: LJMP 0x00601F
     ];
     let [source, destination] = args else {
         return Err(USAGE.into());
@@ -387,9 +370,15 @@ fn upgrade_shim(args: &[OsString]) -> CliResult {
     let mut flash = load_flash_state(source)?;
     let mut farm_fixed = *LEGACY_SHIM;
     farm_fixed[RESET_START..RESET_START + FARM_RESET_CODE.len()].copy_from_slice(&FARM_RESET_CODE);
-    let mut current = *LEGACY_SHIM;
-    current[RESET_START..RESET_START + RESET_CODE.len()].copy_from_slice(&RESET_CODE);
-    current[WATCHDOG_START..WATCHDOG_START + WATCHDOG_CODE.len()].copy_from_slice(&WATCHDOG_CODE);
+    // The boot sector of a flash state created now: the shim, then erased bytes.
+    let shim = BootRegion::Synthetic.bytes();
+    assert!(
+        shim.len() <= PROGRAM_SRAM_SIZE,
+        "the boot shim ({} bytes) fits the boot sector",
+        shim.len()
+    );
+    let mut current = [ERASED; PROGRAM_SRAM_SIZE];
+    current[..shim.len()].copy_from_slice(&shim);
     let boot_sector = &mut flash[..PROGRAM_SRAM_SIZE];
     if *boot_sector == current {
         return Err(format!("{} already has the current boot shim", source.display()).into());
