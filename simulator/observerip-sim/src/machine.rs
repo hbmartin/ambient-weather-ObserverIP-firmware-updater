@@ -141,8 +141,10 @@ impl Machine {
     }
 
     /// Applies a `kind` reset to the core and the board at once, as if the step
-    /// that just ended had requested it, and cancels a pending software reboot.
-    /// [`Machine::take_reset`] reports it.
+    /// that just ended had requested it. It cancels a pending software reboot and
+    /// any reset the board requested that no step has applied yet, such as a
+    /// watchdog time-out reached through [`Board::tick`]. [`Machine::take_reset`]
+    /// reports it.
     pub fn reset(&mut self, kind: Reset) {
         self.apply_reset(kind);
     }
@@ -355,6 +357,44 @@ mod tests {
             assert_eq!(machine.take_reset(), None, "case {case}: no late reboot");
             assert_eq!(machine.cpu().iram()[0x31], 0, "case {case}");
         }
+    }
+
+    /// An explicit reset drops a watchdog time-out that the board reached through
+    /// a direct tick, so the next instruction runs instead of resetting again.
+    #[test]
+    fn an_explicit_reset_replaces_a_reset_the_board_requested() {
+        let expired = || {
+            let mut flash = vec![ERASED; FLASH_SIZE].into_boxed_slice();
+            let program = [
+                0x75, 0xEB, 0xAA, // MOV TA,#0xAA
+                0x75, 0xEB, 0x55, // MOV TA,#0x55
+                0x75, 0xD8, 0x03, // MOV WDCON,#EWT|RWT
+            ];
+            flash[..program.len()].copy_from_slice(&program);
+            let mut machine = Machine::new(Board::new(flash, SystemClock::Mhz100));
+            for _ in 0..3 {
+                machine.step().expect("arm the watchdog");
+            }
+            // Past the reset, which comes 512 clocks after WDIF.
+            let (ckcon, pcon) = (machine.cpu().ckcon(), machine.cpu().pcon());
+            machine.board_mut().tick((1 << 17) + 512, ckcon, pcon);
+            machine
+        };
+
+        let mut untouched = expired();
+        untouched.step().expect("the next instruction");
+        assert_eq!(
+            untouched.take_reset(),
+            Some(Reset::Watchdog),
+            "the board requested a reset"
+        );
+
+        let mut machine = expired();
+        machine.reset(Reset::Software);
+        assert_eq!(machine.take_reset(), Some(Reset::Software));
+        machine.step().expect("the first instruction");
+        assert_eq!(machine.take_reset(), None, "no second reset");
+        assert_eq!(machine.cpu().pc(), 3);
     }
 
     /// P2 and IE are among Table 9's "CPU core related" registers, so the watchdog
