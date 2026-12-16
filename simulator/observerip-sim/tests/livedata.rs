@@ -1,7 +1,8 @@
 //! Boots the stock 4.6.2 image on the virtual LAN and fetches its live data page
-//! and the files it loads through a forwarded port, with requests large enough to
-//! reach the end of the TOE's receive ring, and recovers from a watchdog reset
-//! with requests in flight. Requires OBSERVERIP_FIRMWARE naming the vendor image.
+//! and the files it loads through a forwarded port, serves a large request that
+//! does not fit before the end of the TOE's receive ring, and recovers from a
+//! watchdog reset with requests in flight. Requires OBSERVERIP_FIRMWARE naming the
+//! vendor image.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -21,6 +22,8 @@ use observerip_sim::boot::BootRegion;
 use observerip_sim::image::FirmwareImage;
 use observerip_sim::machine::{Machine, StepError};
 use observerip_sim::net::{DEFAULT_LEASE, Event, VirtualLan};
+use observerip_sim::periph::mac::Delivery;
+use observerip_sim::periph::toe::RingEnd;
 
 #[path = "support/scratch.rs"]
 mod scratch;
@@ -38,11 +41,16 @@ const STATION: &str = "02-00-00-0a-0b-0c";
 /// A request that fills 5 of the 24 pages of the image's receive ring.
 const LARGE_REQUEST: usize = 1200;
 
-/// Large requests to send. A page fetch stores 39 one-page frames in the ring
-/// besides the request, so each large one moves the ring by 44 pages, or 4 back.
-/// Six in a row land one request in the last four pages, where it does not fit,
-/// from any starting position.
+/// Large requests the forwarded run serves in a row.
 const LARGE_REQUESTS: usize = 10;
+
+/// The image's Buffer Descriptor Page in xDATA, and the offsets of its receive
+/// ring pointers there (datasheet Figure 103).
+const BDP: usize = 0x5700;
+const BDP_RSPP: usize = 0x02;
+const BDP_REPP: usize = 0x04;
+const BDP_RHPR: usize = 0x06;
+const BDP_RTPR: usize = 0x08;
 
 /// Files that livedata.htm loads, with where their bytes are in the firmware file.
 const ASSETS: [(&str, usize, usize); 3] = [
@@ -156,17 +164,13 @@ fn live_data(response: &[u8]) -> Result<String, String> {
 
 /// Starts the simulator on the stock image with a forwarded port, and waits for
 /// the lease and the web server. Returns the forwarded address.
-fn start(
-    directory: &ScratchDir,
-    ring_end: &str,
-) -> (Simulator, Receiver<String>, Receiver<String>, SocketAddr) {
+fn start(directory: &ScratchDir) -> (Simulator, Receiver<String>, Receiver<String>, SocketAddr) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_observerip-sim"))
         .arg("run")
         .arg(firmware_path())
         .arg("--flash-state")
-        .arg(directory.path().join(format!("module-{ring_end}.flash")))
+        .arg(directory.path().join("module.flash"))
         .args(["--forward", "127.0.0.1:0:80", "--mac", STATION])
-        .args(["--receive-ring-end", ring_end])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -216,7 +220,7 @@ fn first_page(address: SocketAddr) -> String {
 fn serves_the_live_data_page_through_a_forwarded_port() {
     let firmware = fs::read(firmware_path()).expect("read the firmware");
     let directory = ScratchDir::new("livedata");
-    let (_simulator, _console, _diagnostics, address) = start(&directory, "skip");
+    let (_simulator, _console, _diagnostics, address) = start(&directory);
     first_page(address);
     for (path, offset, len) in ASSETS {
         let response = get(address, path).unwrap_or_else(|error| panic!("{path}: {error}"));
@@ -234,27 +238,6 @@ fn serves_the_live_data_page_through_a_forwarded_port() {
     }
 }
 
-/// The same large requests with `--receive-ring-end fault` stop the run, so the
-/// test above reaches the end of the receive ring.
-#[test]
-#[ignore = "requires OBSERVERIP_FIRMWARE"]
-fn large_requests_reach_the_end_of_the_receive_ring() {
-    let directory = ScratchDir::new("livedata-fault");
-    let (_simulator, _console, diagnostics, address) = start(&directory, "fault");
-    first_page(address);
-    for _ in 0..LARGE_REQUESTS {
-        if get_padded(address, "/livedata.htm", LARGE_REQUEST).is_err() {
-            break;
-        }
-    }
-    wait_for(
-        &diagnostics,
-        Instant::now() + RESPONSE_TIMEOUT,
-        "ring end fault",
-        |line| line.contains("receive packet past REPP").then_some(()),
-    );
-}
-
 /// The stock image on a [`Machine`] and a [`VirtualLan`] in this process, kept
 /// to real time as the simulator's run keeps it.
 struct Station {
@@ -267,6 +250,10 @@ struct Station {
     resets: Vec<Reset>,
     /// Host connections the router has accepted and not yet ended.
     open: BTreeSet<SocketAddr>,
+    /// RTPR after the last step.
+    receive_tail: u16,
+    /// Skip records the TOE has written.
+    skip_records: usize,
 }
 
 impl Station {
@@ -293,6 +280,8 @@ impl Station {
             console: String::new(),
             resets: Vec::new(),
             open: BTreeSet::new(),
+            receive_tail: 0,
+            skip_records: 0,
         };
         station.run_until("the web server", |station| station.console.contains(READY));
         (station, address)
@@ -302,9 +291,45 @@ impl Station {
         Duration::from_nanos(self.machine.cpu().clocks() * 1_000_000_000 / Self::CLOCK.hz())
     }
 
+    /// A receive ring pointer in the image's BDP.
+    fn bdp_pointer(&self, offset: usize) -> u16 {
+        let xram = self.machine.board().xram();
+        u16::from_be_bytes([xram[BDP + offset], xram[BDP + offset + 1]])
+    }
+
+    /// Counts the skip records among the records the TOE stored since RTPR was at
+    /// `receive_tail`, following each record's next-packet pointer to RTPR.
+    fn follow_receive_tail(&mut self) {
+        let tail = self.bdp_pointer(BDP_RTPR);
+        let (start, end) = (self.bdp_pointer(BDP_RSPP), self.bdp_pointer(BDP_REPP));
+        let mut page = std::mem::replace(&mut self.receive_tail, tail);
+        let ring = start..=end;
+        let xram = self.machine.board().xram();
+        // At most one lap, so a record left from an earlier lap cannot loop.
+        for _ in ring.clone() {
+            if page == tail || start >= end || !ring.contains(&page) {
+                return;
+            }
+            let record = &xram[usize::from(page) << 8..][..4];
+            let next = u16::from_be_bytes([record[0], record[1]]);
+            // A skip record has no length and points at the ring's first page.
+            if next == start && record[2..] == [0, 0] {
+                self.skip_records += 1;
+            }
+            page = next;
+        }
+    }
+
     fn step(&mut self) -> Result<(), StepError> {
         self.machine.step()?;
-        self.resets.extend(self.machine.take_reset());
+        match self.machine.take_reset() {
+            // The image sets the ring up again after a reset.
+            Some(reset) => {
+                self.resets.push(reset);
+                self.receive_tail = self.bdp_pointer(BDP_RTPR);
+            }
+            None => self.follow_receive_tail(),
+        }
         let clocks = self.machine.cpu().clocks();
         if clocks < self.next_poll {
             return Ok(());
@@ -355,6 +380,124 @@ impl Station {
             }
         }
     }
+
+    /// Fetches `path` from a client thread with a request of at least `len`
+    /// bytes, running the station until the client has the whole response.
+    fn fetch(
+        &mut self,
+        address: SocketAddr,
+        path: &'static str,
+        len: usize,
+    ) -> Result<std::io::Result<Vec<u8>>, StepError> {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(get_padded(address, path, len));
+        });
+        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        loop {
+            if let Ok(response) = receiver.try_recv() {
+                return Ok(response);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no response for {path} {}",
+                self.report()
+            );
+            self.step()?;
+        }
+    }
+
+    /// Fetches the Live Data page, retrying while the web server finishes
+    /// starting.
+    fn first_page(&mut self, address: SocketAddr) {
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        loop {
+            let result = self
+                .fetch(address, "/livedata.htm", 0)
+                .unwrap_or_else(|error| panic!("{error} {}", self.report()));
+            if let Ok(response) = &result
+                && !response.is_empty()
+            {
+                live_data(response).unwrap_or_else(|error| panic!("{error}"));
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no response before the deadline: {result:?}"
+            );
+        }
+    }
+
+    /// Stores one-page frames that the image ignores until its receive ring is
+    /// empty with `pages_left` pages from RTPR to the ring's end.
+    fn park_receive_ring(&mut self, pages_left: u16) {
+        // A broadcast frame with the IEEE 802 local experimental EtherType.
+        let mut filler = vec![0xFF; 6];
+        filler.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x99, 0x88, 0xB5]);
+        filler.resize(60, 0);
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        loop {
+            self.run_until("an empty receive ring", |station| {
+                station.bdp_pointer(BDP_RTPR) == station.bdp_pointer(BDP_RHPR)
+            });
+            let tail = self.bdp_pointer(BDP_RTPR);
+            if self.bdp_pointer(BDP_REPP) + 1 - tail == pages_left {
+                return;
+            }
+            assert!(Instant::now() < deadline, "not parked {}", self.report());
+            while self.machine.board_mut().receive_frame(&filler) == Delivery::Paused {
+                self.step()
+                    .unwrap_or_else(|error| panic!("{error} {}", self.report()));
+            }
+            self.run_until("the filler frame stored", |station| {
+                station.bdp_pointer(BDP_RTPR) != tail
+            });
+        }
+    }
+}
+
+/// A large request that does not fit before the end of the receive ring. With
+/// the default `skip`, the TOE writes a skip record and the page is served whole.
+/// With `fault`, the run stops at the same request. The test places the ring
+/// with frames of its own, so it does not depend on how many frames a page
+/// fetch stores.
+#[test]
+#[ignore = "requires OBSERVERIP_FIRMWARE"]
+fn a_large_request_at_the_end_of_the_receive_ring() {
+    /// Pages left for the connection's first packet, its one-page SYN. The 5-page
+    /// request follows it, and up to three other frames, so it does not fit.
+    const PAGES_LEFT: u16 = 5;
+    let image = FirmwareImage::load(&firmware_path()).expect("firmware image loads");
+    let (mut station, address) = Station::boot(&image);
+    station.first_page(address);
+
+    station.park_receive_ring(PAGES_LEFT);
+    let skips = station.skip_records;
+    let response = station
+        .fetch(address, "/livedata.htm", LARGE_REQUEST)
+        .unwrap_or_else(|error| panic!("{error} {}", station.report()))
+        .unwrap_or_else(|error| panic!("{error}"));
+    live_data(&response).unwrap_or_else(|error| panic!("{error}"));
+    // Only the request takes more than one page, so only it can need one.
+    assert!(
+        station.skip_records > skips,
+        "no skip record {}",
+        station.report()
+    );
+
+    station.park_receive_ring(PAGES_LEFT);
+    station
+        .machine
+        .board_mut()
+        .set_receive_ring_end(RingEnd::Fault);
+    let error = station
+        .fetch(address, "/livedata.htm", LARGE_REQUEST)
+        .expect_err("the run stops at the request");
+    assert!(
+        error.to_string().contains("receive packet past REPP"),
+        "{error} {}",
+        station.report()
+    );
 }
 
 /// A watchdog reset in the middle of page requests leads to one software reboot.
