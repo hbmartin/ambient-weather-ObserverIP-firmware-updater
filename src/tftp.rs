@@ -114,13 +114,17 @@ struct Datagram {
     from: SocketAddr,
 }
 
-/// Datagrams from both sockets, in the order the readers received them.
+/// Datagrams from both sockets, in the order the readers added them. Within one socket that
+/// is the order of receipt. Across the two it is approximate: a reader can receive a datagram
+/// before the other reader does and still add it after.
 struct Inbox(Receiver<io::Result<Datagram>>);
 
 impl Inbox {
     /// Wait for the next datagram until `deadline`, or without limit when it is `None`.
     ///
-    /// At or after the deadline this still returns datagrams that have already arrived.
+    /// At or after the deadline this still returns datagrams already in the inbox, and
+    /// returns `None` once it finds the inbox empty. A datagram still in a socket's receive
+    /// queue, or received but not yet added by its reader, can reach the inbox just after.
     /// IP Tools.exe handles pending socket notifications before its timer message runs.
     fn next(&self, deadline: Option<Instant>) -> io::Result<Option<Datagram>> {
         let received = match deadline {
@@ -163,9 +167,9 @@ impl Drop for StopReaders<'_> {
 /// Both sockets are read the whole time. As in the Mac app, each socket has its own reader
 /// thread (`0x100003d0b`, `0x1000040af`). As in IP Tools.exe, which receives one datagram per
 /// socket notification (`0x1400095b0`, `0x140008320`), datagrams are handled one at a time in
-/// the order the readers receive them, which is only approximate across the two sockets.
-/// Neither app drains, caps, or times its receive queues, so this does not either. Both
-/// sockets are left blocking, with a short read timeout.
+/// the order the readers add them to the inbox, which is only approximate across the two
+/// sockets. Neither app drains, caps, or times its receive queues, so this does not either.
+/// Both sockets are left blocking, with a short read timeout.
 pub(crate) fn serve(
     listener: &UdpSocket,
     transfer: &UdpSocket,
@@ -191,24 +195,27 @@ pub(crate) fn serve(
         let _stop_readers = StopReaders(&stop);
         for (socket, port) in sockets {
             let (sender, stop) = (sender.clone(), &stop);
-            scope.spawn(move || read_into(socket, port, &sender, stop));
+            scope.spawn(move || read_into(|buffer| socket.recv_from(buffer), port, &sender, stop));
         }
         drop(sender);
         serve_inbox(&inbox, transfer, firmware, timing, on_event)
     })
 }
 
-/// Forward every datagram `socket` receives until `stop` is set or the inbox is gone.
-/// A receive error other than a timeout, reset, or refusal is forwarded and ends this reader.
+/// Forward every datagram `receive` returns from the `port` socket until `stop` is set or the
+/// inbox is gone.
+///
+/// The reader retries after a timeout, interruption, reset, or refusal. Any other receive
+/// error is forwarded, naming the socket, and ends this reader.
 fn read_into(
-    socket: &UdpSocket,
+    mut receive: impl FnMut(&mut [u8]) -> io::Result<(usize, SocketAddr)>,
     port: Port,
     inbox: &SyncSender<io::Result<Datagram>>,
     stop: &AtomicBool,
 ) {
     let mut buffer = [0; PACKET_BUFFER_LEN];
     while !stop.load(atomic::Ordering::Relaxed) {
-        match socket.recv_from(&mut buffer) {
+        match receive(&mut buffer) {
             Ok((size, from)) => {
                 let datagram = Datagram {
                     port,
@@ -219,9 +226,10 @@ fn read_into(
                     break;
                 }
             }
-            // A reset or refusal left by an earlier send does not stop serving. Both vendor
-            // apps keep reading after a failed receive (Mac `0x100003e66`, `0x10000418c`;
-            // Windows transfer socket `0x1400083a7`).
+            // A timeout only wakes the reader to check `stop`. A reset or refusal left by an
+            // earlier send does not stop serving either. Both vendor apps keep reading after
+            // a failed receive (Mac `0x100003e66`, `0x10000418c`; Windows transfer socket
+            // `0x1400083a7`).
             Err(error)
                 if matches!(
                     error.kind(),
@@ -334,7 +342,7 @@ fn run_session(
             send_data(socket, peer, packet, &mut send_error);
             let deadline = Instant::now() + timing.retransmit_interval;
             let mut resent_early = false;
-            // At the deadline, datagrams still waiting are handled before a timeout counts.
+            // At the deadline, datagrams already in the inbox are handled before a timeout counts.
             // As with Windows timer messages, a steady stream of them can delay the timeout.
             while let Some(datagram) = inbox.next(Some(deadline))? {
                 match read_reply(&datagram.bytes, datagram.from, peer, block) {
@@ -852,29 +860,56 @@ mod tests {
     }
 
     #[test]
-    fn a_receive_error_names_its_socket_and_reaches_the_inbox() {
+    fn a_reader_retries_transient_receive_errors_and_stops_at_any_other() {
+        let peer: SocketAddr = (Ipv4Addr::LOCALHOST, 4000).into();
         for (port, name) in [
             (Port::Listener, "TFTP listener"),
             (Port::Transfer, "TFTP transfer socket"),
         ] {
-            let error = receive_error(port, io::Error::new(io::ErrorKind::BrokenPipe, "gone"));
-            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-            assert_eq!(error.to_string(), format!("receiving on the {name} (gone)"));
-        }
+            let mut script = [
+                Err(io::ErrorKind::WouldBlock),
+                Err(io::ErrorKind::TimedOut),
+                Err(io::ErrorKind::Interrupted),
+                Err(io::ErrorKind::ConnectionReset),
+                Err(io::ErrorKind::ConnectionRefused),
+                Ok(ACK_1),
+                Err(io::ErrorKind::BrokenPipe),
+            ]
+            .into_iter();
+            // Room for every step, so a wrongly forwarded error fails the test instead of
+            // blocking the reader.
+            let (sender, receiver) = mpsc::sync_channel(script.len());
+            read_into(
+                |buffer: &mut [u8]| match script.next() {
+                    Some(Ok(bytes)) => {
+                        buffer[..bytes.len()].copy_from_slice(bytes);
+                        Ok((bytes.len(), peer))
+                    }
+                    Some(Err(kind)) => Err(io::Error::new(kind, "scripted")),
+                    None => panic!("the {name} reader kept receiving after a fatal error"),
+                },
+                port,
+                &sender,
+                &AtomicBool::new(false),
+            );
+            drop(sender);
+            assert_eq!(script.len(), 0, "the {name} reader stopped early");
 
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let gone = io::Error::new(io::ErrorKind::BrokenPipe, "gone");
-        sender
-            .send(Err(receive_error(Port::Listener, gone)))
-            .unwrap();
-        drop(sender);
-        let inbox = Inbox(receiver);
-        let error = inbox.next(None).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-        assert!(error.to_string().contains("TFTP listener"), "{error}");
-        for deadline in [None, Some(Instant::now())] {
-            let error = inbox.next(deadline).unwrap_err();
-            assert!(error.to_string().contains("readers stopped"), "{error}");
+            let inbox = Inbox(receiver);
+            let forwarded = inbox.next(None).unwrap().unwrap();
+            assert_eq!(forwarded.port, port);
+            assert_eq!(forwarded.bytes, ACK_1);
+            assert_eq!(forwarded.from, peer);
+            let error = inbox.next(None).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(
+                error.to_string(),
+                format!("receiving on the {name} (scripted)")
+            );
+            for deadline in [None, Some(Instant::now())] {
+                let error = inbox.next(deadline).unwrap_err();
+                assert!(error.to_string().contains("readers stopped"), "{error}");
+            }
         }
     }
 }
