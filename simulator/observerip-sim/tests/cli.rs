@@ -408,6 +408,7 @@ fn trace_includes_faults_fetching_the_opcode_or_operand() {
 #[test]
 fn ctrl_c_saves_the_flash_state_and_prints_the_summary() {
     use std::io::{BufRead as _, BufReader, Read as _};
+    use std::net::{SocketAddr, TcpStream};
     use std::process::Stdio;
 
     let directory = ScratchDir::new("ctrl-c");
@@ -430,7 +431,21 @@ fn ctrl_c_saves_the_flash_state_and_prints_the_summary() {
     let mut diagnostics = BufReader::new(child.stderr.take().expect("stderr"));
     let mut first = String::new();
     diagnostics.read_line(&mut first).expect("read stderr");
-    assert!(first.contains("forwarding"), "{first}");
+    let address: SocketAddr = first
+        .trim_end()
+        .strip_prefix("observerip-sim: forwarding ")
+        .and_then(|rest| rest.strip_suffix(" to module port 80"))
+        .and_then(|address| address.parse().ok())
+        .unwrap_or_else(|| panic!("no forwarded address: {first}"));
+    // The run accepts connections only after an instruction, and refuses this
+    // one because the module has no lease, so the refusal shows the run started.
+    let _connection = TcpStream::connect(address).expect("connect to the forwarded port");
+    let mut line = String::new();
+    while !line.contains("refused connection") {
+        line.clear();
+        let read = diagnostics.read_line(&mut line).expect("read stderr");
+        assert!(read > 0, "the run ended before it refused the connection");
+    }
     assert!(
         !state.exists(),
         "nothing in flash changed, so nothing saved yet"

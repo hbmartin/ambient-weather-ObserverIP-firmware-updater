@@ -371,15 +371,20 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
     let (mut station, address) = Station::boot(&image);
 
     let stop = Arc::new(AtomicBool::new(false));
+    // Set before the reset. A request that saw it set began after the image
+    // that served the earlier pages had gone.
+    let reset_applied = Arc::new(AtomicBool::new(false));
     let (served, results) = mpsc::channel();
     for _ in 0..CLIENTS {
         let stop = Arc::clone(&stop);
+        let reset_applied = Arc::clone(&reset_applied);
         let served = served.clone();
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
+                let after_reset = reset_applied.load(Ordering::Acquire);
                 let result = get(address, "/livedata.htm");
                 let whole = result.as_deref().is_ok_and(|page| live_data(page).is_ok());
-                if served.send(whole).is_err() {
+                if served.send((after_reset, whole)).is_err() {
                     break;
                 }
             }
@@ -387,17 +392,18 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
     }
     let mut whole = 0;
     station.run_until("pages served under load", |station| {
-        whole += results.try_iter().filter(|&page| page).count();
+        whole += results.try_iter().filter(|&(_, page)| page).count();
         whole >= SERVED_BEFORE_RESET && !station.open.is_empty()
     });
     eprintln!(
         "watchdog reset with {} connections open after {whole} pages",
         station.open.len()
     );
+    // No LAN poll runs between the store and the reset.
+    reset_applied.store(true, Ordering::Release);
     station.machine.reset(Reset::Watchdog);
     station.run_until("reboot", |station| station.resets.len() == 2);
     assert_eq!(station.resets, [Reset::Watchdog, Reset::Reboot]);
-    let _ = results.try_iter().count();
 
     let deadline = Instant::now() + BOOT_TIMEOUT;
     let error = loop {
@@ -410,7 +416,9 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
             break error;
         }
         assert!(
-            !results.try_iter().any(|page| page),
+            !results
+                .try_iter()
+                .any(|(after_reset, page)| after_reset && page),
             "the image served the page again: update the open question in the guide {}",
             station.report()
         );
