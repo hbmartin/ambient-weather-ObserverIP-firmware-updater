@@ -2,7 +2,7 @@
 
 `observerip-sim` runs the unmodified ObserverIP 4.6.2 image, instruction by instruction, on a model of the ASIX AX11015. It boots from reset, prints the firmware console, stores and reloads the module configuration, and reaches the firmware's main loop. Networking, the RF receiver and firmware updates are not modeled yet, so DHCP fails and DNS queries time out.
 
-Every peripheral behavior cites the public AX11015 datasheet (v1.09) or the image itself. When the firmware touches hardware the model does not cover, the run stops with the instruction address and the register involved instead of guessing a value.
+The model uses the [ASIX AX11015 datasheet (v1.09)](https://www.asix.com.tw/en/support/download/file/987) and the image itself as references. Some startup accesses use the register stubs described below. An unsupported access outside those stubs stops the run with the instruction address and the resource involved.
 
 ## Run
 
@@ -11,16 +11,16 @@ cargo build --release -p observerip-sim
 target/release/observerip-sim run WH26x2_v4.6.2_0xB064B0E2.bin --flash-state module.flash
 ```
 
-The firmware's UART0 console goes to stdout; the run summary and stops go to stderr. With `--flash-state`, flash is saved to the file during and after the run. When the file exists, later runs boot from it and leave out the firmware argument, as a powered-off module would keep its flash.
+The firmware's UART0 console goes to stdout. The run summary and stops go to stderr. With `--flash-state`, the simulator saves complete flash states during and after the run and uses private file permissions on macOS and Linux. Each save replaces the destination atomically. If two runs write to the same path, the last successful save takes precedence. Start a fresh boot from an existing flash state by passing its path and leaving out the firmware argument.
 
 | Option | Effect |
 | --- | --- |
-| `--max-instructions N` | Stop after N instructions (default 100,000,000, about 13 s of module time) |
+| `--max-instructions N` | Stop after N retired instructions (default 100,000,000). Interrupt entry uses clocks and does not count against this limit. |
 | `--clock-mhz 25\|50\|100` | The SYSCK_SEL pins (default 100) |
 | `--boot-image PATH` | Use a real boot loader below `0x6000` instead of the built-in shim |
-| `--break ADDR`, `--trace N` | Stop before ADDR; print the last N instructions with registers |
+| `--break ADDR`, `--trace N` | Stop before ADDR and print the last N executed instructions or interrupt entries with registers |
 
-`observerip-sim dis <bin> <addr> [count]` disassembles the image in FLAT mode, and `info` prints its header and CRC.
+`observerip-sim dis <bin> <addr> [count]` disassembles mapped program bytes in FLAT mode. It reports the first unmapped address if an opcode or operand cannot be fetched. `info` prints the image header and CRC.
 
 ## First and second boot
 
@@ -39,7 +39,7 @@ TCP data client init ok.
 DNS Initial OK!
 ```
 
-The main loop is reached after 80–100 million instructions, about 12 s of module time at 100 MHz, most of it DHCP's time-out.
+The main loop jumps from `0x02DD4E` back to `0x02DA80`. It runs while DHCP is still pending. The DNS and RF initialization messages provide separate checkpoints later in the run.
 
 ## Boot region
 
@@ -80,14 +80,16 @@ The shim's version of `0x003F00` runs from program SRAM with interrupts off. It 
 | Block | Source | Modeled |
 | --- | --- | --- |
 | CPU | §4.4, FLAT and LARGE instruction lengths | The 1T 80390 core: dual DPTR, `MOVX @Ri` through MXAX, timed access, two-level interrupt priority, flash wait states |
-| Memory | §4.6.3–4.6.4 | 16 KB program SRAM mirrored from flash at boot and reboot, 512 KB flash, FARM remap, 32 KB xDATA |
+| Memory | §4.6.3–4.6.4 | 16 KB writable program SRAM mirrored from flash at boot and reboot, 512 KB flash, FARM remap, 32 KB xDATA |
 | Flash commands | Tables 11–13 | Byte program (clears bits only), sector and chip erase, reset; each completes at once |
 | Timers 0–2 | §4.11.1–4.11.3 | Modes 0–3, Timer 2 auto-reload, capture and baud generation |
 | Millisecond timer | §4.7.3, §4.11.4, Table 27 | MSTR through DCIR/DDR, SDSTSR, INT5 |
 | UART0/1 | §4.12 | Modes 0–3 timing; UART0 goes to stdout |
 | Watchdog | §4.9 | Intervals, WDIF interrupt, reset 512 clocks later, timed access |
 | Resets | §4.2, CSREPR | SW_RST, SW_RBT, watchdog reset |
-| Ethernet PHY | §4.16 | EPCR/EPDR register access; link up with auto-negotiation to 100 Mb/s full duplex |
+| Ethernet PHY | §4.16 | EPCR/EPDR register access and auto-negotiation to 100 Mb/s full duplex while powered |
+
+The startup stubs retain GPIO port latch values for P0–P3 and byte values for the MAC, TCP/IP offload engine, and I²C command and data registers. Each data register holds its last written byte. These stubs supply no GPIO pin behavior, network traffic, or I²C transactions. The shim can grant the DMA bus through DBAR, whose request bit stays clear. Requests to enter STOP or power management mode (PMM) stop with a PCON diagnostic.
 
 The image programs MSTR once, to `0x900A`: an interrupt every 10 ms that advances a 32-bit tick count at xDATA `0x471B` (`0x049FD7`). It never starts a software DMA transfer during boot, so setting SDCSR.GO stops the run.
 
@@ -110,8 +112,8 @@ OBSERVERIP_FIRMWARE=/path/to/WH26x2_v4.6.2_0xB064B0E2.bin \
 
 | Test | Checks |
 | --- | --- |
-| `firmware_boot` | Boots from reset to `DNS Initial OK!`, stores the configuration, and accepts it on a second boot |
-| `ucsim_lockstep` | Every register after each of the 169,357 startup instructions matches µCsim 0.9.9's DS390F model, then all internal RAM and xDATA; the jump to `0x02D8EC` follows |
+| `firmware_boot` | Executes the main-loop back edge and verifies a UART interrupt trace. Cold and warm CLI boots at 25, 50, and 100 MHz reach service initialization, accept saved configuration on the second boot, and preserve the loaded firmware bytes. |
+| `ucsim_lockstep` | From the firmware's FLAT entry, compares PC, the active R0–R7 bank, A, B, SP, both DPTRs, and PSW excluding parity against µCsim 0.9.9's DS390F model after each of 169,357 instructions. Compares internal RAM and xDATA at the handoff, then checks the simulator's jump to `0x02D8EC`. |
 | `ucsim_differential` | 40 seeds of random instruction sequences match µCsim step by step |
 
 The lockstep tests need `ucsim_51` from SDCC. The [µCsim probe](ObserverIP-uCsim-POC.md) reports 169,358 instructions because µCsim counts the breakpoint hit as an instruction.

@@ -131,10 +131,8 @@ impl Machine {
     ///
     /// Returns the first [`StepError`].
     pub fn run_to(&mut self, pc: u32, limit: u64) -> Result<bool, StepError> {
-        for _ in 0..limit {
-            if self.cpu.pc() == pc {
-                return Ok(true);
-            }
+        let start = self.cpu.instructions();
+        while self.cpu.pc() != pc && self.cpu.instructions() - start < limit {
             self.step()?;
         }
         Ok(self.cpu.pc() == pc)
@@ -147,6 +145,36 @@ mod tests {
     use crate::board::SystemClock;
     use crate::cpu::AddressMode;
     use crate::image::{ERASED, FLASH_SIZE};
+
+    #[test]
+    fn power_modes_stop_at_the_requesting_instruction() {
+        for pcon in [0x01, 0x02] {
+            let mut flash = vec![ERASED; FLASH_SIZE].into_boxed_slice();
+            // MOV PCON,#pcon ; INC A
+            flash[..4].copy_from_slice(&[0x75, crate::cpu::sfr::PCON, pcon, 0x04]);
+            let mut machine = Machine::new(Board::new(flash, SystemClock::Mhz100));
+            assert_eq!(
+                machine.step(),
+                Err(StepError::Fault {
+                    pc: 0,
+                    fault: Fault::UnsupportedPowerMode { pcon },
+                })
+            );
+            assert_eq!(machine.cpu().registers().acc, 0);
+        }
+    }
+
+    #[test]
+    fn run_to_counts_retired_instructions_across_an_interrupt() {
+        let mut flash = vec![ERASED; FLASH_SIZE].into_boxed_slice();
+        // MOV IE,#EA|ES0 ; MOV SCON0,#TI ; INC A (interrupted before execution).
+        flash[..7].copy_from_slice(&[0x75, 0xA8, 0x90, 0x75, 0x98, 0x02, 0x04]);
+        flash[0x23] = 0x00; // NOP in the handler.
+        let mut machine = Machine::new(Board::new(flash, SystemClock::Mhz100));
+        assert!(machine.run_to(0x24, 3).expect("interrupt handler runs"));
+        assert_eq!(machine.cpu().instructions(), 3);
+        assert_eq!(machine.cpu().registers().acc, 0);
+    }
 
     #[test]
     fn software_reset_restarts_the_cpu_and_keeps_internal_ram() {

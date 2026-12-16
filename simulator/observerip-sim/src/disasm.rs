@@ -153,14 +153,32 @@ fn bit(address: u8) -> String {
 
 /// Decodes the instruction at `pc`, reading code bytes through `read`.
 pub fn decode(mode: AddressMode, pc: u32, mut read: impl FnMut(u32) -> u8) -> Instruction {
+    match try_decode(mode, pc, |address| {
+        Ok::<_, std::convert::Infallible>(read(address))
+    }) {
+        Ok(instruction) => instruction,
+        Err(never) => match never {},
+    }
+}
+
+/// Decodes the instruction at `pc` using a fallible program-memory reader.
+///
+/// # Errors
+///
+/// Returns the error from the first opcode or operand fetch that fails.
+pub fn try_decode<E>(
+    mode: AddressMode,
+    pc: u32,
+    mut read: impl FnMut(u32) -> Result<u8, E>,
+) -> Result<Instruction, E> {
     let flat = mode == AddressMode::Flat;
     let mask = if flat { 0xFF_FFFF } else { 0xFFFF };
-    let mut bytes = vec![read(pc)];
-    let mut next = |bytes: &mut Vec<u8>| {
+    let mut bytes = vec![read(pc)?];
+    let mut next = |bytes: &mut Vec<u8>| -> Result<u8, E> {
         let offset = u32::try_from(bytes.len()).expect("instructions are short");
-        let byte = read(pc.wrapping_add(offset) & mask);
+        let byte = read(pc.wrapping_add(offset) & mask)?;
         bytes.push(byte);
-        byte
+        Ok(byte)
     };
     let opcode = bytes[0];
     let reg = opcode & 7;
@@ -173,12 +191,12 @@ pub fn decode(mode: AddressMode, pc: u32, mut read: impl FnMut(u32) -> u8) -> In
             let name = if opcode & 0x10 == 0 { "AJMP" } else { "ACALL" };
             let page = u32::from(opcode >> 5);
             let address = if flat {
-                let high = u32::from(next(&mut bytes));
-                let low = u32::from(next(&mut bytes));
+                let high = u32::from(next(&mut bytes)?);
+                let low = u32::from(next(&mut bytes)?);
                 let end = pc.wrapping_add(3) & mask;
                 (end & 0xF8_0000) | (page << 16) | (high << 8) | low
             } else {
-                let low = u32::from(next(&mut bytes));
+                let low = u32::from(next(&mut bytes)?);
                 let end = pc.wrapping_add(2) & mask;
                 (end & 0xF800) | (page << 8) | low
             };
@@ -189,7 +207,7 @@ pub fn decode(mode: AddressMode, pc: u32, mut read: impl FnMut(u32) -> u8) -> In
             let name = if opcode == 0x02 { "LJMP" } else { "LCALL" };
             let mut address = 0;
             for _ in 0..if flat { 3 } else { 2 } {
-                address = (address << 8) | u32::from(next(&mut bytes));
+                address = (address << 8) | u32::from(next(&mut bytes)?);
             }
             target = Some(address);
             format!("{name} {address:#08x}")
@@ -197,7 +215,7 @@ pub fn decode(mode: AddressMode, pc: u32, mut read: impl FnMut(u32) -> u8) -> In
         0x90 => {
             let mut value = 0;
             for _ in 0..if flat { 3 } else { 2 } {
-                value = (value << 8) | u32::from(next(&mut bytes));
+                value = (value << 8) | u32::from(next(&mut bytes)?);
             }
             format!("MOV DPTR,#{value:#08x}")
         }
@@ -227,21 +245,21 @@ pub fn decode(mode: AddressMode, pc: u32, mut read: impl FnMut(u32) -> u8) -> In
         0x14 => "DEC A".to_owned(),
         0x10 | 0x20 | 0x30 => {
             let name = ["JBC", "JB", "JNB"][usize::from(opcode >> 4) - 1];
-            let b = next(&mut bytes);
-            let rel = next(&mut bytes);
+            let b = next(&mut bytes)?;
+            let rel = next(&mut bytes)?;
             let address = relative(pc, 3, rel, mask);
             target = Some(address);
             format!("{name} {},{address:#08x}", bit(b))
         }
         0x40 | 0x50 | 0x60 | 0x70 | 0x80 => {
             let name = ["JC", "JNC", "JZ", "JNZ", "SJMP"][usize::from(opcode >> 4) - 4];
-            let rel = next(&mut bytes);
+            let rel = next(&mut bytes)?;
             let address = relative(pc, 2, rel, mask);
             target = Some(address);
             format!("{name} {address:#08x}")
         }
         0x72 | 0x82 | 0xA0 | 0xB0 | 0xA2 | 0x92 | 0xB2 | 0xC2 | 0xD2 => {
-            let b = bit(next(&mut bytes));
+            let b = bit(next(&mut bytes)?);
             match opcode {
                 0x72 => format!("ORL C,{b}"),
                 0x82 => format!("ANL C,{b}"),
@@ -256,7 +274,7 @@ pub fn decode(mode: AddressMode, pc: u32, mut read: impl FnMut(u32) -> u8) -> In
         }
         0x05 | 0x15 => {
             let name = if opcode == 0x05 { "INC" } else { "DEC" };
-            format!("{name} {}", direct(next(&mut bytes)))
+            format!("{name} {}", direct(next(&mut bytes)?))
         }
         0x06 | 0x07 | 0x16 | 0x17 => {
             let name = if opcode < 0x10 { "INC" } else { "DEC" };
@@ -273,32 +291,32 @@ pub fn decode(mode: AddressMode, pc: u32, mut read: impl FnMut(u32) -> u8) -> In
                 0x6 => "XRL",
                 _ => "SUBB",
             };
-            format!("{name} A,{}", source(opcode, &mut || next(&mut bytes)))
+            format!("{name} A,{}", source(opcode, || next(&mut bytes))?)
         }
         0x42 | 0x52 | 0x62 => {
             let name = ["ORL", "ANL", "XRL"][usize::from(opcode >> 4) - 4];
-            format!("{name} {},A", direct(next(&mut bytes)))
+            format!("{name} {},A", direct(next(&mut bytes)?))
         }
         0x43 | 0x53 | 0x63 => {
             let name = ["ORL", "ANL", "XRL"][usize::from(opcode >> 4) - 4];
-            let d = direct(next(&mut bytes));
-            format!("{name} {d},#{:#04x}", next(&mut bytes))
+            let d = direct(next(&mut bytes)?);
+            format!("{name} {d},#{:#04x}", next(&mut bytes)?)
         }
-        0x74 => format!("MOV A,#{:#04x}", next(&mut bytes)),
+        0x74 => format!("MOV A,#{:#04x}", next(&mut bytes)?),
         0x75 => {
-            let d = direct(next(&mut bytes));
-            format!("MOV {d},#{:#04x}", next(&mut bytes))
+            let d = direct(next(&mut bytes)?);
+            format!("MOV {d},#{:#04x}", next(&mut bytes)?)
         }
-        0x76 | 0x77 => format!("MOV @R{ri},#{:#04x}", next(&mut bytes)),
-        0x78..=0x7F => format!("MOV R{reg},#{:#04x}", next(&mut bytes)),
+        0x76 | 0x77 => format!("MOV @R{ri},#{:#04x}", next(&mut bytes)?),
+        0x78..=0x7F => format!("MOV R{reg},#{:#04x}", next(&mut bytes)?),
         0x85 => {
-            let source = direct(next(&mut bytes));
-            format!("MOV {},{source}", direct(next(&mut bytes)))
+            let source = direct(next(&mut bytes)?);
+            format!("MOV {},{source}", direct(next(&mut bytes)?))
         }
-        0x86 | 0x87 => format!("MOV {},@R{ri}", direct(next(&mut bytes))),
-        0x88..=0x8F => format!("MOV {},R{reg}", direct(next(&mut bytes))),
-        0xA6 | 0xA7 => format!("MOV @R{ri},{}", direct(next(&mut bytes))),
-        0xA8..=0xAF => format!("MOV R{reg},{}", direct(next(&mut bytes))),
+        0x86 | 0x87 => format!("MOV {},@R{ri}", direct(next(&mut bytes)?)),
+        0x88..=0x8F => format!("MOV {},R{reg}", direct(next(&mut bytes)?)),
+        0xA6 | 0xA7 => format!("MOV @R{ri},{}", direct(next(&mut bytes)?)),
+        0xA8..=0xAF => format!("MOV R{reg},{}", direct(next(&mut bytes)?)),
         0xB4..=0xBF => {
             let first = match opcode {
                 0xB4 | 0xB5 => "A".to_owned(),
@@ -306,60 +324,60 @@ pub fn decode(mode: AddressMode, pc: u32, mut read: impl FnMut(u32) -> u8) -> In
                 _ => format!("R{reg}"),
             };
             let second = if opcode == 0xB5 {
-                direct(next(&mut bytes))
+                direct(next(&mut bytes)?)
             } else {
-                format!("#{:#04x}", next(&mut bytes))
+                format!("#{:#04x}", next(&mut bytes)?)
             };
-            let rel = next(&mut bytes);
+            let rel = next(&mut bytes)?;
             let address = relative(pc, 3, rel, mask);
             target = Some(address);
             format!("CJNE {first},{second},{address:#08x}")
         }
-        0xC0 => format!("PUSH {}", direct(next(&mut bytes))),
-        0xD0 => format!("POP {}", direct(next(&mut bytes))),
-        0xC5 => format!("XCH A,{}", direct(next(&mut bytes))),
+        0xC0 => format!("PUSH {}", direct(next(&mut bytes)?)),
+        0xD0 => format!("POP {}", direct(next(&mut bytes)?)),
+        0xC5 => format!("XCH A,{}", direct(next(&mut bytes)?)),
         0xC6 | 0xC7 => format!("XCH A,@R{ri}"),
         0xC8..=0xCF => format!("XCH A,R{reg}"),
         0xD5 => {
-            let d = direct(next(&mut bytes));
-            let rel = next(&mut bytes);
+            let d = direct(next(&mut bytes)?);
+            let rel = next(&mut bytes)?;
             let address = relative(pc, 3, rel, mask);
             target = Some(address);
             format!("DJNZ {d},{address:#08x}")
         }
         0xD6 | 0xD7 => format!("XCHD A,@R{ri}"),
         0xD8..=0xDF => {
-            let rel = next(&mut bytes);
+            let rel = next(&mut bytes)?;
             let address = relative(pc, 2, rel, mask);
             target = Some(address);
             format!("DJNZ R{reg},{address:#08x}")
         }
         0xE2 | 0xE3 => format!("MOVX A,@R{ri}"),
-        0xE5 => format!("MOV A,{}", direct(next(&mut bytes))),
+        0xE5 => format!("MOV A,{}", direct(next(&mut bytes)?)),
         0xE6 | 0xE7 => format!("MOV A,@R{ri}"),
         0xE8..=0xEF => format!("MOV A,R{reg}"),
         0xF2 | 0xF3 => format!("MOVX @R{ri},A"),
-        0xF5 => format!("MOV {},A", direct(next(&mut bytes))),
+        0xF5 => format!("MOV {},A", direct(next(&mut bytes)?)),
         0xF6 | 0xF7 => format!("MOV @R{ri},A"),
         0xF8..=0xFF => format!("MOV R{reg},A"),
         _ => unreachable!("every opcode is covered above: {opcode:#04x}"),
     };
-    Instruction {
+    Ok(Instruction {
         pc,
         bytes,
         text,
         target,
-    }
+    })
 }
 
 /// The source operand of the arithmetic and logic rows `0x24–0x9F`.
-fn source(opcode: u8, next: &mut impl FnMut() -> u8) -> String {
-    match opcode & 0x0F {
-        0x4 => format!("#{:#04x}", next()),
-        0x5 => direct(next()),
+fn source<E>(opcode: u8, next: impl FnOnce() -> Result<u8, E>) -> Result<String, E> {
+    Ok(match opcode & 0x0F {
+        0x4 => format!("#{:#04x}", next()?),
+        0x5 => direct(next()?),
         0x6 | 0x7 => format!("@R{}", opcode & 1),
         _ => format!("R{}", opcode & 7),
-    }
+    })
 }
 
 fn relative(pc: u32, len: u32, rel: u8, mask: u32) -> u32 {

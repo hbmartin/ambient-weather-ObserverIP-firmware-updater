@@ -232,6 +232,77 @@ fn program_write_enable_redirects_movx_to_program_memory() {
 }
 
 #[test]
+fn reserved_dps_bits_cannot_carry_into_auto_toggle() {
+    let mut bus = TestBus::with_code_at(0, &[0x05, sfr::DPS]); // INC DPS
+    let mut cpu = Cpu::new();
+    for iteration in 1..=32 {
+        cpu.set_pc(0);
+        run(&mut cpu, &mut bus, 1);
+        assert_eq!(cpu.registers().dps, iteration % 2);
+    }
+}
+
+#[test]
+fn entering_large_mode_masks_the_pc_before_fetch() {
+    // Unlock ACON and switch to LARGE, followed by a different opcode in each bank.
+    let program = [
+        0x75,
+        sfr::TA,
+        0xAA,
+        0x75,
+        sfr::TA,
+        0x55,
+        0x75,
+        sfr::ACON,
+        0,
+        0xE4,
+    ];
+    let mut bus = TestBus::with_code_at(0x01_0000, &program);
+    bus.code.extend([(9, 0x74), (10, 0x42)]); // MOV A,#0x42 at the low alias
+    let mut cpu = flat_cpu(0x01_0000);
+    run(&mut cpu, &mut bus, 3);
+    assert_eq!((cpu.mode(), cpu.pc()), (AddressMode::Large, 9));
+    run(&mut cpu, &mut bus, 1);
+    assert_eq!((cpu.pc(), cpu.registers().acc), (11, 0x42));
+
+    cpu.set_mode(AddressMode::Flat);
+    cpu.set_pc(0x01_0009);
+    cpu.set_mode(AddressMode::Large);
+    assert_eq!(cpu.pc(), 9);
+}
+
+#[test]
+fn movx_write_timing_follows_the_selected_bus() {
+    for opcode in [0xF0, 0xF2, 0xF3] {
+        for (pwe, address, expected_clocks) in
+            [(PCON_PWE, 0x4555, 9), (PCON_PWE, 0x1355, 2), (0, 0x4555, 2)]
+        {
+            let mut bus = TestBus::with_code_at(0, &[opcode]);
+            let mut cpu = Cpu::new();
+            cpu.pcon = pwe;
+            cpu.wtst = 7;
+            cpu.ckcon = 0;
+            let [low, high, _, _] = u32::to_le_bytes(address);
+            cpu.dptr[0].low = low;
+            cpu.dptr[0].high = high;
+            cpu.iram_mut()[usize::from(opcode & 1)] = low;
+            bus.sfrs.insert(sfr::P2, high);
+            run(&mut cpu, &mut bus, 1);
+            assert_eq!(
+                cpu.clocks(),
+                expected_clocks,
+                "{opcode:#04x} at {address:#x}"
+            );
+            if pwe != 0 {
+                assert_eq!(bus.code_writes, [(address, 0)]);
+            } else {
+                assert_eq!(bus.xdata.get(&address), Some(&0));
+            }
+        }
+    }
+}
+
+#[test]
 fn acon_changes_only_inside_a_timed_access_window() {
     // MOV ACON,#2 ; MOV TA,#0xAA ; MOV TA,#0x55 ; MOV ACON,#2
     let program = [

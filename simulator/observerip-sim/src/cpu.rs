@@ -487,6 +487,7 @@ impl Cpu {
             AddressMode::Large => self.acon &= !ACON_AM,
             AddressMode::Flat => self.acon |= ACON_AM,
         }
+        self.set_pc(self.pc);
     }
 
     /// The 256 bytes of internal data memory.
@@ -623,14 +624,18 @@ impl Cpu {
     }
 
     fn read_code<B: Bus>(&mut self, bus: &mut B, address: u32) -> u8 {
-        // Datasheet §4.4.3: fetches below 0x4000 are zero-wait-state; others take
-        // WTST + 1 clocks.
-        self.clocks += if address < PROGRAM_SRAM_END {
+        self.clocks += self.program_access_clocks(address);
+        bus.code_read(address)
+    }
+
+    fn program_access_clocks(&self, address: u32) -> u64 {
+        // Datasheet §4.4.3 and Figure 146: the program bus uses WTST + 1 clocks
+        // for both reads and writes. Internal program SRAM has no wait states.
+        if address < PROGRAM_SRAM_END {
             1
         } else {
             u64::from(self.wtst & 0x07) + 1
-        };
-        bus.code_read(address)
+        }
     }
 
     fn fetch_rel<B: Bus>(&mut self, bus: &mut B) -> i8 {
@@ -704,7 +709,7 @@ impl Cpu {
             sfr::DPH0 => self.dptr[0].high = value,
             sfr::DPL1 => self.dptr[1].low = value,
             sfr::DPH1 => self.dptr[1].high = value,
-            sfr::DPS => self.dps = value,
+            sfr::DPS => self.dps = value & (DPS_SEL | DPS_TSL | DPS_ID0 | DPS_ID1),
             sfr::PCON => self.pcon = value,
             sfr::CKCON => self.ckcon = value,
             sfr::WTST => self.wtst = value,
@@ -713,6 +718,7 @@ impl Cpu {
             sfr::ACON => {
                 if self.timed.open {
                     self.acon = value;
+                    self.set_pc(self.pc);
                 }
             }
             sfr::IE => {
@@ -865,6 +871,17 @@ impl Cpu {
     fn movx_clocks(&mut self) {
         // Datasheet §4.4.3: CKCON.MD stretches MOVX strobes to MD + 1 clocks.
         self.clocks += u64::from(self.ckcon & 0x07) + 1;
+    }
+
+    fn write_movx<B: Bus>(&mut self, bus: &mut B, address: u32) {
+        if self.pcon & PCON_PWE != 0 {
+            let program_address = address & self.pc_mask();
+            self.clocks += self.program_access_clocks(program_address);
+            bus.code_write(program_address, self.acc);
+        } else {
+            self.movx_clocks();
+            bus.xdata_write(address, self.acc);
+        }
     }
 
     /// Operand for the ALU column of the opcode map (low nibble 4–F).
@@ -1316,28 +1333,12 @@ impl Cpu {
             0xE6 | 0xE7 => self.acc = self.iram[self.indirect_address(opcode)],
             0xE8..=0xEF => self.acc = self.reg(opcode),
             0xF0 => {
-                if self.pcon & PCON_PWE != 0 {
-                    let address = self.dptr_code_address();
-                    bus.code_write(address, self.acc);
-                } else {
-                    let address = self.dptr_data_address();
-                    bus.xdata_write(address, self.acc);
-                }
-                self.movx_clocks();
+                self.write_movx(bus, self.dptr_data_address());
                 self.toggle_dptr_select();
             }
             0xF2 | 0xF3 => {
                 let address = self.movx_ri_address(bus, opcode);
-                if self.pcon & PCON_PWE != 0 {
-                    let address = match self.mode() {
-                        AddressMode::Large => address & 0xFFFF,
-                        AddressMode::Flat => address,
-                    };
-                    bus.code_write(address, self.acc);
-                } else {
-                    bus.xdata_write(address, self.acc);
-                }
-                self.movx_clocks();
+                self.write_movx(bus, address);
             }
             0xF4 => self.acc = !self.acc,
             0xF5 => {
