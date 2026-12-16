@@ -6,9 +6,11 @@
 //! does only what the 4.6.2 image needs from its loader:
 //!
 //! - **Reset.** The core starts at `0x000000` in LARGE mode (§4.4), but the image's
-//!   reset jump at [`ENTRY_ADDRESS`] is a FLAT-mode `LJMP`. The shim switches to FLAT
-//!   mode with the timed-access sequence the image itself uses at `0x009A52`, then
-//!   jumps there.
+//!   reset jump at [`ENTRY_ADDRESS`] is a FLAT-mode `LJMP`. The shim clears
+//!   CSREPR.FARM, switches to FLAT mode with the timed-access sequence the image
+//!   itself uses at `0x009A52`, then jumps there. A watchdog reset leaves FARM as it
+//!   was (Figure 50 gives the watchdog no path to the system reset), and with FARM
+//!   set the jump would land in the boot sector.
 //! - **Interrupt vectors.** Hardware vectors to `0x03 + 8·i` (Table 18). The image
 //!   relocates its vector table to `VECTOR_BASE + v`, so each vector the image
 //!   implements jumps to its relocated slot. `docs/ObserverIP-Simulator.md` records
@@ -401,15 +403,19 @@ pub fn synthetic() -> Vec<u8> {
             asm.at(vector, &[TRAP_OPCODE]);
         }
     }
-    asm.at(
-        RESET_CODE,
-        &[
-            0x75, TA, 0xAA, // MOV TA,#0xAA
-            0x75, TA, 0x55, // MOV TA,#0x55
-            0x75, ACON, ACON_FLAT, // MOV ACON,#0x02  (FLAT mode)
-        ],
+    let no_farm = !CSREPR_FARM;
+    let mut reset = vec![
+        0x53, CSREPR, no_farm, // ANL CSREPR,#~FARM
+        0x75, TA, 0xAA, // MOV TA,#0xAA
+        0x75, TA, 0x55, // MOV TA,#0x55
+        0x75, ACON, ACON_FLAT, // MOV ACON,#0x02  (FLAT mode)
+    ];
+    reset.extend_from_slice(&ljmp_flat(ENTRY_ADDRESS));
+    assert!(
+        RESET_CODE + u32::try_from(reset.len()).expect("small") <= INT2_ROUTINE,
+        "the reset code must end before the INT2 routine"
     );
-    asm.at(RESET_CODE + 9, &ljmp_flat(ENTRY_ADDRESS));
+    asm.at(RESET_CODE, &reset);
     asm.at(
         INT2_ROUTINE,
         &[
@@ -440,7 +446,7 @@ pub fn synthetic() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::{Board, SystemClock};
+    use crate::board::{Board, Reset, SystemClock};
     use crate::cpu::AddressMode;
     use crate::disasm;
     use crate::machine::Machine;
@@ -463,11 +469,16 @@ mod tests {
         let shim = synthetic();
         assert_eq!(listing(&shim, AddressMode::Large, 0, 1), ["LJMP 0x000070"]);
         assert_eq!(
-            listing(&shim, AddressMode::Large, RESET_CODE, 3),
-            ["MOV TA,#0xaa", "MOV TA,#0x55", "MOV ACON,#0x02"]
+            listing(&shim, AddressMode::Large, RESET_CODE, 4),
+            [
+                "ANL CSREPR,#0xfb",
+                "MOV TA,#0xaa",
+                "MOV TA,#0x55",
+                "MOV ACON,#0x02"
+            ]
         );
         assert_eq!(
-            listing(&shim, AddressMode::Flat, RESET_CODE + 9, 1),
+            listing(&shim, AddressMode::Flat, RESET_CODE + 12, 1),
             ["LJMP 0x00601f"]
         );
     }
@@ -592,6 +603,42 @@ mod tests {
             machine.board().flash()[0x4000..0x6000]
                 .iter()
                 .all(|&b| b == 0x5A)
+        );
+    }
+
+    #[test]
+    fn watchdog_reset_with_farm_set_reenters_the_image() {
+        // Above the FARM window, so setting FARM does not move this code.
+        const CODE: u32 = 0x8000;
+        let mut flash = vec![ERASED; crate::image::FLASH_SIZE].into_boxed_slice();
+        let shim = synthetic();
+        flash[..shim.len()].copy_from_slice(&shim);
+        flash[0x4000] = 0x5A; // SA1, which FARM hides behind the boot sector
+        let entry = usize::try_from(ENTRY_ADDRESS).expect("small");
+        flash[entry..entry + 4].copy_from_slice(&ljmp_flat(CODE));
+        let program = [
+            0x20, 0xDA, 0x0E, // JB WDCON.2,done  (WTRF: the watchdog restarted us)
+            0x43, 0x8F, 0x04, // ORL CSREPR,#FARM
+            0x75, 0xEB, 0xAA, // MOV TA,#0xAA
+            0x75, 0xEB, 0x55, // MOV TA,#0x55
+            0x75, 0xD8, 0x03, // MOV WDCON,#EWT|RWT
+            0x80, 0xFE, // SJMP $  (wait for the watchdog)
+        ];
+        let code = usize::try_from(CODE).expect("small");
+        flash[code..code + program.len()].copy_from_slice(&program);
+        let done = CODE + u32::try_from(program.len()).expect("small");
+        let mut machine = Machine::new(Board::new(flash, SystemClock::Mhz100));
+
+        let reached = machine
+            .run_to(done, 1_000_000)
+            .expect("the shim re-enters the image");
+        assert!(reached, "the watchdog restart did not reach the image");
+        assert_eq!(machine.take_reset(), Some(Reset::Watchdog));
+        assert_eq!(machine.cpu().mode(), AddressMode::Flat);
+        assert_eq!(
+            machine.board().peek_code(0x4000),
+            Some(0x5A),
+            "the shim cleared FARM"
         );
     }
 

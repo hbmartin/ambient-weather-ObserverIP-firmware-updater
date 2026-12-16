@@ -446,7 +446,9 @@ impl Cpu {
         }
     }
 
-    /// Resets the core registers while keeping internal RAM, as a CPU reset does.
+    /// Resets the core registers while keeping internal RAM. Every reset does this,
+    /// a watchdog reset included, because Table 9 marks all of them, the interrupt
+    /// controls and TA too, as CPU core related.
     ///
     /// The datasheet does not say internal RAM is cleared by a reset; the startup code
     /// at `CODE 0x009A52` clears it explicitly.
