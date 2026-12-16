@@ -10,7 +10,8 @@
 //! The model implements the L2 engine's transparent mode (TL2CR.RX_TRANS and
 //! TX_TRANS), which the 4.6.2 image selects: whole frames pass through, software
 //! handles ARP, and the TOE checks and inserts IPv4, TCP, UDP, ICMP and IGMP
-//! checksums. Non-transparent mode, VLAN tags, SNAP and PPPoE stop the run.
+//! checksums. Non-transparent mode, VLAN tags, SNAP, PPPoE transmit and IPv4 in
+//! a PPPoE session stop the run; other PPPoE frames are Non-IP packets.
 //!
 //! Ring end pages are inclusive. The datasheet's worked examples size a ring from
 //! RSPP 0x21 to REPP 0x2F as 15 pages (Figure 104), and the image's initial RFP of
@@ -21,6 +22,8 @@
 //! [`RingEnd`] selects one of the candidate behaviors. A real module running the
 //! 4.6.2 image answers every request whatever its size, which rules out dropping,
 //! halting and stopping, so the model writes a skip record by default.
+
+use std::ops::Range;
 
 use crate::board::Fault;
 use crate::periph::indirect::{Command, Window};
@@ -115,10 +118,17 @@ const RX_LENGTH_MASK: u16 = 0x0FFF;
 const ETHERNET_HEADER: usize = 14;
 const ETHERTYPE_IPV4: [u8; 2] = [0x08, 0x00];
 const ETHERTYPE_VLAN: [u8; 2] = [0x81, 0x00];
+/// A PPPoE session frame (RFC 2516).
+const ETHERTYPE_PPPOE_SESSION: [u8; 2] = [0x88, 0x64];
+/// The PPP protocol number of IPv4, which follows the 6-byte PPPoE header.
+const PPP_IPV4: [u8; 2] = [0x00, 0x21];
 /// EtherType values below this are 802.3 lengths.
 const ETHERTYPE_MIN: u16 = 0x0600;
 /// An LLC/SNAP header carrying IPv4 (RFC 1042).
 const SNAP_IPV4: [u8; 8] = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00];
+
+/// The UDP header, which its length field counts (RFC 768).
+const UDP_HEADER: usize = 8;
 
 const ICMP: u8 = 1;
 const IGMP: u8 = 2;
@@ -144,7 +154,9 @@ pub enum RingEnd {
     Fault,
     /// Write a zero-length record from RTPR to REPP whose NPR is RSPP, then store
     /// the packet at RSPP. The 4.6.2 image frees a zero-length record without
-    /// handing it on (`0x0355CD`).
+    /// handing it on (`0x0355CD`). When the pages left after the record cannot
+    /// hold the packet, the record goes out alone and the packet waits, as for a
+    /// full ring.
     #[default]
     Skip,
     /// Drop the packet. RTPR stays where it is.
@@ -478,8 +490,8 @@ impl Toe {
         };
         let bdp = self.bdp(xram.len())?;
         let ring = bdp.receive_ring(xram)?;
-        let tail = bdp.pointer(xram, BDP_RTPR);
-        let free = u16::from(xram[bdp.base + BDP_RFP]);
+        let mut tail = bdp.pointer(xram, BDP_RTPR);
+        let mut free = u16::from(xram[bdp.base + BDP_RFP]);
         let pages = u16::try_from((RECORD_HEADER + frame.len()).div_ceil(PAGE)).expect("short");
         if !ring.contains(tail) {
             return Err(Fault::Unmodeled {
@@ -487,12 +499,13 @@ impl Toe {
                 address: u32::from(tail) << 8,
             });
         }
+        if free < pages {
+            self.halt_receive();
+            return Ok(false);
+        }
         let before_end = ring.end - tail + 1;
-        let crosses = pages > before_end;
-        let ring_fashion = self.register(TL4CR) & TL4CR_ERCB != 0;
-        // Pages the packet uses, plus the pages a skip record leaves behind.
-        let mut needed = pages;
-        if crosses && !ring_fashion {
+        let mut crosses = pages > before_end;
+        if crosses && self.register(TL4CR) & TL4CR_ERCB == 0 {
             match self.ring_end {
                 RingEnd::Fault => {
                     return Err(Fault::Unmodeled {
@@ -505,22 +518,29 @@ impl Toe {
                     self.halt_receive();
                     return Ok(false);
                 }
-                RingEnd::Skip => needed += before_end,
+                RingEnd::Skip => {
+                    // The skip record holds the pages up to REPP, which are free
+                    // because the packet's pages are.
+                    let [start_high, start_low] = ring.start.to_be_bytes();
+                    for (offset, byte) in
+                        [start_high, start_low, 0, 0, 0, 0].into_iter().enumerate()
+                    {
+                        xram[ring.address(tail, offset)] = byte;
+                    }
+                    tail = ring.start;
+                    free -= before_end;
+                    crosses = false;
+                    bdp.set_pointer(xram, BDP_RTPR, tail);
+                    xram[bdp.base + BDP_RFP] = u8::try_from(free).expect("fits");
+                    self.status |= TSR_RPBRNE;
+                    if free < pages {
+                        // The packet waits for software to free the skip record.
+                        self.halt_receive();
+                        return Ok(false);
+                    }
+                }
             }
         }
-        if free < needed {
-            self.halt_receive();
-            return Ok(false);
-        }
-        let (tail, crosses) = if crosses && !ring_fashion {
-            let [start_high, start_low] = ring.start.to_be_bytes();
-            for (offset, byte) in [start_high, start_low, 0, 0, 0, 0].into_iter().enumerate() {
-                xram[ring.address(tail, offset)] = byte;
-            }
-            (ring.start, false)
-        } else {
-            (tail, crosses)
-        };
         let next = ring.advance(tail, pages);
         let length = u16::try_from(frame.len()).expect("short") & RX_LENGTH_MASK;
         let [length_high, length_low] = length.to_be_bytes();
@@ -542,7 +562,7 @@ impl Toe {
             xram[ring.address(tail, offset)] = byte;
         }
         bdp.set_pointer(xram, BDP_RTPR, next);
-        xram[bdp.base + BDP_RFP] = u8::try_from(free - needed).expect("fits");
+        xram[bdp.base + BDP_RFP] = u8::try_from(free - pages).expect("fits");
         self.status |= TSR_RPBRNE;
         Ok(true)
     }
@@ -578,6 +598,15 @@ impl Toe {
                 address: u32::from(TL2CR),
             });
         }
+        // Figure 110 makes every other PPPoE frame a Non-IP packet.
+        if ethertype == ETHERTYPE_PPPOE_SESSION
+            && frame.get(ETHERNET_HEADER + 6..ETHERNET_HEADER + 8) == Some(&PPP_IPV4[..])
+        {
+            return Err(Fault::Unmodeled {
+                what: "TOE receive of IPv4 in a PPPoE session",
+                address: u32::from(TL2CR),
+            });
+        }
         let non_ip = RxRecord {
             protocol: NON_IP,
             data_offset: 0,
@@ -593,7 +622,7 @@ impl Toe {
             self.checksum_errors |= TCSR_L3CSER;
             return Ok(None);
         }
-        if !ip.payload_checksum_ok() {
+        if !ip.payload_checksum_ok()? {
             self.checksum_errors |= TCSR_L4CSER;
             if self.register(TL4CR) & TL4CR_DPCE != 0 {
                 return Ok(None);
@@ -672,9 +701,9 @@ impl Toe {
             .map(|offset| byte(RECORD_HEADER + offset))
             .collect();
         if protocol != NON_IP && self.register(TL4CR) & TL4CR_EHCI != 0 {
-            insert_checksums(&mut frame);
+            insert_checksums(&mut frame)?;
         }
-        mac.transmit(frame, phy_link);
+        mac.transmit(frame, phy_link)?;
         let freed = ring.distance(head, next);
         bdp.set_pointer(xram, BDP_THPR, next);
         let free = &mut xram[bdp.base + BDP_TFP];
@@ -741,8 +770,8 @@ impl<'a> Ipv4<'a> {
         u16::from_be_bytes([self.packet[6], self.packet[7]]) & 0x3FFF != 0
     }
 
-    fn pseudo_header_sum(&self) -> u32 {
-        let length = u16::try_from(self.payload().len()).expect("from a u16");
+    /// The pseudo-header sum for an upper-layer length of `length` bytes.
+    fn pseudo_header_sum(&self, length: u16) -> u32 {
         let mut pseudo = [0; 12];
         pseudo[..8].copy_from_slice(&self.packet[12..20]);
         pseudo[9] = self.protocol;
@@ -750,61 +779,110 @@ impl<'a> Ipv4<'a> {
         sum(&pseudo, 0)
     }
 
+    /// The UDP datagram in the payload, as long as its length field says (RFC 768).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Fault::Unmodeled`] for a length field shorter than the UDP
+    /// header or longer than the IPv4 payload: the datasheet does not say what
+    /// the L4 engine makes of one.
+    fn udp_datagram(&self) -> Result<&'a [u8], Fault> {
+        let payload = self.payload();
+        let length = usize::from(u16::from_be_bytes([payload[4], payload[5]]));
+        if (UDP_HEADER..=payload.len()).contains(&length) {
+            Ok(&payload[..length])
+        } else {
+            Err(Fault::Unmodeled {
+                what: "UDP length field outside the IPv4 payload",
+                address: u32::from(UDP),
+            })
+        }
+    }
+
+    /// The shortest TCP, UDP, ICMP or IGMP header the L4 engine checks.
+    fn minimum_header(&self) -> Option<usize> {
+        match self.protocol {
+            TCP => Some(20),
+            UDP => Some(UDP_HEADER),
+            ICMP | IGMP => Some(4),
+            _ => None,
+        }
+    }
+
+    /// The bytes of the packet that the TCP, UDP, ICMP or IGMP checksum covers,
+    /// the offset of the checksum field in them, and the sum it starts from.
+    /// `None` for other protocols, fragments and headers cut short.
+    fn checksummed(&self) -> Result<Option<(Range<usize>, usize, u32)>, Fault> {
+        let length = self.payload().len();
+        if self.fragment() || self.minimum_header().is_none_or(|minimum| length < minimum) {
+            return Ok(None);
+        }
+        let start = self.header_len;
+        let pseudo = |length: usize| {
+            self.pseudo_header_sum(u16::try_from(length).expect("within a u16 total length"))
+        };
+        Ok(Some(match self.protocol {
+            TCP => (start..start + length, 16, pseudo(length)),
+            UDP => {
+                let length = self.udp_datagram()?.len();
+                (start..start + length, 6, pseudo(length))
+            }
+            _ => (start..start + length, 2, 0),
+        }))
+    }
+
     /// Whether the TCP, UDP, ICMP or IGMP checksum verifies. Other protocols and
     /// fragments carry nothing the L4 engine can check.
-    fn payload_checksum_ok(&self) -> bool {
-        if self.fragment() {
-            return true;
-        }
-        let payload = self.payload();
-        let total = match self.protocol {
-            TCP if payload.len() >= 20 => sum(payload, self.pseudo_header_sum()),
-            UDP if payload.len() >= 8 => {
-                if payload[6..8] == [0, 0] {
-                    return true;
-                }
-                sum(payload, self.pseudo_header_sum())
-            }
-            ICMP | IGMP if payload.len() >= 4 => sum(payload, 0),
-            TCP | UDP | ICMP | IGMP => return false,
-            _ => return true,
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Fault::Unmodeled`] for a UDP length field outside the payload.
+    fn payload_checksum_ok(&self) -> Result<bool, Fault> {
+        let Some((covered, field, initial)) = self.checksummed()? else {
+            // A header cut short fails; anything else has nothing to check.
+            let short = self
+                .minimum_header()
+                .is_some_and(|minimum| self.payload().len() < minimum);
+            return Ok(self.fragment() || !short);
         };
-        fold(total) == 0xFFFF
+        let datagram = &self.packet[covered];
+        if self.protocol == UDP && datagram[field..field + 2] == [0, 0] {
+            return Ok(true);
+        }
+        Ok(fold(sum(datagram, initial)) == 0xFFFF)
     }
 }
 
 /// Inserts the IPv4 header checksum and the TCP, UDP, ICMP or IGMP checksum of a
 /// frame, as TL4CR.EHCI asks the transmit path to.
-fn insert_checksums(frame: &mut [u8]) {
+///
+/// # Errors
+///
+/// Returns [`Fault::Unmodeled`] for a UDP length field outside the payload.
+fn insert_checksums(frame: &mut [u8]) -> Result<(), Fault> {
     if frame.get(12..14) != Some(&ETHERTYPE_IPV4[..]) {
-        return;
+        return Ok(());
     }
     let packet = &mut frame[ETHERNET_HEADER..];
     let Some(ip) = Ipv4::parse(packet) else {
-        return;
+        return Ok(());
     };
-    let (header_len, total_len, protocol) = (ip.header_len, ip.total_len, ip.protocol);
-    let fragment = ip.fragment();
-    let pseudo = ip.pseudo_header_sum();
+    let (header_len, protocol) = (ip.header_len, ip.protocol);
+    let checksummed = ip.checksummed()?;
     packet[10..12].fill(0);
     let checksum = !fold(sum(&packet[..header_len], 0));
     packet[10..12].copy_from_slice(&checksum.to_be_bytes());
-    if fragment {
-        return;
-    }
-    let payload = &mut packet[header_len..total_len];
-    let (field, initial) = match protocol {
-        TCP if payload.len() >= 20 => (16, pseudo),
-        UDP if payload.len() >= 8 => (6, pseudo),
-        ICMP | IGMP if payload.len() >= 4 => (2, 0),
-        _ => return,
+    let Some((covered, field, initial)) = checksummed else {
+        return Ok(());
     };
-    payload[field..field + 2].fill(0);
-    let mut checksum = !fold(sum(payload, initial));
+    let datagram = &mut packet[covered];
+    datagram[field..field + 2].fill(0);
+    let mut checksum = !fold(sum(datagram, initial));
     if protocol == UDP && checksum == 0 {
         checksum = 0xFFFF;
     }
-    payload[field..field + 2].copy_from_slice(&checksum.to_be_bytes());
+    datagram[field..field + 2].copy_from_slice(&checksum.to_be_bytes());
+    Ok(())
 }
 
 /// Adds `data` as big-endian 16-bit words to a one's complement sum.
@@ -894,22 +972,55 @@ mod tests {
         (toe, xram, mac)
     }
 
-    /// A UDP frame from 192.168.0.1:67 to 255.255.255.255:68 with `payload`.
+    /// A UDP frame from 192.168.0.1:67 to 255.255.255.255:68 with `payload`,
+    /// with checksums from smoltcp.
     fn udp_frame(payload: &[u8]) -> Vec<u8> {
-        let mut frame = vec![0xFF; 6];
-        frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 1]);
-        frame.extend_from_slice(&ETHERTYPE_IPV4);
-        let total = u16::try_from(20 + 8 + payload.len()).expect("short");
-        frame.extend_from_slice(&[0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, UDP, 0, 0]);
-        frame[16..18].copy_from_slice(&total.to_be_bytes());
-        frame.extend_from_slice(&[192, 168, 0, 1, 255, 255, 255, 255]);
-        let udp_len = u16::try_from(8 + payload.len()).expect("short");
-        frame.extend_from_slice(&[0, 67, 0, 68]);
-        frame.extend_from_slice(&udp_len.to_be_bytes());
-        frame.extend_from_slice(&[0, 0]);
-        frame.extend_from_slice(payload);
-        insert_checksums(&mut frame);
-        frame
+        udp_frame_with_trailer(payload, &[])
+    }
+
+    /// A UDP frame whose IPv4 payload carries `trailer` after the datagram.
+    fn udp_frame_with_trailer(payload: &[u8], trailer: &[u8]) -> Vec<u8> {
+        use smoltcp::phy::ChecksumCapabilities;
+        use smoltcp::wire::{
+            EthernetAddress, EthernetFrame, EthernetProtocol, EthernetRepr, IpAddress, IpProtocol,
+            Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr,
+        };
+        use std::net::Ipv4Addr;
+
+        let udp = UdpRepr {
+            src_port: 67,
+            dst_port: 68,
+        };
+        let datagram_len = udp.header_len() + payload.len();
+        let ip = Ipv4Repr {
+            src_addr: Ipv4Addr::new(192, 168, 0, 1),
+            dst_addr: Ipv4Addr::BROADCAST,
+            next_header: IpProtocol::Udp,
+            payload_len: datagram_len + trailer.len(),
+            hop_limit: 64,
+        };
+        let ethernet = EthernetRepr {
+            src_addr: EthernetAddress([0x02, 0, 0, 0, 0, 1]),
+            dst_addr: EthernetAddress::BROADCAST,
+            ethertype: EthernetProtocol::Ipv4,
+        };
+        let mut bytes = vec![0; ethernet.buffer_len() + ip.buffer_len() + ip.payload_len];
+        let mut frame = EthernetFrame::new_unchecked(&mut bytes[..]);
+        ethernet.emit(&mut frame);
+        let checksums = ChecksumCapabilities::default();
+        let mut packet = Ipv4Packet::new_unchecked(frame.payload_mut());
+        ip.emit(&mut packet, &checksums);
+        let (datagram, rest) = packet.payload_mut().split_at_mut(datagram_len);
+        rest.copy_from_slice(trailer);
+        udp.emit(
+            &mut UdpPacket::new_unchecked(datagram),
+            &IpAddress::Ipv4(ip.src_addr),
+            &IpAddress::Ipv4(ip.dst_addr),
+            payload.len(),
+            |buffer| buffer.copy_from_slice(payload),
+            &checksums,
+        );
+        bytes
     }
 
     #[test]
@@ -977,6 +1088,32 @@ mod tests {
     }
 
     #[test]
+    fn udp_checksums_cover_the_udp_length() {
+        // The IPv4 payload runs two bytes past the datagram, which RFC 768 leaves
+        // out of the checksum.
+        let (mut toe, mut xram, mut mac) = setup();
+        mac.receive(&udp_frame_with_trailer(b"hello", &[0xAB, 0xCD]), true);
+        toe.transfer(&mut xram, &mut mac, true).expect("receive");
+        assert_eq!(read(&mut toe, TCSR, 1), [0], "the checksum verifies");
+        assert_eq!(get(&xram, BDP_RTPR), 0x59, "stored");
+
+        // Transmitting it inserts the same checksum.
+        let expected = udp_frame_with_trailer(&[0x5A; 300], &[0xAB, 0xCD]);
+        let mut unchecked = expected.clone();
+        unchecked[24..26].fill(0);
+        unchecked[40..42].fill(0);
+        insert_checksums(&mut unchecked).expect("checksums");
+        assert_eq!(unchecked, expected);
+
+        // A length field past the payload stops the run either way.
+        let mut frame = udp_frame(b"hello");
+        frame[38..40].copy_from_slice(&100_u16.to_be_bytes());
+        assert!(insert_checksums(&mut frame.clone()).is_err());
+        mac.receive(&frame, true);
+        assert!(toe.transfer(&mut xram, &mut mac, true).is_err());
+    }
+
+    #[test]
     fn a_full_ring_halts_receive_until_resumed() {
         let (mut toe, mut xram, mut mac) = setup();
         xram[usize::from(BDP_PAGE) * PAGE + BDP_RFP] = 0;
@@ -1021,14 +1158,77 @@ mod tests {
         assert_eq!(read(&mut toe, TSR, 1), [TSR_RPBRNE]);
     }
 
+    fn rfp(xram: &mut [u8]) -> &mut u8 {
+        &mut xram[usize::from(BDP_PAGE) * PAGE + BDP_RFP]
+    }
+
     #[test]
-    fn a_skip_record_waits_for_room_for_both_parts() {
+    fn a_skip_record_goes_out_alone_when_the_packet_does_not_fit_after_it() {
         let (mut toe, mut xram, mut mac) = near_ring_end(RingEnd::Skip);
-        xram[usize::from(BDP_PAGE) * PAGE + BDP_RFP] = 4;
+        *rfp(&mut xram) = 4;
         toe.transfer(&mut xram, &mut mac, true).expect("receive");
-        assert!(mac.received_frame().is_some(), "waits in the MAC");
-        assert_eq!(get(&xram, BDP_RTPR), 0x6E);
-        assert_eq!(read(&mut toe, TSR, 1), [TSR_RPBRF]);
+        assert_eq!(
+            &xram[0x6E00..0x6E04],
+            [0x00, 0x58, 0x00, 0x00],
+            "skip record"
+        );
+        assert_eq!(get(&xram, BDP_RTPR), 0x58);
+        assert_eq!(*rfp(&mut xram), 2);
+        assert!(
+            mac.received_frame().is_some(),
+            "the packet waits in the MAC"
+        );
+        assert_eq!(read(&mut toe, TSR, 1), [TSR_RPBRNE | TSR_RPBRF]);
+
+        // Software frees the skip record and resumes the receive path.
+        *rfp(&mut xram) = 4;
+        write(&mut toe, TL4CMR, &[TL4CMR_RPR]);
+        toe.transfer(&mut xram, &mut mac, true).expect("receive");
+        assert_eq!(mac.received_frame(), None);
+        assert_eq!(&xram[0x5800..0x5802], [0x00, 0x5B], "packet at RSPP");
+        assert_eq!(*rfp(&mut xram), 1);
+    }
+
+    #[test]
+    fn a_packet_larger_than_the_pages_left_fills_a_small_ring() {
+        // An 8-page ring, empty, with RTPR five pages before its end, and a
+        // packet of six pages: it fits only at the ring's start, once the skip
+        // record is freed.
+        let (mut toe, mut xram, mut mac) = setup();
+        put(&mut xram, BDP_REPP, 0x5F);
+        put(&mut xram, 0x06, 0x5B);
+        put(&mut xram, BDP_RTPR, 0x5B);
+        *rfp(&mut xram) = 8;
+        let frame = udp_frame(&[0x5A; 1472]);
+        assert_eq!((RECORD_HEADER + frame.len()).div_ceil(PAGE), 6);
+        assert_eq!(mac.receive(&frame, true), Delivery::Accepted);
+        toe.transfer(&mut xram, &mut mac, true).expect("receive");
+        assert_eq!(
+            &xram[0x5B00..0x5B04],
+            [0x00, 0x58, 0x00, 0x00],
+            "skip record"
+        );
+        assert_eq!(*rfp(&mut xram), 3);
+        assert!(mac.received_frame().is_some(), "waits for the skip record");
+        *rfp(&mut xram) = 8;
+        write(&mut toe, TL4CMR, &[TL4CMR_RPR]);
+        toe.transfer(&mut xram, &mut mac, true).expect("receive");
+        assert_eq!(mac.received_frame(), None);
+        assert_eq!(&xram[0x5800..0x5802], [0x00, 0x5E], "packet at RSPP");
+        assert_eq!(*rfp(&mut xram), 2);
+    }
+
+    #[test]
+    fn a_full_ring_waits_before_any_ring_end_behavior() {
+        for ring_end in [RingEnd::Skip, RingEnd::Drop, RingEnd::Halt, RingEnd::Fault] {
+            let (mut toe, mut xram, mut mac) = near_ring_end(ring_end);
+            *rfp(&mut xram) = 2;
+            toe.transfer(&mut xram, &mut mac, true)
+                .unwrap_or_else(|fault| panic!("{ring_end:?}: {fault}"));
+            assert!(mac.received_frame().is_some(), "{ring_end:?}: waits");
+            assert_eq!(get(&xram, BDP_RTPR), 0x6E, "{ring_end:?}");
+            assert_eq!(read(&mut toe, TSR, 1), [TSR_RPBRF], "{ring_end:?}");
+        }
     }
 
     #[test]
@@ -1064,6 +1264,32 @@ mod tests {
         let record = usize::from(RX.0) * PAGE;
         assert_eq!(xram[record + 4], NON_IP);
         assert_eq!(&xram[record + 6..record + 66], &arp[..]);
+    }
+
+    #[test]
+    fn pppoe_frames_pass_as_non_ip_except_ipv4_sessions() {
+        /// A broadcast PPPoE frame with `ethertype` whose PPP protocol is `protocol`.
+        fn pppoe(ethertype: [u8; 2], protocol: [u8; 2]) -> Vec<u8> {
+            let mut frame = vec![0xFF; 6];
+            frame.extend_from_slice(&[2, 0, 0, 0, 0, 1]);
+            frame.extend_from_slice(&ethertype);
+            frame.extend_from_slice(&[0x11, 0x00, 0x00, 0x01, 0x00, 0x02]);
+            frame.extend_from_slice(&protocol);
+            frame.resize(60, 0);
+            frame
+        }
+        let discovery = pppoe([0x88, 0x63], [0x01, 0x01]);
+        let lcp = pppoe(ETHERTYPE_PPPOE_SESSION, [0xC0, 0x21]);
+        for (index, frame) in [discovery, lcp].iter().enumerate() {
+            let (mut toe, mut xram, mut mac) = setup();
+            mac.receive(frame, true);
+            toe.transfer(&mut xram, &mut mac, true).expect("receive");
+            let record = usize::from(RX.0) * PAGE;
+            assert_eq!(xram[record + 4], NON_IP, "frame {index}");
+        }
+        let (mut toe, mut xram, mut mac) = setup();
+        mac.receive(&pppoe(ETHERTYPE_PPPOE_SESSION, PPP_IPV4), true);
+        assert!(toe.transfer(&mut xram, &mut mac, true).is_err());
     }
 
     #[test]

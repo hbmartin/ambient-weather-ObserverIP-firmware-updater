@@ -143,7 +143,6 @@ pub struct Mac {
     link_changed: bool,
     /// Clocks since the last link sample.
     link_clocks: u64,
-    phy_reset: bool,
 }
 
 impl Default for Mac {
@@ -170,7 +169,6 @@ impl Mac {
             sampled_link: false,
             link_changed: false,
             link_clocks: 0,
-            phy_reset: false,
         }
     }
 
@@ -231,10 +229,6 @@ impl Mac {
                         self.received_pages = 0;
                         Ok(())
                     }
-                    PCR if self.file[start] & PCR_IPRL == 0 => {
-                        self.phy_reset = true;
-                        Ok(())
-                    }
                     _ => Ok(()),
                 }
             }
@@ -260,11 +254,6 @@ impl Mac {
     #[must_use]
     pub fn phy_running(&self) -> bool {
         self.register(PCR) & PCR_IPRL != 0
-    }
-
-    /// Reports whether software put the embedded PHY into reset since the last call.
-    pub fn take_phy_reset(&mut self) -> bool {
-        std::mem::take(&mut self.phy_reset)
     }
 
     /// Whether frames pass between the MAC and the wire: the embedded PHY is
@@ -359,14 +348,26 @@ impl Mac {
 
     /// Sends a frame from the TOE to the wire, padding it to the minimum length.
     /// Without a link the frame is lost.
-    pub fn transmit(&mut self, mut frame: Vec<u8>, phy_link: bool) {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Fault::Unmodeled`] while RCR.SO stops the MAC (p.197): the
+    /// datasheet does not say what becomes of a frame the TOE hands a stopped MAC.
+    pub fn transmit(&mut self, mut frame: Vec<u8>, phy_link: bool) -> Result<(), Fault> {
+        if self.register(RCR) & RCR_SO == 0 {
+            return Err(Fault::Unmodeled {
+                what: "transmit while RCR.SO stops the Ethernet MAC",
+                address: u32::from(RCR),
+            });
+        }
         if !self.carrier(phy_link) {
-            return;
+            return Ok(());
         }
         if frame.len() < MIN_FRAME {
             frame.resize(MIN_FRAME, 0);
         }
         self.transmitted.push(frame);
+        Ok(())
     }
 
     /// Removes and returns the frames sent to the wire since the last call.
@@ -553,7 +554,7 @@ mod tests {
         assert!(!mac.interrupt_pending(), "reading WPLS clears PPLSCR");
         assert_eq!(read(&mut mac, WPLS, 1), [WPLS_PPLSR]);
         write(&mut mac, PCR, &[PCR_PSEL]);
-        assert!(mac.take_phy_reset());
+        assert!(!mac.phy_running());
         mac.tick(period, clock, true);
         assert_eq!(
             read(&mut mac, WPLS, 1),
@@ -564,12 +565,22 @@ mod tests {
 
     #[test]
     fn transmitted_frames_are_padded() {
-        let mut mac = Mac::new();
-        mac.transmit(vec![0xFF; 42], true);
-        mac.transmit(vec![0xFF; 42], false);
+        let mut mac = receiving([0x02, 0, 0, 0, 0, 1]);
+        mac.transmit(vec![0xFF; 42], true).expect("started");
+        mac.transmit(vec![0xFF; 42], false).expect("started");
         let sent = mac.take_transmitted();
         assert_eq!(sent.len(), 1, "no carrier, no frame");
         assert_eq!(sent[0].len(), MIN_FRAME);
+    }
+
+    #[test]
+    fn a_stopped_mac_does_not_transmit() {
+        let mut mac = Mac::new();
+        assert!(
+            mac.transmit(vec![0xFF; 60], true).is_err(),
+            "RCR.SO resets to 0"
+        );
+        assert!(mac.take_transmitted().is_empty());
     }
 
     #[test]

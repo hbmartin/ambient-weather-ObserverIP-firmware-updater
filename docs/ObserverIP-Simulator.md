@@ -123,11 +123,11 @@ The shim's version of `0x003F00` runs from program SRAM with interrupts off. It 
 | UART0/1 | §4.12 | Modes 0–3 timing; UART0 goes to stdout |
 | Watchdog | §4.9 | Intervals, WDIF interrupt, reset 512 clocks later, timed access |
 | Resets | §4.2, Figures 50 and 52, Table 9, §4.9.3 | Every reset restores the modeled core-related registers, including the interrupt controls, P0–P3, Timers 0–2 and UART0/1. WDCON follows the watchdog exceptions described below. SW_RST and SW_RBT also reset CSREPR, the millisecond timer and the other startup peripheral stubs. SW_RBT takes effect one instruction after the write. |
-| Ethernet PHY | §4.16 | EPCR/EPDR register access and auto-negotiation to 100 Mb/s full duplex while powered; PCR.IPRL holds it in reset |
-| Ethernet MAC | §4.15 | MCIR/MDR registers, address filter (MACAR, broadcast, multicast hash, promiscuous), 8 KB receive buffer with pause or drop when full, padding to 60 bytes, link sampling every 200 ms into WPLS and INT4. MACAR's most significant byte is the first octet on the wire. |
-| TCP/IP offload engine | §4.14 | TCIR/TDR registers, ARP cache SRAM, transparent-mode RPBR and TPBR rings through the BDP, IPv4/TCP/UDP/ICMP/IGMP checksum checking (TCSR, TL4CR.DPCE) and insertion (TL4CR.EHCI), TSR/TIER interrupts, RPR and SP |
+| Ethernet PHY | §4.16 | EPCR/EPDR register access and auto-negotiation to 100 Mb/s full duplex while powered. While PCR.IPRL holds it in reset it has no link; releasing it restores its reset values and negotiates again |
+| Ethernet MAC | §4.15 | MCIR/MDR registers, address filter (MACAR, broadcast, multicast hash, promiscuous), 8 KB receive buffer with pause or drop when full, transmission while RCR.SO is set, padding to 60 bytes, link sampling every 200 ms into WPLS and INT4. MACAR's most significant byte is the first octet on the wire. |
+| TCP/IP offload engine | §4.14 | TCIR/TDR registers, ARP cache SRAM, transparent-mode RPBR and TPBR rings through the BDP, IPv4/TCP/UDP/ICMP/IGMP checksum checking (TCSR, TL4CR.DPCE) and insertion (TL4CR.EHCI), with UDP checksums over the UDP length (RFC 768), TSR/TIER interrupts, RPR and SP. PPPoE frames other than IPv4 sessions pass as Non-IP packets (Figure 110) |
 | DMA arbitration | §4.6.2 | TOE and software DMA requests raise INT2 and DBAR.BUS_REQ; the transfers run when software sets BUS_GR |
-| Software DMA | §4.7.3 | SDSSAR/SDTSAR/SDBCR/SDCSR, ring-aware source (SAIR) and target (TAIT), SDSTSR.SDC and INT5 |
+| Software DMA | §4.7.3 | SDSSAR/SDTSAR/SDBCR/SDCSR, ring-aware source (SAIR) and target (TAIT), SDSTSR.SDC and INT5. GO, FS, SAIR and TAIT accept only 1s, and DMAERR ignores writes (p.114) |
 | Peripheral interrupts | §4.5, p.124 | PISS1R (ETH_INT, TOE_INT) and PISS2R behind INT4 |
 
 ASIX §4.9 describes a watchdog reset of the CPU core. Figure 50 shows software resets driving `system_rst_n`. The simulator uses the modeled registers that Table 9 classifies as core-related to define its watchdog reset boundary. Figure 52 draws a narrower processor block with peripherals on the SFR bus, so the exact reset behavior of those registers on hardware remains unverified.
@@ -184,11 +184,11 @@ MACAR holds the address with its first octet in NODE_ADDR 5, the most significan
 
 ### The receive ring end
 
-The image clears TL4CR.ERCB, so every received packet must be stored contiguously in the receive ring (§4.14). The datasheet does not say what the TOE does with a packet that does not fit between RTPR and the ring's last page. `--receive-ring-end` selects a behavior:
+The image clears TL4CR.ERCB, so every received packet must be stored contiguously in the receive ring (§4.14). The datasheet does not say what the TOE does with a packet that does not fit between RTPR and the ring's last page. `--receive-ring-end` selects a behavior. A packet that needs more pages than are free waits for room first (TSR.RPBRF), whatever the setting.
 
 | Value | Behavior |
 | --- | --- |
-| `skip` (default) | Write a zero-length record from RTPR to the ring's end whose next-packet pointer is the ring's start, then store the packet at the start. The image frees zero-length records without handing them on (`0x0355CD`). |
+| `skip` (default) | Write a zero-length record from RTPR to the ring's end whose next-packet pointer is the ring's start, then store the packet at the start. The image frees zero-length records without handing them on (`0x0355CD`). If the pages left after the record cannot hold the packet, the record goes out alone and the packet waits, as it does for a full ring. |
 | `fault` | Stop the run. |
 | `drop` | Drop the packet and leave RTPR where it is. |
 | `halt` | Stop receiving as if the ring were full (TSR.RPBRF) until software sets TL4CMR.RPR. |
@@ -199,10 +199,12 @@ A real module answered every request whatever its size (see [Comparing with a re
 
 These cases stop with a fault, because the datasheet does not say what the hardware does or because the image never uses them:
 
-- TOE non-transparent mode, VLAN tags, SNAP and PPPoE.
+- TOE non-transparent mode, VLAN tags, SNAP, PPPoE transmit, and received IPv4 in a PPPoE session.
+- A UDP length field shorter than the UDP header or longer than the IPv4 payload.
+- A transmit while RCR.SO stops the MAC, and an MII access to the embedded PHY while PCR.IPRL holds it in reset.
 - With `--receive-ring-end fault`, a received packet that does not fit before the end of the receive ring while TL4CR.ERCB is clear (`receive packet past REPP with TL4CR.ERCB clear`).
 - The MAC's packet buffer debug access (RTSCR, RTSDR).
-- Software DMA requests that end in DMAERR: a count of 0, equal or overlapping blocks, or a ring-aware address outside its ring.
+- Software DMA requests that end in DMAERR: a count of 0, equal or overlapping blocks, or a ring-aware address outside its ring. For a ring-aware transfer, the overlap check uses the bytes the transfer reads and writes after wrapping.
 
 ### Load
 

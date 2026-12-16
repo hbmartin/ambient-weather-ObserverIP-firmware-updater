@@ -97,6 +97,15 @@ How the **Firmware image** responds to a **Watchdog reset**: it sees that the wa
 The AX11015 block between the Ethernet MAC and the **CPU core** that moves network packets through memory and checks and fills in their checksums.
 _Avoid_: Network stack, NIC
 
+**Receive ring**
+
+The pages of memory where the **TCP/IP offload engine** stores received packets, in order, for the **Firmware image** to take. After the last page it starts again at the first.
+_Avoid_: Receive buffer (the Ethernet MAC's own buffer)
+
+**Skip record**
+
+An empty entry that the **Simulator**'s **TCP/IP offload engine** writes at the end of the **Receive ring** when the next packet does not fit before the end, so that the packet starts on the first page. The datasheet does not say what the hardware does there; a real module's behavior is consistent with it.
+
 **Virtual LAN**
 
 The simulated Ethernet network that joins a **Simulator**'s module to programs on the host computer. Its only other member is the **Virtual router**, and it has no route to the internet.

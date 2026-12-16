@@ -529,6 +529,7 @@ impl Board {
         self.toe.set_ring_end(self.ring_end);
         self.mac = Mac::new();
         self.mac.set_address(self.mac_address);
+        self.phy.hold_in_reset(!self.mac.phy_running());
         self.bus_request = false;
         self.bus_granted = false;
         self.csrepr = 0;
@@ -748,10 +749,8 @@ impl Bus for Board {
                 if let Err(fault) = self.mac.write_command(value) {
                     self.record(fault);
                 }
-                if self.mac.take_phy_reset() {
-                    // PCR.IPRL holds the embedded PHY in reset (p.211).
-                    self.phy = Phy::new();
-                }
+                // PCR.IPRL holds the embedded PHY in reset (p.211).
+                self.phy.hold_in_reset(!self.mac.phy_running());
             }
             mac::MDR => self.mac.write_data(value),
             P0 | P1 | sfr::P2 | P3 | I2CCIR | I2CDR => {
@@ -1114,6 +1113,11 @@ mod tests {
             board.sfr_write(mac::MDR, pcr, SfrWrite::Normal);
             board.sfr_write(mac::MCIR, PCR, SfrWrite::Normal);
             assert_eq!(board.receive_frame(&broadcast), delivery, "PCR {pcr:#04x}");
+            assert_eq!(
+                board.phy().link_up(),
+                delivery == Delivery::Accepted,
+                "PCR {pcr:#04x}: the link follows IPRL"
+            );
         }
         assert_eq!(board.take_fault(), None);
     }

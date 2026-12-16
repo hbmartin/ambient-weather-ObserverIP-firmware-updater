@@ -107,6 +107,8 @@ pub struct Phy {
     bmcr: u16,
     anar: u16,
     negotiated: bool,
+    /// PCR.IPRL holds the PHY in reset.
+    held: bool,
 }
 
 impl Default for Phy {
@@ -125,9 +127,24 @@ impl Phy {
             bmcr: BMCR_DEFAULT,
             anar: ANAR_DEFAULT,
             negotiated: false,
+            held: false,
         };
         phy.negotiate();
         phy
+    }
+
+    /// Follows PCR.IPRL (p.211). While `held`, the PHY has no link and an MII
+    /// access to it stops the run, because the datasheet does not say what one
+    /// returns. Releasing it starts from the reset state and negotiates again.
+    pub fn hold_in_reset(&mut self, held: bool) {
+        if held || self.held {
+            *self = Self {
+                command: self.command,
+                data: self.data,
+                held,
+                ..Self::new()
+            };
+        }
     }
 
     /// Reads the next byte of EPCR.
@@ -165,6 +182,12 @@ impl Phy {
         let [_, high] = command.to_le_bytes();
         let phy_id = high & 0x1F;
         let register = u8::try_from(command & EPCR_REG_ADDR).expect("masked to 5 bits");
+        if self.held && phy_id == EMBEDDED_PHY_ID {
+            return Err(Fault::Unmodeled {
+                what: "MII access while PCR.IPRL holds the embedded PHY in reset",
+                address: u32::from(register),
+            });
+        }
         let result = if command & EPCR_READ == 0 {
             self.mii_write(phy_id, register, self.data.value)
         } else {
@@ -178,7 +201,9 @@ impl Phy {
     /// Whether the PHY reports a link to the virtual switch.
     #[must_use]
     pub fn link_up(&self) -> bool {
-        self.bmcr & BMCR_POWER_DOWN == 0 && (self.negotiated || self.bmcr & BMCR_AN_ENABLE == 0)
+        !self.held
+            && self.bmcr & BMCR_POWER_DOWN == 0
+            && (self.negotiated || self.bmcr & BMCR_AN_ENABLE == 0)
     }
 
     fn negotiate(&mut self) {
@@ -315,6 +340,25 @@ mod tests {
         phy.write_command(BMCR).expect("first byte");
         phy.write_command(ABORT).expect("abort");
         assert_eq!(read(&mut phy, EMBEDDED_PHY_ID, PHYIDR1), 0x003B);
+    }
+
+    #[test]
+    fn a_phy_held_in_reset_has_no_link_and_answers_no_access() {
+        let mut phy = Phy::new();
+        write(&mut phy, BMCR, BMCR_POWER_DOWN);
+        phy.hold_in_reset(true);
+        assert!(!phy.link_up());
+        assert!(access(&mut phy, true, EMBEDDED_PHY_ID, BMSR).is_err());
+        assert_eq!(read(&mut phy, 0x01, BMSR), 0xFFFF, "other PHYs as before");
+        phy.hold_in_reset(true);
+        assert!(!phy.link_up(), "still held");
+        phy.hold_in_reset(false);
+        assert!(phy.link_up(), "released: reset values, negotiated again");
+        assert_eq!(read(&mut phy, EMBEDDED_PHY_ID, BMCR), BMCR_DEFAULT);
+        phy.hold_in_reset(false);
+        write(&mut phy, BMCR, BMCR_POWER_DOWN);
+        phy.hold_in_reset(false);
+        assert!(!phy.link_up(), "running PHYs keep their state");
     }
 
     #[test]
