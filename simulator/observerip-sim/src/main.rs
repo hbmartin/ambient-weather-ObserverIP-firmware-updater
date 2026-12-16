@@ -6,11 +6,14 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use observerip_sim::board::{Board, PROGRAM_SRAM_SIZE, SystemClock};
 use observerip_sim::boot::BootRegion;
@@ -18,6 +21,7 @@ use observerip_sim::cpu::{AddressMode, Interrupt, Registers, Step};
 use observerip_sim::disasm;
 use observerip_sim::image::{ENTRY_ADDRESS, FLASH_SIZE, FirmwareImage};
 use observerip_sim::machine::{Machine, StepError};
+use observerip_sim::net::{DEFAULT_LEASE, VirtualLan};
 
 const USAGE: &str = "\
 Usage:
@@ -27,6 +31,7 @@ Usage:
   observerip-sim run [<firmware.bin>] [--flash-state PATH] [--boot-image PATH]
                      [--max-instructions N] [--clock-mhz 25|50|100]
                      [--break ADDR]... [--trace N]
+                     [--forward [HOST:]PORT:MODULE_PORT]...
 
 `run` prints the firmware's UART0 console on stdout and diagnostics on stderr.
 Flash starts as the boot region (the built-in shim, or --boot-image) followed
@@ -34,10 +39,21 @@ by the firmware image. --flash-state keeps flash in PATH across runs: when PATH
 exists the run boots from it instead, and the firmware image is left out.
 --max-instructions limits retired instructions. --break stops before ADDR.
 --trace prints the last N instructions or interrupt entries with registers.
+--forward attaches the module to a virtual LAN, whose router leases it
+192.168.0.100 over DHCP, and forwards TCP connections to HOST:PORT (HOST
+defaults to 127.0.0.1) to MODULE_PORT on the module. With --forward the run
+keeps to real time and has no instruction limit unless --max-instructions sets
+one: stop it with Ctrl-C.
 
 `upgrade-shim` writes a new flash state with the FARM reset fix for the old built-in shim.";
 
 const DEFAULT_MAX_INSTRUCTIONS: u64 = 100_000_000;
+
+/// Simulated time between virtual LAN polls.
+const LAN_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+/// How far simulated time may run ahead of real time before the run waits.
+const PACING_SLACK: Duration = Duration::from_millis(5);
 
 /// The SYSCK_SEL setting `docs/DEVICE.md` reports for the ObserverIP's SoC.
 const DEFAULT_CLOCK: SystemClock = SystemClock::Mhz100;
@@ -139,10 +155,50 @@ struct RunOptions {
     firmware: Option<PathBuf>,
     boot_image: Option<PathBuf>,
     flash_state: Option<PathBuf>,
-    max_instructions: u64,
+    max_instructions: Option<u64>,
     clock: SystemClock,
     breakpoints: Vec<u32>,
     trace_len: usize,
+    forwards: Vec<PortForward>,
+}
+
+/// A `--forward` option: a host address and the module port it leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PortForward {
+    host: SocketAddr,
+    module_port: u16,
+}
+
+impl PortForward {
+    /// Parses `[HOST:]PORT:MODULE_PORT`, where HOST is an IP address, in
+    /// brackets for IPv6.
+    fn parse(text: &OsString) -> Result<Self, Box<dyn Error>> {
+        let text = text.to_str().ok_or("--forward takes ASCII")?;
+        let invalid = || format!("--forward {text}: expected [HOST:]PORT:MODULE_PORT");
+        let (rest, module_port) = text.rsplit_once(':').ok_or_else(invalid)?;
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((host, port)) if !port.contains(']') => (host, port),
+            _ => ("", rest),
+        };
+        let ip = if host.is_empty() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            host.strip_prefix('[')
+                .and_then(|inner| inner.strip_suffix(']'))
+                .unwrap_or(host)
+                .parse()
+                .map_err(|error| format!("--forward {text}: {error}"))?
+        };
+        let port: u16 = port.parse().map_err(|_| invalid())?;
+        let module_port: u16 = module_port.parse().map_err(|_| invalid())?;
+        if module_port == 0 {
+            return Err(format!("--forward {text}: the module port cannot be 0").into());
+        }
+        Ok(Self {
+            host: SocketAddr::new(ip, port),
+            module_port,
+        })
+    }
 }
 
 impl RunOptions {
@@ -151,16 +207,20 @@ impl RunOptions {
             firmware: None,
             boot_image: None,
             flash_state: None,
-            max_instructions: DEFAULT_MAX_INSTRUCTIONS,
+            max_instructions: None,
             clock: DEFAULT_CLOCK,
             breakpoints: Vec::new(),
             trace_len: 0,
+            forwards: Vec::new(),
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(USAGE);
             match arg.to_str() {
-                Some("--max-instructions") => options.max_instructions = parse_number(value()?)?,
+                Some("--max-instructions") => {
+                    options.max_instructions = Some(parse_number(value()?)?);
+                }
+                Some("--forward") => options.forwards.push(PortForward::parse(value()?)?),
                 Some("--break") => options
                     .breakpoints
                     .push(u32::try_from(parse_number(value()?)?)?),
@@ -185,6 +245,17 @@ impl RunOptions {
             }
         }
         Ok(options)
+    }
+
+    /// The retired-instruction limit: none when forwarding ports, so the module
+    /// keeps serving, unless one was given.
+    fn instruction_limit(&self) -> u64 {
+        self.max_instructions
+            .unwrap_or(if self.forwards.is_empty() {
+                DEFAULT_MAX_INSTRUCTIONS
+            } else {
+                u64::MAX
+            })
     }
 
     /// The flash contents to boot: the saved flash state if it exists, else the
@@ -322,15 +393,74 @@ impl TraceEvent {
     }
 }
 
+/// The virtual LAN of a run with `--forward`, and the real time it keeps to.
+struct Network {
+    lan: VirtualLan,
+    started: Instant,
+    clock_hz: u128,
+    next_poll: u64,
+    poll_clocks: u64,
+}
+
+impl Network {
+    fn open(options: &RunOptions) -> Result<Option<Self>, Box<dyn Error>> {
+        if options.forwards.is_empty() {
+            return Ok(None);
+        }
+        let mut lan = VirtualLan::new(DEFAULT_LEASE);
+        for forward in &options.forwards {
+            let listener = TcpListener::bind(forward.host)
+                .map_err(|error| format!("listening on {}: {error}", forward.host))?;
+            let address = listener.local_addr()?;
+            lan.forward(listener, forward.module_port)?;
+            eprintln!(
+                "observerip-sim: forwarding {address} to module port {}",
+                forward.module_port
+            );
+        }
+        let clock_hz = u128::from(options.clock.hz());
+        let poll_clocks = clock_hz * LAN_POLL_INTERVAL.as_nanos() / 1_000_000_000;
+        Ok(Some(Self {
+            lan,
+            started: Instant::now(),
+            clock_hz,
+            next_poll: 0,
+            poll_clocks: u64::try_from(poll_clocks)?,
+        }))
+    }
+
+    /// Polls the LAN once per interval of simulated time, then waits while the
+    /// simulation runs ahead of real time.
+    fn service(&mut self, machine: &mut Machine) {
+        let clocks = machine.cpu().clocks();
+        if clocks < self.next_poll {
+            return;
+        }
+        self.next_poll = clocks.saturating_add(self.poll_clocks);
+        let nanos = u128::from(clocks) * 1_000_000_000 / self.clock_hz;
+        let simulated = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
+        self.lan.poll(simulated, machine.board_mut());
+        for event in self.lan.take_events() {
+            eprintln!("observerip-sim: {event}");
+        }
+        let elapsed = self.started.elapsed();
+        if simulated > elapsed + PACING_SLACK {
+            thread::sleep(simulated - elapsed);
+        }
+    }
+}
+
 fn simulate(args: &[OsString]) -> CliResult {
     let options = RunOptions::parse(args)?;
+    let max_instructions = options.instruction_limit();
     let mut machine = Machine::new(Board::new(options.initial_flash()?, options.clock));
+    let mut network = Network::open(&options)?;
     let mut stdout = io::stdout().lock();
     let mut trace = VecDeque::new();
     trace.try_reserve(options.trace_len)?;
     let mut next_flush = 1;
     let outcome = loop {
-        if machine.cpu().instructions() >= options.max_instructions {
+        if machine.cpu().instructions() >= max_instructions {
             break Ok(());
         }
         let pc = machine.cpu().pc();
@@ -373,6 +503,9 @@ fn simulate(args: &[OsString]) -> CliResult {
         }
         if let Err(error) = result {
             break Err(error);
+        }
+        if let Some(network) = &mut network {
+            network.service(&mut machine);
         }
 
         let retired = machine.cpu().instructions();
@@ -420,7 +553,31 @@ mod scratch;
 mod tests {
     use super::*;
     use std::sync::Barrier;
-    use std::thread;
+
+    #[test]
+    fn forward_options_name_a_host_address_and_a_module_port() {
+        let parse = |text: &str| PortForward::parse(&OsString::from(text));
+        let forward = |host: &str, module_port| PortForward {
+            host: host.parse().expect("address"),
+            module_port,
+        };
+        assert_eq!(parse("8080:80").ok(), Some(forward("127.0.0.1:8080", 80)));
+        assert_eq!(
+            parse("0.0.0.0:8080:80").ok(),
+            Some(forward("0.0.0.0:8080", 80))
+        );
+        assert_eq!(parse("[::1]:0:80").ok(), Some(forward("[::1]:0", 80)));
+        for invalid in [
+            "80",
+            "8080:",
+            "8080:0",
+            "host:8080:80",
+            "8080:80:80:80",
+            ":80",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn unsuccessful_publish_cleans_only_its_staging_file() {

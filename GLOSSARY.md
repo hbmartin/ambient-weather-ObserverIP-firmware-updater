@@ -87,3 +87,23 @@ A reset requested by the **Firmware image** that restarts the **CPU core** and r
 **Software reboot**
 
 A reset requested by the **Firmware image** that restarts the **CPU core**, resets system logic, and reruns the boot loader's program mirroring.
+
+**TCP/IP offload engine**
+
+The AX11015 block between the Ethernet MAC and the **CPU core** that moves network packets through memory and checks and fills in their checksums.
+_Avoid_: Network stack, NIC
+
+**Virtual LAN**
+
+The simulated Ethernet network that joins a **Simulator**'s module to programs on the host computer. Its only other member is the **Virtual router**, and it has no route to the internet.
+_Avoid_: Virtual network, bridge, tap
+
+**Virtual router**
+
+The member of the **Virtual LAN** that leases the simulated module its address and relays **Port forward** connections to it.
+_Avoid_: Gateway, host stack
+
+**Port forward**
+
+A host address whose connections the **Virtual router** relays to one port on the simulated module.
+_Avoid_: Tunnel, proxy

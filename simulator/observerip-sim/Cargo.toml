@@ -14,3 +14,14 @@ name = "observerip-sim"
 path = "src/main.rs"
 
 [dependencies]
+smoltcp = { version = "0.14.0", default-features = false, features = [
+    "std",
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-dhcpv4",
+    "socket-tcp",
+] }
+
+[dev-dependencies]
+# The LAN tests check the DHCP server against smoltcp's own client.
+smoltcp = { version = "0.14.0", default-features = false, features = ["socket-dhcpv4"] }

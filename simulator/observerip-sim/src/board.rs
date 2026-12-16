@@ -9,6 +9,17 @@
 //! Nothing outside those ranges is modeled. An access there records a [`Fault`] that
 //! the [`Machine`](crate::machine::Machine) reports as a stop, rather than inventing a
 //! value for hardware the ObserverIP board may not have.
+//!
+//! The Ethernet MAC, the TCP/IP offload engine and software DMA move data through
+//! xDATA by DMA (§4.6.2, §4.7). A requester raises INT2 and DBAR.BUS_REQ; when
+//! software sets DBAR.BUS_GR, the board runs every pending transfer, then clears
+//! both bits. Requests are latched once per step, after the instruction, so a frame
+//! that reaches the MAC after the grant raises a new INT2 instead of holding
+//! BUS_REQ while the service routine polls it.
+//!
+//! EIF's INT2F and INT4F clear when the CPU vectors (p.123), so the board sets them
+//! on the rising edge of their request lines: the DMA request, and the OR of the
+//! peripheral interrupts that PISS1R summarizes.
 
 use std::fmt;
 
@@ -16,8 +27,10 @@ use crate::cpu::{Bus, Interrupt, InterruptSet, SfrRead, SfrWrite, sfr};
 use crate::flash::Flash;
 use crate::image::ERASED;
 use crate::periph::dma_timer::{self, DmaTimer};
+use crate::periph::mac::{self, Delivery, Mac};
 use crate::periph::phy::Phy;
 use crate::periph::timers::{BaudSource, Timers};
+use crate::periph::toe::{self, Toe};
 use crate::periph::uart::{Port, SerialPort};
 use crate::periph::watchdog::{self, Watchdog};
 
@@ -48,19 +61,21 @@ const P3: u8 = 0xB0;
 /// The GPIO port latches.
 const PORTS: [u8; 4] = [P0, P1, sfr::P2, P3];
 /// Reset value of the P0–P3 latches, which releases the open-drain outputs
-/// (datasheet p.165). The other startup latches reset to 0x00: DBAR (p.102),
-/// TCIR and TDR (p.169), MCIR and MDR (p.195), I2CCIR and I2CDR (p.231).
+/// (datasheet p.165). The I2C command and data latches reset to 0x00 (p.231).
 const PORT_RESET: u8 = 0xFF;
 const I2CCIR: u8 = 0x96;
 const I2CDR: u8 = 0x97;
-const TCIR: u8 = 0xAE;
-const TDR: u8 = 0xAF;
-const MCIR: u8 = 0xB6;
-const MDR: u8 = 0xB7;
 
-// The boot shim can grant the bus. Without DMA, BUS_REQ stays clear (§4.6.2).
+/// DMA bus arbitration register (§4.6.2).
 const DBAR: u8 = 0x9A;
+const DBAR_BUS_REQ: u8 = 0x01;
 const DBAR_BUS_GR: u8 = 0x80;
+
+/// Peripheral interrupt status summary registers behind INT4 (p.124).
+const PISS1R: u8 = 0x9E;
+const PISS2R: u8 = 0x9F;
+const PISS1R_ETH_INT: u8 = 1 << 2;
+const PISS1R_TOE_INT: u8 = 1 << 3;
 
 const PCON_PMM: u8 = 0x01;
 const PCON_STOP: u8 = 0x02;
@@ -80,6 +95,8 @@ const EIF_FLAGS: [(Interrupt, u8); 5] = [
     (Interrupt::Int5, 1 << 3),
     (Interrupt::Int6, 1 << 4),
 ];
+const EIF_INT2F: u8 = 1 << 0;
+const EIF_INT4F: u8 = 1 << 2;
 const EIF_INT5F: u8 = 1 << 3;
 /// INT5F and INT6F are the EIF bits software can write; hardware clears the
 /// others when the CPU vectors.
@@ -95,8 +112,8 @@ const TCON_IE1: u8 = 1 << 3;
 /// watchdog reset boundary. That includes the interrupt controls, WDCON (with
 /// the exceptions in §4.9.3), P0–P3, Timers 0–2 and UART0/1. Figure 50 shows
 /// software reset and reboot driving `system_rst_n`. The simulator also resets
-/// CSREPR, the DMA and millisecond timer block, and the startup peripheral stubs
-/// on those resets.
+/// CSREPR, the DMA and millisecond timer block, the DMA bus grant, the TOE, the
+/// Ethernet MAC and the startup peripheral stubs on those resets.
 ///
 /// The CPU keeps internal RAM and the board keeps xDATA, flash and modeled PHY
 /// state. Reboot reloads the program SRAM mirror from flash. The image relies on
@@ -259,7 +276,16 @@ pub struct Board {
     uart0: SerialPort,
     uart1: SerialPort,
     phy: Phy,
+    mac: Mac,
+    toe: Toe,
     dma_timer: DmaTimer,
+    /// DBAR.BUS_REQ as latched at the end of the last step.
+    bus_request: bool,
+    /// DBAR.BUS_GR.
+    bus_granted: bool,
+    /// The INT2 and INT4 request lines as of the last step.
+    int2_line: bool,
+    int4_line: bool,
     watchdog: Watchdog,
     eif: u8,
     reset: Option<Reset>,
@@ -298,7 +324,13 @@ impl Board {
             uart0: SerialPort::new(Port::Uart0),
             uart1: SerialPort::new(Port::Uart1),
             phy: Phy::new(),
+            mac: Mac::new(),
+            toe: Toe::new(),
             dma_timer: DmaTimer::new(),
+            bus_request: false,
+            bus_granted: false,
+            int2_line: false,
+            int4_line: false,
             watchdog: Watchdog::new(),
             eif: 0,
             reset: None,
@@ -359,7 +391,8 @@ impl Board {
         &mut self.uart1
     }
 
-    /// Advances the timers and UARTs by `clocks` system clocks.
+    /// Advances the timers, UARTs, watchdog and MAC link monitor by `clocks`
+    /// system clocks, then latches DMA and INT4 requests.
     ///
     /// `ckcon` and `pcon` are the core's CKCON and PCON, which select timer
     /// dividers and UART baud doubling. Unsupported power modes record a fault.
@@ -391,6 +424,68 @@ impl Board {
         if self.watchdog.tick(clocks, ckcon) {
             self.reset.get_or_insert(Reset::Watchdog);
         }
+        let link = self.phy.link_up();
+        self.mac.tick(clocks, self.clock, link);
+        self.bus_request = self.dma_timer.dma_requested() || self.toe.dma_requested(&self.mac);
+        if self.bus_request && self.bus_granted {
+            self.run_dma();
+        }
+        let int2 = self.bus_request && !self.bus_granted;
+        if int2 && !self.int2_line {
+            self.eif |= EIF_INT2F;
+        }
+        self.int2_line = int2;
+        let int4 = self.peripheral_interrupts() != 0;
+        if int4 && !self.int4_line {
+            self.eif |= EIF_INT4F;
+        }
+        self.int4_line = int4;
+    }
+
+    /// PISS1R: the INT4 sources with a pending interrupt.
+    fn peripheral_interrupts(&self) -> u8 {
+        let mut pending = 0;
+        if self.mac.interrupt_pending() {
+            pending |= PISS1R_ETH_INT;
+        }
+        if self.toe.interrupt_pending() {
+            pending |= PISS1R_TOE_INT;
+        }
+        pending
+    }
+
+    /// Runs every pending DMA transfer under the bus grant, then ends the grant.
+    fn run_dma(&mut self) {
+        if self.dma_timer.dma_requested() {
+            match self.dma_timer.transfer(&mut self.xram, &self.toe) {
+                Ok(true) => self.eif |= EIF_INT5F,
+                Ok(false) => {}
+                Err(fault) => self.record(fault),
+            }
+        }
+        let link = self.phy.link_up();
+        if let Err(fault) = self.toe.transfer(&mut self.xram, &mut self.mac, link) {
+            self.record(fault);
+        }
+        self.bus_request = false;
+        self.bus_granted = false;
+    }
+
+    /// Offers the MAC a frame from the wire, without its CRC.
+    pub fn receive_frame(&mut self, frame: &[u8]) -> Delivery {
+        let link = self.phy.link_up();
+        self.mac.receive(frame, link)
+    }
+
+    /// Removes and returns the frames the MAC sent to the wire since the last call.
+    pub fn take_transmitted_frames(&mut self) -> Vec<Vec<u8>> {
+        self.mac.take_transmitted()
+    }
+
+    /// The station address in the MAC's MACAR register.
+    #[must_use]
+    pub fn mac_address(&self) -> [u8; 6] {
+        self.mac.address()
     }
 
     /// Removes and returns a reset that software or the watchdog requested, which
@@ -400,8 +495,8 @@ impl Board {
     }
 
     /// Resets the watchdog, Timers 0–2, UART0/1, EIF and the P0–P3 latches.
-    /// Software reset and reboot also reset CSREPR, the millisecond timer and
-    /// the other startup stubs.
+    /// Software reset and reboot also reset CSREPR, the DMA and millisecond timer
+    /// block, the bus grant, the TOE, the MAC and the other startup stubs.
     /// The board keeps xDATA, flash, modeled PHY state and the host-side UART
     /// queues across every reset. Reboot reloads program SRAM from flash.
     pub fn reset(&mut self, kind: Reset) {
@@ -410,6 +505,9 @@ impl Board {
         self.uart0.reset();
         self.uart1.reset();
         self.eif = 0;
+        // EIF restarts empty, so a request line still high raises it again.
+        self.int2_line = false;
+        self.int4_line = false;
         for port in PORTS {
             self.sfr[usize::from(port & 0x7F)] = PORT_RESET;
         }
@@ -418,6 +516,10 @@ impl Board {
         }
 
         self.dma_timer = DmaTimer::new();
+        self.toe = Toe::new();
+        self.mac = Mac::new();
+        self.bus_request = false;
+        self.bus_granted = false;
         self.csrepr = 0;
         self.sfr = Self::reset_sfr_latches();
         if kind == Reset::Reboot {
@@ -547,7 +649,22 @@ impl Bus for Board {
                 });
                 0
             }
-            P0 | P1 | sfr::P2 | P3 | DBAR | I2CDR | TDR | MDR => self.sfr_value(address),
+            toe::TDR => self.toe.read_data(),
+            mac::MDR => self.mac.read_data(),
+            DBAR => {
+                let mut dbar = 0;
+                if self.bus_granted {
+                    dbar |= DBAR_BUS_GR;
+                }
+                if self.bus_request {
+                    dbar |= DBAR_BUS_REQ;
+                }
+                dbar
+            }
+            PISS1R => self.peripheral_interrupts(),
+            // UART2, the only PISS2R source, is not modeled and never interrupts.
+            PISS2R => 0,
+            P0 | P1 | sfr::P2 | P3 | I2CDR => self.sfr_value(address),
             _ => {
                 self.record(Fault::Unmodeled {
                     what: "SFR read",
@@ -594,10 +711,32 @@ impl Bus for Board {
                 what: "write to clear-on-read SDSTSR",
                 address: u32::from(address),
             }),
-            P0 | P1 | sfr::P2 | P3 | I2CCIR | I2CDR | TCIR | TDR | MCIR | MDR => {
+            toe::TCIR => {
+                if let Err(fault) = self.toe.write_command(value) {
+                    self.record(fault);
+                }
+            }
+            toe::TDR => self.toe.write_data(value),
+            mac::MCIR => {
+                if let Err(fault) = self.mac.write_command(value) {
+                    self.record(fault);
+                }
+                if self.mac.take_phy_reset() {
+                    // PCR.IPRL holds the embedded PHY in reset (p.211).
+                    self.phy = Phy::new();
+                }
+            }
+            mac::MDR => self.mac.write_data(value),
+            P0 | P1 | sfr::P2 | P3 | I2CCIR | I2CDR => {
                 self.sfr[usize::from(address & 0x7F)] = value;
             }
-            DBAR => self.sfr[usize::from(DBAR & 0x7F)] = value & DBAR_BUS_GR,
+            DBAR if value & DBAR_BUS_GR != 0 => {
+                self.bus_granted = true;
+                if self.bus_request {
+                    self.run_dma();
+                }
+            }
+            DBAR => {}
             _ => self.record(Fault::Unmodeled {
                 what: "SFR write",
                 address: u32::from(address),
@@ -776,6 +915,7 @@ mod tests {
         const TEN_MS: u64 = 1_000_000;
         const ELAPSED_IN_NEXT_PERIOD: u64 = 350_000;
         const REMAINING: u64 = TEN_MS - ELAPSED_IN_NEXT_PERIOD;
+        const TL4DGR: u8 = 0x24;
 
         for kind in [Reset::Software, Reset::Reboot, Reset::Watchdog] {
             let mut board = board();
@@ -786,7 +926,8 @@ mod tests {
             board.sfr_write(SCON1, SCON_TI, SfrWrite::Normal);
             board.sfr_write(CSREPR, CSREPR_FARM, SfrWrite::Normal);
             board.sfr_write(DBAR, DBAR_BUS_GR, SfrWrite::Normal);
-            board.sfr_write(TDR, 0x42, SfrWrite::Normal);
+            board.sfr_write(toe::TDR, 0x42, SfrWrite::Normal);
+            board.sfr_write(toe::TCIR, TL4DGR, SfrWrite::Normal);
             for byte in MSTR_10_MS {
                 board.sfr_write(dma_timer::DDR, byte, SfrWrite::Normal);
             }
@@ -818,10 +959,11 @@ mod tests {
                 if system { 0 } else { DBAR_BUS_GR },
                 "{kind}: DBAR"
             );
+            board.sfr_write(toe::TCIR, TL4DGR, SfrWrite::Normal);
             assert_eq!(
-                board.sfr_read(TDR, SfrRead::Value),
+                board.sfr_read(toe::TDR, SfrRead::Value),
                 if system { 0 } else { 0x42 },
-                "{kind}: TDR"
+                "{kind}: TOE register"
             );
             assert_eq!(
                 mstr(&mut board),
@@ -849,13 +991,114 @@ mod tests {
         }
     }
 
+    /// Writes `bytes` to a DMA and millisecond timer register.
+    fn write_dma_register(board: &mut Board, index: u8, bytes: &[u8]) {
+        for &byte in bytes {
+            board.sfr_write(dma_timer::DDR, byte, SfrWrite::Normal);
+        }
+        board.sfr_write(dma_timer::DCIR, index, SfrWrite::Normal);
+    }
+
+    #[test]
+    fn dma_waits_for_the_bus_grant_that_int2_asks_for() {
+        const SDSSAR: u8 = 0x02;
+        const SDTSAR: u8 = 0x06;
+        const SDBCR: u8 = 0x0A;
+        const SDCSR: u8 = 0x00;
+        /// SDCSR.EI_SDC | SDCSR.GO.
+        const START_WITH_INTERRUPT: u8 = 0x81;
+        let mut board = board();
+        board.xram_mut()[0x1000..0x1004].copy_from_slice(b"page");
+        write_dma_register(&mut board, SDSSAR, &[0x00, 0x10, 0x00]);
+        write_dma_register(&mut board, SDTSAR, &[0x00, 0x20, 0x00]);
+        write_dma_register(&mut board, SDBCR, &[4, 0]);
+        write_dma_register(&mut board, SDCSR, &[START_WITH_INTERRUPT]);
+        board.tick(1, 0x07, 0);
+        assert_eq!(board.sfr_read(EIF, SfrRead::Value), EIF_INT2F);
+        assert_eq!(board.sfr_read(DBAR, SfrRead::Value), DBAR_BUS_REQ);
+        assert_eq!(&board.xram()[0x2000..0x2004], &[0; 4], "not granted yet");
+
+        board.interrupt_taken(Interrupt::Int2);
+        board.tick(1, 0x07, 0);
+        assert_eq!(
+            board.sfr_read(EIF, SfrRead::Value),
+            0,
+            "INT2 is edge-triggered: the held request does not raise it again"
+        );
+        board.sfr_write(DBAR, DBAR_BUS_GR, SfrWrite::Normal);
+        assert_eq!(&board.xram()[0x2000..0x2004], b"page");
+        assert_eq!(board.sfr_read(DBAR, SfrRead::Value), 0, "grant ends");
+        assert_eq!(board.sfr_read(EIF, SfrRead::Value), EIF_INT5F, "SDC");
+
+        // A grant with no request waits for the next one.
+        board.sfr_write(DBAR, DBAR_BUS_GR, SfrWrite::Normal);
+        assert_eq!(board.sfr_read(DBAR, SfrRead::Value), DBAR_BUS_GR);
+        write_dma_register(&mut board, SDTSAR, &[0x00, 0x30, 0x00]);
+        write_dma_register(&mut board, SDCSR, &[START_WITH_INTERRUPT]);
+        board.sfr_write(EIF, 0, SfrWrite::Normal);
+        board.tick(1, 0x07, 0);
+        assert_eq!(&board.xram()[0x3000..0x3004], b"page");
+        assert_eq!(board.sfr_read(EIF, SfrRead::Value) & EIF_INT2F, 0);
+        assert_eq!(board.take_fault(), None);
+    }
+
+    #[test]
+    fn link_changes_reach_int4_through_piss1r() {
+        const PLCIE: u8 = 0x26;
+        const WPLS: u8 = 0x28;
+        let mut board = board();
+        board.sfr_write(mac::MDR, 0x01, SfrWrite::Normal);
+        board.sfr_write(mac::MCIR, PLCIE, SfrWrite::Normal);
+        assert_eq!(board.sfr_read(PISS1R, SfrRead::Value), 0);
+        // The MAC samples the PHY's link every 200 ms (p.206).
+        board.tick(SystemClock::Mhz100.hz() / 5, 0x07, 0);
+        assert_eq!(board.sfr_read(PISS1R, SfrRead::Value), PISS1R_ETH_INT);
+        assert_eq!(board.sfr_read(PISS2R, SfrRead::Value), 0);
+        assert_eq!(board.sfr_read(EIF, SfrRead::Value) & EIF_INT4F, EIF_INT4F);
+        assert!(board.interrupt_requests().contains(Interrupt::Int4));
+
+        board.sfr_write(mac::MCIR, WPLS, SfrWrite::Normal);
+        assert_eq!(
+            board.sfr_read(mac::MDR, SfrRead::Value) & 0x03,
+            0x03,
+            "link up, and changed"
+        );
+        assert_eq!(board.sfr_read(PISS1R, SfrRead::Value), 0, "read clears it");
+        assert_eq!(board.take_fault(), None);
+    }
+
+    #[test]
+    fn pcr_holds_the_embedded_phy_in_reset() {
+        const RCR: u8 = 0x0A;
+        const MSMR: u8 = 0x20;
+        const PCR: u8 = 0x22;
+        /// RCR.SO | RCR.AC | RCR.AB, as the image starts the MAC.
+        const RCR_STARTED: u8 = 0xC8;
+        /// MSMR's reset value with RE set.
+        const MSMR_RECEIVING: u8 = 0xF4;
+        let broadcast = [0xFF; 60];
+        let mut board = board();
+        for (index, value) in [(RCR, RCR_STARTED), (MSMR, MSMR_RECEIVING)] {
+            board.sfr_write(mac::MDR, value, SfrWrite::Normal);
+            board.sfr_write(mac::MCIR, index, SfrWrite::Normal);
+        }
+        assert_eq!(board.receive_frame(&broadcast), Delivery::Accepted);
+        for (pcr, delivery) in [(0x03, Delivery::Dropped), (0x07, Delivery::Accepted)] {
+            board.sfr_write(mac::MDR, pcr, SfrWrite::Normal);
+            board.sfr_write(mac::MCIR, PCR, SfrWrite::Normal);
+            assert_eq!(board.receive_frame(&broadcast), delivery, "PCR {pcr:#04x}");
+        }
+        assert_eq!(board.take_fault(), None);
+    }
+
     #[test]
     fn only_named_startup_stubs_accept_unmodeled_register_access() {
         let mut board = board();
-        board.sfr_write(TCIR, 1, SfrWrite::Normal);
-        board.sfr_write(TDR, 0x42, SfrWrite::Normal);
-        assert_eq!(board.sfr_read(TDR, SfrRead::Value), 0x42);
-        board.sfr_write(DBAR, DBAR_BUS_GR | 1, SfrWrite::Normal);
+        board.sfr_write(I2CCIR, 1, SfrWrite::Normal);
+        board.sfr_write(I2CDR, 0x42, SfrWrite::Normal);
+        assert_eq!(board.sfr_read(I2CDR, SfrRead::Value), 0x42);
+        // BUS_REQ is read-only, and nothing requests the bus.
+        board.sfr_write(DBAR, DBAR_BUS_GR | DBAR_BUS_REQ, SfrWrite::Normal);
         assert_eq!(board.sfr_read(DBAR, SfrRead::Value), DBAR_BUS_GR);
         assert_eq!(board.take_fault(), None);
 

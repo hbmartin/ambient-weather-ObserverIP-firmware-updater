@@ -1,0 +1,1002 @@
+//! The TCP/IP offload engine behind TCIR and TDR (datasheet §4.14).
+//!
+//! Software describes two packet buffer rings in xDATA with a Buffer Descriptor
+//! Page (BDP, Figure 103), whose page number it writes to TL4BDPR. The TOE moves
+//! received frames from the MAC into the Receive Packet Buffer Ring (RPBR) and
+//! transmits the packets that software queues in the Transmit Packet Buffer Ring
+//! (TPBR). Each move is a DMA transfer: the TOE requests the xDATA bus, and the
+//! [`Board`](crate::board::Board) runs [`Toe::transfer`] once software grants it.
+//!
+//! The model implements the L2 engine's transparent mode (TL2CR.RX_TRANS and
+//! TX_TRANS), which the 4.6.2 image selects: whole frames pass through, software
+//! handles ARP, and the TOE checks and inserts IPv4, TCP, UDP, ICMP and IGMP
+//! checksums. Non-transparent mode, VLAN tags, SNAP and PPPoE stop the run.
+//!
+//! Ring end pages are inclusive. The datasheet's worked examples size a ring from
+//! RSPP 0x21 to REPP 0x2F as 15 pages (Figure 104), and the image's initial RFP of
+//! 0x18 for pages 0x58–0x6F agrees.
+
+use crate::board::Fault;
+use crate::periph::indirect::{Command, Window};
+use crate::periph::mac::{MAX_FRAME, Mac};
+
+/// TOE command index register.
+pub const TCIR: u8 = 0xAE;
+/// TOE data register.
+pub const TDR: u8 = 0xAF;
+
+const TL2CR: u8 = 0x00;
+const TACSR: u8 = 0x06;
+const TACAR: u8 = 0x07;
+const TACDR: u8 = 0x08;
+const TCSR: u8 = 0x1C;
+const TL4CR: u8 = 0x20;
+const TL4CMR: u8 = 0x21;
+const TL4BDPR: u8 = 0x22;
+const TSR: u8 = 0x30;
+const TIER: u8 = 0x31;
+
+/// The registers of Table 36, by index and width in bytes.
+const REGISTERS: [(u8, usize); 17] = [
+    (TL2CR, 1),
+    (0x02, 2), // TRVTR
+    (0x04, 2), // TTVTR
+    (TACSR, 1),
+    (TACAR, 1),
+    (TACDR, 6),
+    (0x0E, 1), // TACTR
+    (0x10, 4), // TSIAR
+    (0x14, 4), // TSMR
+    (0x18, 4), // TDGIAR
+    (TCSR, 1),
+    (TL4CR, 1),
+    (TL4CMR, 1),
+    (TL4BDPR, 2),
+    (0x24, 1), // TL4DGR
+    (TSR, 1),
+    (TIER, 1),
+];
+const FILE_SIZE: usize = 0x32;
+
+const TL2CR_RX_VLAN_EN: u8 = 1 << 0;
+const TL2CR_RX_TRANS: u8 = 1 << 1;
+const TL2CR_RX_SO: u8 = 1 << 3;
+const TL2CR_TX_VLAN_EN: u8 = 1 << 4;
+const TL2CR_TX_TRANS: u8 = 1 << 5;
+const TL2CR_TX_SNAP_EN: u8 = 1 << 6;
+const TL2CR_TX_SO: u8 = 1 << 7;
+
+const TACSR_READ: u8 = 1 << 0;
+const TACSR_GO: u8 = 1 << 1;
+/// TACSR after reset: READ set.
+const TACSR_RESET: u8 = TACSR_READ;
+
+const TCSR_L3CSER: u8 = 1 << 0;
+const TCSR_L4CSER: u8 = 1 << 4;
+
+const TL4CR_DPCE: u8 = 1 << 0;
+const TL4CR_EHCI: u8 = 1 << 1;
+const TL4CR_ERCB: u8 = 1 << 2;
+const TL4CR_ETCB: u8 = 1 << 3;
+/// TL4CR after reset: drop checksum errors and insert checksums.
+const TL4CR_RESET: u8 = TL4CR_DPCE | TL4CR_EHCI;
+
+const TL4CMR_RPR: u8 = 1 << 0;
+const TL4CMR_SP: u8 = 1 << 4;
+
+/// TSR.RPBRNE: a packet was stored in the RPBR.
+pub const TSR_RPBRNE: u8 = 1 << 1;
+/// TSR.RPBRF: the RPBR had no room for a packet.
+pub const TSR_RPBRF: u8 = 1 << 2;
+/// TSR.TPBRE: SP found the TPBR empty.
+pub const TSR_TPBRE: u8 = 1 << 5;
+/// TSR.CSP: the TOE completed sending a packet.
+pub const TSR_CSP: u8 = 1 << 6;
+
+/// ARP cache SRAM words: 128 entries of two 48-bit words (Figure 101).
+const ARP_WORDS: usize = 256;
+
+const PAGE: usize = 256;
+/// NPR, length, protocol and data offset or flags ahead of each packet in a ring.
+const RECORD_HEADER: usize = 6;
+/// Protocol byte of a Non-IP-type packet (Figures 110 and 115).
+const NON_IP: u8 = 0xFF;
+/// The TPBR flags byte bit that marks a PPPoE header (Figure 111).
+const TX_PPPOE: u8 = 1 << 7;
+/// The record length field is 12 bits wide in the RPBR (Figure 106).
+const RX_LENGTH_MASK: u16 = 0x0FFF;
+
+const ETHERNET_HEADER: usize = 14;
+const ETHERTYPE_IPV4: [u8; 2] = [0x08, 0x00];
+const ETHERTYPE_VLAN: [u8; 2] = [0x81, 0x00];
+/// EtherType values below this are 802.3 lengths.
+const ETHERTYPE_MIN: u16 = 0x0600;
+/// An LLC/SNAP header carrying IPv4 (RFC 1042).
+const SNAP_IPV4: [u8; 8] = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00];
+
+const ICMP: u8 = 1;
+const IGMP: u8 = 2;
+const TCP: u8 = 6;
+const UDP: u8 = 17;
+
+// Byte offsets in the BDP (Figure 103).
+const BDP_RSPP: usize = 0x02;
+const BDP_REPP: usize = 0x04;
+const BDP_RTPR: usize = 0x08;
+const BDP_RFP: usize = 0x0A;
+const BDP_TSPP: usize = 0x80;
+const BDP_TEPP: usize = 0x82;
+const BDP_THPR: usize = 0x84;
+const BDP_TTPR: usize = 0x86;
+const BDP_TFP: usize = 0x88;
+
+/// A packet buffer ring: pages `start..=end` of xDATA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ring {
+    /// First page.
+    pub start: u16,
+    /// Last page, inclusive.
+    pub end: u16,
+}
+
+impl Ring {
+    fn new(start: u16, end: u16, xram_len: usize) -> Result<Self, Fault> {
+        if start > end || (usize::from(end) + 1) * PAGE > xram_len {
+            return Err(Fault::Unmodeled {
+                what: "packet buffer ring outside xDATA",
+                address: u32::from(start) << 8,
+            });
+        }
+        Ok(Self { start, end })
+    }
+
+    /// The number of pages in the ring.
+    #[must_use]
+    pub fn pages(self) -> u16 {
+        self.end - self.start + 1
+    }
+
+    /// Whether `page` lies in the ring.
+    #[must_use]
+    pub fn contains(self, page: u16) -> bool {
+        (self.start..=self.end).contains(&page)
+    }
+
+    /// The page `by` pages after `page`, wrapping from the end to the start.
+    fn advance(self, page: u16, by: u16) -> u16 {
+        self.start + (page - self.start + by) % self.pages()
+    }
+
+    /// Pages from `from` forward to `to`.
+    fn distance(self, from: u16, to: u16) -> u16 {
+        (to + self.pages() - from) % self.pages()
+    }
+
+    /// The xDATA address `offset` bytes after the start of `page`, wrapping from
+    /// the end of the ring to its start.
+    #[must_use]
+    pub fn address(self, page: u16, offset: usize) -> usize {
+        let start = usize::from(self.start) * PAGE;
+        let size = usize::from(self.pages()) * PAGE;
+        start + (usize::from(page) * PAGE - start + offset) % size
+    }
+}
+
+/// The ring pointers of a Buffer Descriptor Page.
+#[derive(Debug, Clone, Copy)]
+pub struct Bdp {
+    base: usize,
+}
+
+impl Bdp {
+    /// The BDP at xDATA page `page`.
+    fn at(page: u16, xram_len: usize) -> Result<Self, Fault> {
+        let base = usize::from(page) * PAGE;
+        if base + PAGE > xram_len {
+            return Err(Fault::UnmappedXdata {
+                address: u32::from(page) << 8,
+            });
+        }
+        Ok(Self { base })
+    }
+
+    fn pointer(self, xram: &[u8], offset: usize) -> u16 {
+        u16::from_be_bytes([xram[self.base + offset], xram[self.base + offset + 1]])
+    }
+
+    fn set_pointer(self, xram: &mut [u8], offset: usize, page: u16) {
+        xram[self.base + offset..self.base + offset + 2].copy_from_slice(&page.to_be_bytes());
+    }
+
+    /// The receive ring, RSPP to REPP.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fault when the ring does not fit in xDATA.
+    pub fn receive_ring(self, xram: &[u8]) -> Result<Ring, Fault> {
+        Ring::new(
+            self.pointer(xram, BDP_RSPP),
+            self.pointer(xram, BDP_REPP),
+            xram.len(),
+        )
+    }
+
+    /// The transmit ring, TSPP to TEPP.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fault when the ring does not fit in xDATA.
+    pub fn transmit_ring(self, xram: &[u8]) -> Result<Ring, Fault> {
+        Ring::new(
+            self.pointer(xram, BDP_TSPP),
+            self.pointer(xram, BDP_TEPP),
+            xram.len(),
+        )
+    }
+}
+
+/// The offload engine's registers, ARP cache and packet movers.
+#[derive(Debug, Clone)]
+pub struct Toe {
+    file: [u8; FILE_SIZE],
+    window: Window,
+    arp_cache: Box<[[u8; 6]; ARP_WORDS]>,
+    /// TSR flags, cleared when software reads TSR.
+    status: u8,
+    /// TCSR flags, cleared when software reads TCSR.
+    checksum_errors: u8,
+    /// RX stopped on a full RPBR until software sets TL4CMR.RPR.
+    receive_halted: bool,
+    /// TL4CMR.SP: a send is pending.
+    send: bool,
+}
+
+impl Default for Toe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Toe {
+    /// The TOE after reset. Registers that the configuration EEPROM would load
+    /// read 0, because the simulator loads no EEPROM.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut file = [0; FILE_SIZE];
+        file[usize::from(TACSR)] = TACSR_RESET;
+        file[usize::from(TL4CR)] = TL4CR_RESET;
+        Self {
+            file,
+            window: Window::default(),
+            arp_cache: Box::new([[0; 6]; ARP_WORDS]),
+            status: 0,
+            checksum_errors: 0,
+            receive_halted: false,
+            send: false,
+        }
+    }
+
+    /// Reads TDR.
+    pub fn read_data(&mut self) -> u8 {
+        self.window.read_data()
+    }
+
+    /// Writes TDR.
+    pub fn write_data(&mut self, value: u8) {
+        self.window.write_data(value);
+    }
+
+    /// Writes TCIR: reads or writes the selected register.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Fault::Unmodeled`] for an index outside Table 36 and for more
+    /// bytes than the register holds.
+    pub fn write_command(&mut self, index: u8) -> Result<(), Fault> {
+        match self.window.command(index) {
+            Command::Abort => Ok(()),
+            Command::Read { index } => {
+                let width = width(index)?;
+                let start = usize::from(index);
+                let mut bytes = [0; 8];
+                bytes[..width].copy_from_slice(&self.file[start..start + width]);
+                match index {
+                    TSR => bytes[0] = std::mem::take(&mut self.status),
+                    TCSR => bytes[0] = std::mem::take(&mut self.checksum_errors),
+                    TL4CMR => {
+                        bytes[0] &= !(TL4CMR_RPR | TL4CMR_SP);
+                        if self.send {
+                            bytes[0] |= TL4CMR_SP;
+                        }
+                    }
+                    _ => {}
+                }
+                self.window.load(&bytes[..width]);
+                Ok(())
+            }
+            Command::Write { index, bytes } => {
+                let width = width(index)?;
+                if bytes.len() > width {
+                    return Err(Fault::Unmodeled {
+                        what: "TDR bytes beyond the TOE register",
+                        address: u32::from(index),
+                    });
+                }
+                if matches!(index, TSR | TCSR) {
+                    // Status registers clear when read; writes do nothing.
+                    return Ok(());
+                }
+                let start = usize::from(index);
+                self.file[start..start + bytes.len()].copy_from_slice(&bytes);
+                match index {
+                    TACSR => self.access_arp_cache(),
+                    TL4CMR => {
+                        let command = bytes[0];
+                        if command & TL4CMR_RPR != 0 {
+                            self.receive_halted = false;
+                        }
+                        if command & TL4CMR_SP != 0 {
+                            self.send = true;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Runs a TACSR.GO request against the ARP cache SRAM, which completes at once.
+    fn access_arp_cache(&mut self) {
+        let start = usize::from(TACSR);
+        let command = self.file[start];
+        if command & TACSR_GO == 0 {
+            return;
+        }
+        self.file[start] = command & !TACSR_GO;
+        let word = &mut self.arp_cache[usize::from(self.register(TACAR))];
+        let data = usize::from(TACDR)..usize::from(TACDR) + 6;
+        if command & TACSR_READ != 0 {
+            self.file[data].copy_from_slice(word);
+        } else {
+            word.copy_from_slice(&self.file[data]);
+        }
+    }
+
+    fn register(&self, index: u8) -> u8 {
+        self.file[usize::from(index)]
+    }
+
+    /// The Buffer Descriptor Page that TL4BDPR names.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fault when the page is outside xDATA.
+    pub fn bdp(&self, xram_len: usize) -> Result<Bdp, Fault> {
+        let start = usize::from(TL4BDPR);
+        let page = u16::from_le_bytes([self.file[start], self.file[start + 1]]);
+        Bdp::at(page, xram_len)
+    }
+
+    /// Whether the TOE requests INT4 (PISS1R.TOE_INT).
+    #[must_use]
+    pub fn interrupt_pending(&self) -> bool {
+        self.status & self.register(TIER) != 0
+    }
+
+    fn sending(&self) -> bool {
+        self.send && self.register(TL2CR) & TL2CR_TX_SO != 0
+    }
+
+    fn receiving(&self, mac: &Mac) -> bool {
+        self.register(TL2CR) & TL2CR_RX_SO != 0
+            && !self.receive_halted
+            && mac.received_frame().is_some()
+    }
+
+    /// Whether the TOE needs the xDATA bus: a send is pending, or the MAC holds a
+    /// frame and the receive path is running.
+    #[must_use]
+    pub fn dma_requested(&self, mac: &Mac) -> bool {
+        self.sending() || self.receiving(mac)
+    }
+
+    /// Runs the DMA work the TOE requested, once software granted the bus: sends
+    /// the next queued packet, then stores frames from the MAC until it is empty or
+    /// the RPBR is full.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fault for a ring outside xDATA or an unmodeled TOE mode.
+    pub fn transfer(
+        &mut self,
+        xram: &mut [u8],
+        mac: &mut Mac,
+        phy_link: bool,
+    ) -> Result<(), Fault> {
+        if self.sending() {
+            self.send_packet(xram, mac, phy_link)?;
+        }
+        while self.receiving(mac) {
+            let frame = mac.received_frame().expect("receiving").to_vec();
+            if self.receive_frame(xram, &frame)? {
+                mac.pop_received_frame();
+            }
+        }
+        Ok(())
+    }
+
+    /// Stores `frame` in the RPBR. Returns `false` when it must wait for room.
+    fn receive_frame(&mut self, xram: &mut [u8], frame: &[u8]) -> Result<bool, Fault> {
+        let control = self.register(TL2CR);
+        if control & TL2CR_RX_TRANS == 0 {
+            return Err(Fault::Unmodeled {
+                what: "TOE non-transparent receive",
+                address: u32::from(TL2CR),
+            });
+        }
+        let Some(record) = self.classify(frame)? else {
+            // Filtered: the frame leaves the MAC without reaching the ring.
+            return Ok(true);
+        };
+        let bdp = self.bdp(xram.len())?;
+        let ring = bdp.receive_ring(xram)?;
+        let tail = bdp.pointer(xram, BDP_RTPR);
+        let free = u16::from(xram[bdp.base + BDP_RFP]);
+        let pages = u16::try_from((RECORD_HEADER + frame.len()).div_ceil(PAGE)).expect("short");
+        if !ring.contains(tail) {
+            return Err(Fault::Unmodeled {
+                what: "RTPR outside the receive ring",
+                address: u32::from(tail) << 8,
+            });
+        }
+        if free < pages {
+            self.status |= TSR_RPBRF;
+            self.receive_halted = true;
+            return Ok(false);
+        }
+        let before_end = ring.end - tail + 1;
+        let crosses = pages > before_end;
+        let ring_fashion = self.register(TL4CR) & TL4CR_ERCB != 0;
+        if crosses && !ring_fashion {
+            return Err(Fault::Unmodeled {
+                what: "receive packet past REPP with TL4CR.ERCB clear",
+                address: u32::from(tail) << 8,
+            });
+        }
+        let next = ring.advance(tail, pages);
+        let length = u16::try_from(frame.len()).expect("short") & RX_LENGTH_MASK;
+        let [length_high, length_low] = length.to_be_bytes();
+        let boundary = if crosses {
+            0x80 | (u8::try_from(before_end).expect("under 8 pages") << 4)
+        } else {
+            0
+        };
+        let [next_high, next_low] = next.to_be_bytes();
+        let header = [
+            next_high,
+            next_low,
+            boundary | length_high,
+            length_low,
+            record.protocol,
+            record.data_offset,
+        ];
+        for (offset, &byte) in header.iter().chain(frame).enumerate() {
+            xram[ring.address(tail, offset)] = byte;
+        }
+        bdp.set_pointer(xram, BDP_RTPR, next);
+        xram[bdp.base + BDP_RFP] = u8::try_from(free - pages).expect("fits");
+        self.status |= TSR_RPBRNE;
+        Ok(true)
+    }
+
+    /// Checks a received frame the way the transparent L2, L3 and L4 engines do.
+    /// Returns the record's protocol and data offset, or `None` to drop it.
+    fn classify(&mut self, frame: &[u8]) -> Result<Option<RxRecord>, Fault> {
+        if frame.len() < ETHERNET_HEADER {
+            return Ok(None);
+        }
+        let ethertype = [frame[12], frame[13]];
+        if ethertype == ETHERTYPE_VLAN {
+            if self.register(TL2CR) & TL2CR_RX_VLAN_EN != 0 {
+                return Err(Fault::Unmodeled {
+                    what: "TOE VLAN receive",
+                    address: u32::from(TL2CR),
+                });
+            }
+            // Table 38: with RX_VLAN_EN clear, tagged frames are dropped.
+            return Ok(None);
+        }
+        if u16::from_be_bytes(ethertype) < ETHERTYPE_MIN
+            && frame.get(ETHERNET_HEADER..ETHERNET_HEADER + SNAP_IPV4.len()) == Some(&SNAP_IPV4[..])
+        {
+            return Err(Fault::Unmodeled {
+                what: "TOE receive of SNAP-encapsulated IPv4",
+                address: u32::from(TL2CR),
+            });
+        }
+        let non_ip = RxRecord {
+            protocol: NON_IP,
+            data_offset: 0,
+        };
+        if ethertype != ETHERTYPE_IPV4 {
+            return Ok(Some(non_ip));
+        }
+        let Some(ip) = Ipv4::parse(&frame[ETHERNET_HEADER..]) else {
+            // Not version 4, or malformed: the L3 engine drops it.
+            return Ok(None);
+        };
+        if !ip.header_checksum_ok() {
+            self.checksum_errors |= TCSR_L3CSER;
+            return Ok(None);
+        }
+        if !ip.payload_checksum_ok() {
+            self.checksum_errors |= TCSR_L4CSER;
+            if self.register(TL4CR) & TL4CR_DPCE != 0 {
+                return Ok(None);
+            }
+        }
+        let header = ETHERNET_HEADER + ip.header_len;
+        let data_offset = match ip.protocol {
+            TCP => ip
+                .payload()
+                .get(12)
+                .map(|&offset| header + usize::from(offset >> 4) * 4),
+            UDP => Some(header + 8),
+            _ => None,
+        };
+        let data_offset = data_offset.map_or(0, |offset| u8::try_from(offset).unwrap_or(0));
+        Ok(Some(RxRecord {
+            protocol: ip.protocol,
+            data_offset,
+        }))
+    }
+
+    /// Sends the packet at THPR.
+    fn send_packet(&mut self, xram: &mut [u8], mac: &mut Mac, phy_link: bool) -> Result<(), Fault> {
+        let control = self.register(TL2CR);
+        if control & TL2CR_TX_TRANS == 0 {
+            return Err(Fault::Unmodeled {
+                what: "TOE non-transparent transmit",
+                address: u32::from(TL2CR),
+            });
+        }
+        if control & (TL2CR_TX_VLAN_EN | TL2CR_TX_SNAP_EN) != 0 {
+            return Err(Fault::Unmodeled {
+                what: "TOE VLAN or SNAP transmit",
+                address: u32::from(TL2CR),
+            });
+        }
+        self.send = false;
+        let bdp = self.bdp(xram.len())?;
+        let ring = bdp.transmit_ring(xram)?;
+        let head = bdp.pointer(xram, BDP_THPR);
+        if head == bdp.pointer(xram, BDP_TTPR) {
+            self.status |= TSR_TPBRE;
+            return Ok(());
+        }
+        if !ring.contains(head) {
+            return Err(Fault::Unmodeled {
+                what: "THPR outside the transmit ring",
+                address: u32::from(head) << 8,
+            });
+        }
+        let byte = |offset| xram[ring.address(head, offset)];
+        let next = u16::from_be_bytes([byte(0), byte(1)]);
+        let length = usize::from(u16::from_be_bytes([byte(2), byte(3)]));
+        let protocol = byte(4);
+        if byte(5) & TX_PPPOE != 0 {
+            return Err(Fault::Unmodeled {
+                what: "TOE PPPoE transmit",
+                address: u32::from(head) << 8,
+            });
+        }
+        if !(ETHERNET_HEADER..=MAX_FRAME).contains(&length) || !ring.contains(next) {
+            return Err(Fault::Unmodeled {
+                what: "TPBR packet record",
+                address: u32::from(head) << 8,
+            });
+        }
+        let pages = (RECORD_HEADER + length).div_ceil(PAGE);
+        let before_end = usize::from(ring.end - head) + 1;
+        if pages > before_end && self.register(TL4CR) & TL4CR_ETCB == 0 {
+            return Err(Fault::Unmodeled {
+                what: "transmit packet past TEPP with TL4CR.ETCB clear",
+                address: u32::from(head) << 8,
+            });
+        }
+        let mut frame: Vec<u8> = (0..length)
+            .map(|offset| byte(RECORD_HEADER + offset))
+            .collect();
+        if protocol != NON_IP && self.register(TL4CR) & TL4CR_EHCI != 0 {
+            insert_checksums(&mut frame);
+        }
+        mac.transmit(frame, phy_link);
+        let freed = ring.distance(head, next);
+        bdp.set_pointer(xram, BDP_THPR, next);
+        let free = &mut xram[bdp.base + BDP_TFP];
+        *free = free.wrapping_add(u8::try_from(freed).expect("ring under 256 pages"));
+        self.status |= TSR_CSP;
+        Ok(())
+    }
+}
+
+/// The protocol and data offset bytes of an RPBR record.
+#[derive(Debug, Clone, Copy)]
+struct RxRecord {
+    protocol: u8,
+    data_offset: u8,
+}
+
+fn width(index: u8) -> Result<usize, Fault> {
+    REGISTERS
+        .iter()
+        .find(|&&(start, _)| start == index)
+        .map(|&(_, width)| width)
+        .ok_or(Fault::Unmodeled {
+            what: "TOE register",
+            address: u32::from(index),
+        })
+}
+
+/// An IPv4 packet inside a frame.
+struct Ipv4<'a> {
+    packet: &'a [u8],
+    header_len: usize,
+    total_len: usize,
+    protocol: u8,
+}
+
+impl<'a> Ipv4<'a> {
+    fn parse(packet: &'a [u8]) -> Option<Self> {
+        let first = *packet.first()?;
+        let header_len = usize::from(first & 0x0F) * 4;
+        if first >> 4 != 4 || header_len < 20 || packet.len() < header_len {
+            return None;
+        }
+        let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+        if total_len < header_len || total_len > packet.len() {
+            return None;
+        }
+        Some(Self {
+            packet,
+            header_len,
+            total_len,
+            protocol: packet[9],
+        })
+    }
+
+    fn header_checksum_ok(&self) -> bool {
+        fold(sum(&self.packet[..self.header_len], 0)) == 0xFFFF
+    }
+
+    fn payload(&self) -> &'a [u8] {
+        &self.packet[self.header_len..self.total_len]
+    }
+
+    fn fragment(&self) -> bool {
+        u16::from_be_bytes([self.packet[6], self.packet[7]]) & 0x3FFF != 0
+    }
+
+    fn pseudo_header_sum(&self) -> u32 {
+        let length = u16::try_from(self.payload().len()).expect("from a u16");
+        let mut pseudo = [0; 12];
+        pseudo[..8].copy_from_slice(&self.packet[12..20]);
+        pseudo[9] = self.protocol;
+        pseudo[10..].copy_from_slice(&length.to_be_bytes());
+        sum(&pseudo, 0)
+    }
+
+    /// Whether the TCP, UDP, ICMP or IGMP checksum verifies. Other protocols and
+    /// fragments carry nothing the L4 engine can check.
+    fn payload_checksum_ok(&self) -> bool {
+        if self.fragment() {
+            return true;
+        }
+        let payload = self.payload();
+        let total = match self.protocol {
+            TCP if payload.len() >= 20 => sum(payload, self.pseudo_header_sum()),
+            UDP if payload.len() >= 8 => {
+                if payload[6..8] == [0, 0] {
+                    return true;
+                }
+                sum(payload, self.pseudo_header_sum())
+            }
+            ICMP | IGMP if payload.len() >= 4 => sum(payload, 0),
+            TCP | UDP | ICMP | IGMP => return false,
+            _ => return true,
+        };
+        fold(total) == 0xFFFF
+    }
+}
+
+/// Inserts the IPv4 header checksum and the TCP, UDP, ICMP or IGMP checksum of a
+/// frame, as TL4CR.EHCI asks the transmit path to.
+fn insert_checksums(frame: &mut [u8]) {
+    if frame.get(12..14) != Some(&ETHERTYPE_IPV4[..]) {
+        return;
+    }
+    let packet = &mut frame[ETHERNET_HEADER..];
+    let Some(ip) = Ipv4::parse(packet) else {
+        return;
+    };
+    let (header_len, total_len, protocol) = (ip.header_len, ip.total_len, ip.protocol);
+    let fragment = ip.fragment();
+    let pseudo = ip.pseudo_header_sum();
+    packet[10..12].fill(0);
+    let checksum = !fold(sum(&packet[..header_len], 0));
+    packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+    if fragment {
+        return;
+    }
+    let payload = &mut packet[header_len..total_len];
+    let (field, initial) = match protocol {
+        TCP if payload.len() >= 20 => (16, pseudo),
+        UDP if payload.len() >= 8 => (6, pseudo),
+        ICMP | IGMP if payload.len() >= 4 => (2, 0),
+        _ => return,
+    };
+    payload[field..field + 2].fill(0);
+    let mut checksum = !fold(sum(payload, initial));
+    if protocol == UDP && checksum == 0 {
+        checksum = 0xFFFF;
+    }
+    payload[field..field + 2].copy_from_slice(&checksum.to_be_bytes());
+}
+
+/// Adds `data` as big-endian 16-bit words to a one's complement sum.
+fn sum(data: &[u8], initial: u32) -> u32 {
+    let (words, remainder) = data.as_chunks::<2>();
+    let mut total = initial;
+    for &word in words {
+        total += u32::from(u16::from_be_bytes(word));
+    }
+    if let [last] = remainder {
+        total += u32::from(*last) << 8;
+    }
+    total
+}
+
+/// Folds a one's complement sum to 16 bits.
+fn fold(mut total: u32) -> u16 {
+    while total > 0xFFFF {
+        total = (total & 0xFFFF) + (total >> 16);
+    }
+    u16::try_from(total).expect("folded")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::SystemClock;
+
+    const XRAM: usize = 0x8000;
+    const BDP_PAGE: u16 = 0x57;
+    const RX: (u16, u16) = (0x58, 0x6F);
+    const TX: (u16, u16) = (0x70, 0x7F);
+
+    fn write(toe: &mut Toe, index: u8, bytes: &[u8]) {
+        for &byte in bytes {
+            toe.write_data(byte);
+        }
+        toe.write_command(index).expect("write");
+    }
+
+    fn read(toe: &mut Toe, index: u8, width: usize) -> Vec<u8> {
+        toe.write_command(index).expect("select");
+        (0..width).map(|_| toe.read_data()).collect()
+    }
+
+    fn put(xram: &mut [u8], offset: usize, page: u16) {
+        let base = usize::from(BDP_PAGE) * PAGE;
+        xram[base + offset..base + offset + 2].copy_from_slice(&page.to_be_bytes());
+    }
+
+    fn get(xram: &[u8], offset: usize) -> u16 {
+        let base = usize::from(BDP_PAGE) * PAGE;
+        u16::from_be_bytes([xram[base + offset], xram[base + offset + 1]])
+    }
+
+    /// A TOE and xDATA set up the way the 4.6.2 image sets them up.
+    fn setup() -> (Toe, Vec<u8>, Mac) {
+        let mut toe = Toe::new();
+        let mut xram = vec![0; XRAM];
+        put(&mut xram, BDP_RSPP, RX.0);
+        put(&mut xram, BDP_REPP, RX.1);
+        put(&mut xram, 0x06, RX.0); // RHPR, which only software moves
+        put(&mut xram, BDP_RTPR, RX.0);
+        xram[usize::from(BDP_PAGE) * PAGE + BDP_RFP] = 0x18;
+        put(&mut xram, BDP_TSPP, TX.0);
+        put(&mut xram, BDP_TEPP, TX.1);
+        put(&mut xram, BDP_THPR, TX.0);
+        put(&mut xram, BDP_TTPR, TX.0);
+        xram[usize::from(BDP_PAGE) * PAGE + BDP_TFP] = 0x10;
+        write(&mut toe, TL4CR, &[TL4CR_DPCE | TL4CR_EHCI | TL4CR_ETCB]);
+        write(&mut toe, TL4BDPR, &BDP_PAGE.to_le_bytes());
+        write(&mut toe, TIER, &[TSR_RPBRNE | TSR_RPBRF]);
+        write(
+            &mut toe,
+            TL2CR,
+            &[TL2CR_TX_SO | TL2CR_TX_TRANS | TL2CR_RX_SO | TL2CR_RX_TRANS],
+        );
+        let mut mac = Mac::new();
+        // MACAR stays 0; accept everything while testing the TOE.
+        for (index, value) in [(0x20, 0xF4), (0x0A, 0xC9)] {
+            mac.write_data(value);
+            mac.write_command(index).expect("MAC setup");
+        }
+        let clock = SystemClock::Mhz100;
+        mac.tick(clock.hz() / 5, clock, true);
+        (toe, xram, mac)
+    }
+
+    /// A UDP frame from 192.168.0.1:67 to 255.255.255.255:68 with `payload`.
+    fn udp_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0xFF; 6];
+        frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        frame.extend_from_slice(&ETHERTYPE_IPV4);
+        let total = u16::try_from(20 + 8 + payload.len()).expect("short");
+        frame.extend_from_slice(&[0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, UDP, 0, 0]);
+        frame[16..18].copy_from_slice(&total.to_be_bytes());
+        frame.extend_from_slice(&[192, 168, 0, 1, 255, 255, 255, 255]);
+        let udp_len = u16::try_from(8 + payload.len()).expect("short");
+        frame.extend_from_slice(&[0, 67, 0, 68]);
+        frame.extend_from_slice(&udp_len.to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(payload);
+        insert_checksums(&mut frame);
+        frame
+    }
+
+    #[test]
+    fn registers_round_trip_and_status_clears_on_read() {
+        let (mut toe, _, _) = setup();
+        write(&mut toe, 0x10, &[1, 0, 168, 192]);
+        assert_eq!(read(&mut toe, 0x10, 4), [1, 0, 168, 192]);
+        assert_eq!(read(&mut toe, TL4CR, 1), [0x0B]);
+        toe.status = TSR_CSP;
+        assert!(!toe.interrupt_pending(), "CSP is not enabled");
+        toe.status |= TSR_RPBRNE;
+        assert!(toe.interrupt_pending());
+        assert_eq!(read(&mut toe, TSR, 1), [TSR_RPBRNE | TSR_CSP]);
+        assert_eq!(read(&mut toe, TSR, 1), [0]);
+        assert!(toe.write_command(0x01).is_err(), "reserved index");
+    }
+
+    #[test]
+    fn arp_cache_sram_reads_back_what_was_written() {
+        let mut toe = Toe::new();
+        write(&mut toe, TACDR, &[1, 2, 3, 4, 5, 6]);
+        write(&mut toe, TACAR, &[0x21]);
+        write(&mut toe, TACSR, &[TACSR_GO]);
+        write(&mut toe, TACDR, &[0; 6]);
+        write(&mut toe, TACSR, &[TACSR_GO | TACSR_READ]);
+        assert_eq!(read(&mut toe, TACSR, 1), [TACSR_READ], "GO completes");
+        assert_eq!(read(&mut toe, TACDR, 6), [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn received_udp_frame_lands_in_the_rpbr() {
+        let (mut toe, mut xram, mut mac) = setup();
+        let frame = udp_frame(b"hello");
+        assert_eq!(
+            mac.receive(&frame, true),
+            crate::periph::mac::Delivery::Accepted
+        );
+        assert!(toe.dma_requested(&mac));
+        toe.transfer(&mut xram, &mut mac, true).expect("receive");
+        assert!(!toe.dma_requested(&mac));
+        let record = usize::from(RX.0) * PAGE;
+        let length = u16::try_from(frame.len()).expect("short");
+        assert_eq!(&xram[record..record + 2], &[0x00, 0x59], "NPR");
+        assert_eq!(&xram[record + 2..record + 4], &length.to_be_bytes());
+        assert_eq!(xram[record + 4], UDP);
+        assert_eq!(xram[record + 5], 42, "data offset for transparent UDP");
+        assert_eq!(&xram[record + 48..record + 53], b"hello");
+        assert_eq!(get(&xram, BDP_RTPR), 0x59);
+        assert_eq!(xram[usize::from(BDP_PAGE) * PAGE + BDP_RFP], 0x17);
+        assert!(toe.interrupt_pending());
+    }
+
+    #[test]
+    fn bad_checksums_are_counted_and_dropped() {
+        let (mut toe, mut xram, mut mac) = setup();
+        let mut frame = udp_frame(b"hello");
+        frame[40] ^= 0xFF;
+        mac.receive(&frame, true);
+        toe.transfer(&mut xram, &mut mac, true).expect("receive");
+        assert_eq!(get(&xram, BDP_RTPR), RX.0, "dropped");
+        assert_eq!(read(&mut toe, TCSR, 1), [TCSR_L4CSER]);
+        let mut frame = udp_frame(b"hello");
+        frame[24] ^= 0xFF;
+        mac.receive(&frame, true);
+        toe.transfer(&mut xram, &mut mac, true).expect("receive");
+        assert_eq!(read(&mut toe, TCSR, 1), [TCSR_L3CSER]);
+        assert_eq!(mac.received_frame(), None);
+    }
+
+    #[test]
+    fn a_full_ring_halts_receive_until_resumed() {
+        let (mut toe, mut xram, mut mac) = setup();
+        xram[usize::from(BDP_PAGE) * PAGE + BDP_RFP] = 0;
+        mac.receive(&udp_frame(b"x"), true);
+        toe.transfer(&mut xram, &mut mac, true).expect("receive");
+        assert!(mac.received_frame().is_some(), "waits in the MAC");
+        assert!(!toe.dma_requested(&mac), "halted");
+        assert_eq!(read(&mut toe, TSR, 1), [TSR_RPBRF]);
+        xram[usize::from(BDP_PAGE) * PAGE + BDP_RFP] = 0x18;
+        write(&mut toe, TL4CMR, &[TL4CMR_RPR]);
+        assert!(toe.dma_requested(&mac));
+        toe.transfer(&mut xram, &mut mac, true).expect("receive");
+        assert_eq!(mac.received_frame(), None);
+    }
+
+    #[test]
+    fn non_ip_frames_keep_their_header() {
+        let (mut toe, mut xram, mut mac) = setup();
+        let mut arp = vec![0xFF; 6];
+        arp.extend_from_slice(&[2, 0, 0, 0, 0, 1, 0x08, 0x06]);
+        arp.resize(60, 0);
+        mac.receive(&arp, true);
+        toe.transfer(&mut xram, &mut mac, true).expect("receive");
+        let record = usize::from(RX.0) * PAGE;
+        assert_eq!(xram[record + 4], NON_IP);
+        assert_eq!(&xram[record + 6..record + 66], &arp[..]);
+    }
+
+    #[test]
+    fn transmit_inserts_checksums_and_advances_thpr() {
+        let (mut toe, mut xram, mut mac) = setup();
+        let expected = udp_frame(&[0x5A; 300]);
+        let mut unchecked = expected.clone();
+        unchecked[24..26].fill(0);
+        unchecked[40..42].fill(0);
+        // Queue the two-page packet on the last page, so it crosses TEPP
+        // (TL4CR.ETCB) and its NPR wraps to the second page of the ring.
+        let ring = Ring::new(TX.0, TX.1, XRAM).expect("ring");
+        let [length_high, length_low] =
+            u16::try_from(unchecked.len()).expect("short").to_be_bytes();
+        let header = [0x00, 0x71, length_high, length_low, UDP, 0];
+        for (offset, &byte) in header.iter().chain(&unchecked).enumerate() {
+            xram[ring.address(TX.1, offset)] = byte;
+        }
+        put(&mut xram, BDP_THPR, TX.1);
+        put(&mut xram, BDP_TTPR, 0x71);
+        xram[usize::from(BDP_PAGE) * PAGE + BDP_TFP] = 0x0E;
+        write(&mut toe, TL4CMR, &[TL4CMR_SP]);
+        assert_eq!(
+            read(&mut toe, TL4CMR, 1),
+            [TL4CMR_SP],
+            "SP stays until sent"
+        );
+        assert!(toe.dma_requested(&mac));
+        toe.transfer(&mut xram, &mut mac, true).expect("send");
+        assert_eq!(read(&mut toe, TL4CMR, 1), [0]);
+        assert_eq!(mac.take_transmitted(), [expected]);
+        assert_eq!(get(&xram, BDP_THPR), 0x71);
+        assert_eq!(xram[usize::from(BDP_PAGE) * PAGE + BDP_TFP], 0x10);
+        assert_eq!(read(&mut toe, TSR, 1), [TSR_CSP]);
+
+        write(&mut toe, TL4CMR, &[TL4CMR_SP]);
+        toe.transfer(&mut xram, &mut mac, true).expect("empty ring");
+        assert_eq!(read(&mut toe, TSR, 1), [TSR_TPBRE]);
+    }
+
+    #[test]
+    fn unmodeled_modes_stop() {
+        let (mut toe, mut xram, mut mac) = setup();
+        write(&mut toe, TL2CR, &[TL2CR_RX_SO]);
+        mac.receive(&udp_frame(b"x"), true);
+        assert!(toe.transfer(&mut xram, &mut mac, true).is_err());
+    }
+
+    #[test]
+    fn ring_addresses_wrap_from_the_last_page() {
+        let ring = Ring::new(0x58, 0x6F, XRAM).expect("ring");
+        assert_eq!(ring.pages(), 24);
+        assert_eq!(ring.advance(0x6E, 3), 0x59);
+        assert_eq!(ring.distance(0x6E, 0x59), 3);
+        assert_eq!(ring.address(0x6F, 0x100), 0x5800);
+        assert!(Ring::new(0x70, 0x80, XRAM).is_err());
+    }
+}
