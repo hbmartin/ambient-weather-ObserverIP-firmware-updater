@@ -15,6 +15,12 @@
 //! Ring end pages are inclusive. The datasheet's worked examples size a ring from
 //! RSPP 0x21 to REPP 0x2F as 15 pages (Figure 104), and the image's initial RFP of
 //! 0x18 for pages 0x58–0x6F agrees.
+//!
+//! With TL4CR.ERCB clear, §4.14 stores every received packet contiguously, but
+//! does not say what happens to a packet that does not fit between RTPR and REPP.
+//! [`RingEnd`] selects one of the candidate behaviors. A real module running the
+//! 4.6.2 image answers every request whatever its size, which rules out dropping,
+//! halting and stopping, so the model writes a skip record by default.
 
 use crate::board::Fault;
 use crate::periph::indirect::{Command, Window};
@@ -129,6 +135,23 @@ const BDP_TEPP: usize = 0x82;
 const BDP_THPR: usize = 0x84;
 const BDP_TTPR: usize = 0x86;
 const BDP_TFP: usize = 0x88;
+
+/// What the TOE does with a received packet that does not fit between RTPR and
+/// REPP while TL4CR.ERCB is clear. The datasheet leaves this open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RingEnd {
+    /// Stop the run with [`Fault::Unmodeled`].
+    Fault,
+    /// Write a zero-length record from RTPR to REPP whose NPR is RSPP, then store
+    /// the packet at RSPP. The 4.6.2 image frees a zero-length record without
+    /// handing it on (`0x0355CD`).
+    #[default]
+    Skip,
+    /// Drop the packet. RTPR stays where it is.
+    Drop,
+    /// Stop receiving as if the ring were full (TSR.RPBRF) until TL4CMR.RPR.
+    Halt,
+}
 
 /// A packet buffer ring: pages `start..=end` of xDATA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,6 +272,7 @@ pub struct Toe {
     receive_halted: bool,
     /// TL4CMR.SP: a send is pending.
     send: bool,
+    ring_end: RingEnd,
 }
 
 impl Default for Toe {
@@ -273,7 +297,20 @@ impl Toe {
             checksum_errors: 0,
             receive_halted: false,
             send: false,
+            ring_end: RingEnd::default(),
         }
+    }
+
+    /// Selects what happens to a received packet that does not fit before REPP
+    /// while TL4CR.ERCB is clear.
+    pub fn set_ring_end(&mut self, ring_end: RingEnd) {
+        self.ring_end = ring_end;
+    }
+
+    /// The behavior [`Toe::set_ring_end`] selected.
+    #[must_use]
+    pub fn ring_end(&self) -> RingEnd {
+        self.ring_end
     }
 
     /// Reads TDR.
@@ -450,20 +487,40 @@ impl Toe {
                 address: u32::from(tail) << 8,
             });
         }
-        if free < pages {
-            self.status |= TSR_RPBRF;
-            self.receive_halted = true;
-            return Ok(false);
-        }
         let before_end = ring.end - tail + 1;
         let crosses = pages > before_end;
         let ring_fashion = self.register(TL4CR) & TL4CR_ERCB != 0;
+        // Pages the packet uses, plus the pages a skip record leaves behind.
+        let mut needed = pages;
         if crosses && !ring_fashion {
-            return Err(Fault::Unmodeled {
-                what: "receive packet past REPP with TL4CR.ERCB clear",
-                address: u32::from(tail) << 8,
-            });
+            match self.ring_end {
+                RingEnd::Fault => {
+                    return Err(Fault::Unmodeled {
+                        what: "receive packet past REPP with TL4CR.ERCB clear",
+                        address: u32::from(tail) << 8,
+                    });
+                }
+                RingEnd::Drop => return Ok(true),
+                RingEnd::Halt => {
+                    self.halt_receive();
+                    return Ok(false);
+                }
+                RingEnd::Skip => needed += before_end,
+            }
         }
+        if free < needed {
+            self.halt_receive();
+            return Ok(false);
+        }
+        let (tail, crosses) = if crosses && !ring_fashion {
+            let [start_high, start_low] = ring.start.to_be_bytes();
+            for (offset, byte) in [start_high, start_low, 0, 0, 0, 0].into_iter().enumerate() {
+                xram[ring.address(tail, offset)] = byte;
+            }
+            (ring.start, false)
+        } else {
+            (tail, crosses)
+        };
         let next = ring.advance(tail, pages);
         let length = u16::try_from(frame.len()).expect("short") & RX_LENGTH_MASK;
         let [length_high, length_low] = length.to_be_bytes();
@@ -485,9 +542,15 @@ impl Toe {
             xram[ring.address(tail, offset)] = byte;
         }
         bdp.set_pointer(xram, BDP_RTPR, next);
-        xram[bdp.base + BDP_RFP] = u8::try_from(free - pages).expect("fits");
+        xram[bdp.base + BDP_RFP] = u8::try_from(free - needed).expect("fits");
         self.status |= TSR_RPBRNE;
         Ok(true)
+    }
+
+    /// Stops the receive path with TSR.RPBRF until software sets TL4CMR.RPR.
+    fn halt_receive(&mut self) {
+        self.status |= TSR_RPBRF;
+        self.receive_halted = true;
     }
 
     /// Checks a received frame the way the transparent L2, L3 and L4 engines do.
@@ -769,6 +832,7 @@ fn fold(mut total: u32) -> u16 {
 mod tests {
     use super::*;
     use crate::board::SystemClock;
+    use crate::periph::mac::Delivery;
 
     const XRAM: usize = 0x8000;
     const BDP_PAGE: u16 = 0x57;
@@ -879,10 +943,7 @@ mod tests {
     fn received_udp_frame_lands_in_the_rpbr() {
         let (mut toe, mut xram, mut mac) = setup();
         let frame = udp_frame(b"hello");
-        assert_eq!(
-            mac.receive(&frame, true),
-            crate::periph::mac::Delivery::Accepted
-        );
+        assert_eq!(mac.receive(&frame, true), Delivery::Accepted);
         assert!(toe.dma_requested(&mac));
         toe.transfer(&mut xram, &mut mac, true).expect("receive");
         assert!(!toe.dma_requested(&mac));
@@ -929,6 +990,67 @@ mod tests {
         assert!(toe.dma_requested(&mac));
         toe.transfer(&mut xram, &mut mac, true).expect("receive");
         assert_eq!(mac.received_frame(), None);
+    }
+
+    /// The TOE and ring with RTPR two pages before REPP, holding a frame that
+    /// needs three pages.
+    fn near_ring_end(ring_end: RingEnd) -> (Toe, Vec<u8>, Mac) {
+        let (mut toe, mut xram, mut mac) = setup();
+        toe.set_ring_end(ring_end);
+        put(&mut xram, 0x06, 0x6E);
+        put(&mut xram, BDP_RTPR, 0x6E);
+        let frame = udp_frame(&[0x5A; 500]);
+        assert_eq!((RECORD_HEADER + frame.len()).div_ceil(PAGE), 3);
+        assert_eq!(mac.receive(&frame, true), Delivery::Accepted);
+        (toe, xram, mac)
+    }
+
+    #[test]
+    fn a_skip_record_wraps_a_packet_that_does_not_fit_before_repp() {
+        let (mut toe, mut xram, mut mac) = near_ring_end(RingEnd::Skip);
+        toe.transfer(&mut xram, &mut mac, true).expect("receive");
+        assert_eq!(mac.received_frame(), None);
+        assert_eq!(
+            &xram[0x6E00..0x6E04],
+            [0x00, 0x58, 0x00, 0x00],
+            "skip record"
+        );
+        assert_eq!(&xram[0x5800..0x5802], [0x00, 0x5B], "packet at RSPP");
+        assert_eq!(get(&xram, BDP_RTPR), 0x5B);
+        assert_eq!(xram[usize::from(BDP_PAGE) * PAGE + BDP_RFP], 24 - 2 - 3);
+        assert_eq!(read(&mut toe, TSR, 1), [TSR_RPBRNE]);
+    }
+
+    #[test]
+    fn a_skip_record_waits_for_room_for_both_parts() {
+        let (mut toe, mut xram, mut mac) = near_ring_end(RingEnd::Skip);
+        xram[usize::from(BDP_PAGE) * PAGE + BDP_RFP] = 4;
+        toe.transfer(&mut xram, &mut mac, true).expect("receive");
+        assert!(mac.received_frame().is_some(), "waits in the MAC");
+        assert_eq!(get(&xram, BDP_RTPR), 0x6E);
+        assert_eq!(read(&mut toe, TSR, 1), [TSR_RPBRF]);
+    }
+
+    #[test]
+    fn other_ring_end_behaviors_drop_halt_or_stop() {
+        let (mut toe, mut xram, mut mac) = near_ring_end(RingEnd::Drop);
+        toe.transfer(&mut xram, &mut mac, true).expect("receive");
+        assert_eq!(mac.received_frame(), None, "dropped");
+        assert_eq!(get(&xram, BDP_RTPR), 0x6E);
+        assert_eq!(xram[usize::from(BDP_PAGE) * PAGE + BDP_RFP], 24);
+        assert_eq!(read(&mut toe, TSR, 1), [0]);
+
+        let (mut toe, mut xram, mut mac) = near_ring_end(RingEnd::Halt);
+        toe.transfer(&mut xram, &mut mac, true).expect("receive");
+        assert!(mac.received_frame().is_some(), "waits in the MAC");
+        assert!(!toe.dma_requested(&mac), "halted");
+        assert_eq!(read(&mut toe, TSR, 1), [TSR_RPBRF]);
+        write(&mut toe, TL4CMR, &[TL4CMR_RPR]);
+        toe.transfer(&mut xram, &mut mac, true).expect("receive");
+        assert!(!toe.dma_requested(&mac), "halts again at the same RTPR");
+
+        let (mut toe, mut xram, mut mac) = near_ring_end(RingEnd::Fault);
+        assert!(toe.transfer(&mut xram, &mut mac, true).is_err());
     }
 
     #[test]

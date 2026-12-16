@@ -30,7 +30,7 @@ use crate::periph::dma_timer::{self, DmaTimer};
 use crate::periph::mac::{self, Delivery, Mac};
 use crate::periph::phy::Phy;
 use crate::periph::timers::{BaudSource, Timers};
-use crate::periph::toe::{self, Toe};
+use crate::periph::toe::{self, RingEnd, Toe};
 use crate::periph::uart::{Port, SerialPort};
 use crate::periph::watchdog::{self, Watchdog};
 
@@ -278,6 +278,9 @@ pub struct Board {
     phy: Phy,
     mac: Mac,
     toe: Toe,
+    /// MACAR as it reads when the image starts.
+    mac_address: [u8; 6],
+    ring_end: RingEnd,
     dma_timer: DmaTimer,
     /// DBAR.BUS_REQ as latched at the end of the last step.
     bus_request: bool,
@@ -326,6 +329,8 @@ impl Board {
             phy: Phy::new(),
             mac: Mac::new(),
             toe: Toe::new(),
+            mac_address: [0; 6],
+            ring_end: RingEnd::default(),
             dma_timer: DmaTimer::new(),
             bus_request: false,
             bus_granted: false,
@@ -482,7 +487,7 @@ impl Board {
         self.mac.take_transmitted()
     }
 
-    /// The station address in the MAC's MACAR register.
+    /// The MAC address in the MAC's MACAR register.
     #[must_use]
     pub fn mac_address(&self) -> [u8; 6] {
         self.mac.address()
@@ -517,7 +522,9 @@ impl Board {
 
         self.dma_timer = DmaTimer::new();
         self.toe = Toe::new();
+        self.toe.set_ring_end(self.ring_end);
         self.mac = Mac::new();
+        self.mac.set_address(self.mac_address);
         self.bus_request = false;
         self.bus_granted = false;
         self.csrepr = 0;
@@ -525,6 +532,22 @@ impl Board {
         if kind == Reset::Reboot {
             self.boot_load();
         }
+    }
+
+    /// Sets the MAC address that MACAR holds after power-on and every reset
+    /// of the MAC. On a real module the configuration EEPROM's Node ID or the
+    /// vendor boot loader puts it there before the image starts; the simulator
+    /// leaves it 0 unless told otherwise.
+    pub fn set_mac_address(&mut self, address: [u8; 6]) {
+        self.mac_address = address;
+        self.mac.set_address(address);
+    }
+
+    /// Selects what the TOE does with a received packet that does not fit before
+    /// the end of its ring while TL4CR.ERCB is clear, now and after every reset.
+    pub fn set_receive_ring_end(&mut self, ring_end: RingEnd) {
+        self.ring_end = ring_end;
+        self.toe.set_ring_end(ring_end);
     }
 
     /// The embedded Ethernet PHY.
@@ -1087,6 +1110,27 @@ mod tests {
             board.sfr_write(mac::MDR, pcr, SfrWrite::Normal);
             board.sfr_write(mac::MCIR, PCR, SfrWrite::Normal);
             assert_eq!(board.receive_frame(&broadcast), delivery, "PCR {pcr:#04x}");
+        }
+        assert_eq!(board.take_fault(), None);
+    }
+
+    #[test]
+    fn network_settings_outlast_every_reset() {
+        const MACAR: u8 = 0x10;
+        let address = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let mut board = board();
+        board.set_mac_address(address);
+        board.set_receive_ring_end(RingEnd::Skip);
+        for kind in [Reset::Software, Reset::Reboot, Reset::Watchdog] {
+            board.reset(kind);
+            board.sfr_write(mac::MCIR, MACAR, SfrWrite::Normal);
+            let macar: Vec<u8> = (0..6)
+                .map(|_| board.sfr_read(mac::MDR, SfrRead::Value))
+                .collect();
+            // MDR reads NODE_ADDR 0, the last octet on the wire, first.
+            assert_eq!(macar, [0x55, 0x44, 0x33, 0x22, 0x11, 0x02], "after {kind}");
+            assert_eq!(board.mac_address(), address, "after {kind}");
+            assert_eq!(board.toe.ring_end(), RingEnd::Skip, "after {kind}");
         }
         assert_eq!(board.take_fault(), None);
     }

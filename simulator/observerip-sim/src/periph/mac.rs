@@ -273,12 +273,30 @@ impl Mac {
         self.register(PCR) & PCR_PSEL != 0 && self.phy_running() && phy_link
     }
 
-    /// The station address in MACAR.
+    /// Loads MACAR with the MAC address `address`, given in the order its
+    /// octets go on the wire, as the configuration EEPROM's Node ID does after a
+    /// hardware reset (Table 6).
+    pub fn set_address(&mut self, address: [u8; 6]) {
+        let start = usize::from(MACAR);
+        let mut node_addr = address;
+        node_addr.reverse();
+        self.file[start..start + 6].copy_from_slice(&node_addr);
+    }
+
+    /// The MAC address in MACAR, in the order its octets go on the wire.
+    ///
+    /// NODE_ADDR 5, MACAR's most significant byte (bits 47:40), is the first
+    /// octet. The datasheet's unicast filtering figure pairs NODE_ADDR 0 with the
+    /// first octet instead, but the 4.6.2 image reads MACAR least significant
+    /// byte first into the end of a buffer (`0x04B567`), sends that buffer from
+    /// its start as its own address, and receives unicast frames on a real module
+    /// without enabling RCR.PRO.
     #[must_use]
     pub fn address(&self) -> [u8; 6] {
         let start = usize::from(MACAR);
         let mut address = [0; 6];
         address.copy_from_slice(&self.file[start..start + 6]);
+        address.reverse();
         address
     }
 
@@ -428,9 +446,14 @@ mod tests {
     }
 
     /// A MAC receiving at 100 Mb/s full duplex, as the firmware leaves it.
+    /// A started MAC whose MAC address is `address`, written to MACAR the
+    /// way the image writes it: last octet first.
     fn receiving(address: [u8; 6]) -> Mac {
         let mut mac = Mac::new();
-        write(&mut mac, MACAR, &address);
+        let mut node_addr = address;
+        node_addr.reverse();
+        write(&mut mac, MACAR, &node_addr);
+        assert_eq!(mac.address(), address);
         write(&mut mac, MSMR, &[MSMR_RESET | MSMR_RE]);
         write(&mut mac, RCR, &[RCR_SO | 0x40 | RCR_AB]);
         mac

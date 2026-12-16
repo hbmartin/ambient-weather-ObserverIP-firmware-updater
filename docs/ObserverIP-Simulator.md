@@ -25,7 +25,7 @@ Then open `http://127.0.0.1:8080/livedata.htm`. The run keeps to real time and h
 observerip-sim: forwarding 127.0.0.1:8080 to module port 80
 observerip-sim: leased 192.168.0.100 to 00-00-00-00-00-00
 observerip-sim: connection from 127.0.0.1:52144 to module port 80
-observerip-sim: connection from 127.0.0.1:52144 closed
+observerip-sim: connection from 127.0.0.1:52144 closed after 516 ms of simulated time
 ```
 
 The image asks for its lease about 6 s after reset and starts its web server shortly after. A connection that arrives before the lease is closed at once.
@@ -50,6 +50,8 @@ The upgrade checks the entire 16 KiB boot sector against the known old shim befo
 | `--boot-image PATH` | Use a real boot loader below `0x6000` instead of the built-in shim |
 | `--break ADDR`, `--trace N` | Stop before ADDR and print the last N executed instructions or interrupt entries with registers |
 | `--forward [HOST:]PORT:MODULE_PORT` | Attach the module to the virtual LAN and forward TCP connections to HOST:PORT (HOST defaults to `127.0.0.1`; brackets for IPv6) to MODULE_PORT on the module. Repeatable. Port 0 picks a free port, which the first stderr line reports. Keeps the run to real time. |
+| `--mac XX-XX-XX-XX-XX-XX` | The MAC address the module finds in MACAR, written in the order its octets go on the wire (default all zero). See [The MAC address](#the-mac-address). |
+| `--receive-ring-end skip\|fault\|drop\|halt` | What the TOE does with a received packet that does not fit before the end of its receive ring (default `skip`). See [The receive ring end](#the-receive-ring-end). |
 
 When a retired instruction has an unmapped opcode or operand fetch, the trace shows the instruction address, unavailable program address, and post-step registers.
 
@@ -121,7 +123,7 @@ The shim's version of `0x003F00` runs from program SRAM with interrupts off. It 
 | Watchdog | §4.9 | Intervals, WDIF interrupt, reset 512 clocks later, timed access |
 | Resets | §4.2, Figures 50 and 52, Table 9, §4.9.3 | Every reset restores the modeled core-related registers, including the interrupt controls, P0–P3, Timers 0–2 and UART0/1. WDCON follows the watchdog exceptions described below. SW_RST and SW_RBT also reset CSREPR, the millisecond timer and the other startup peripheral stubs. |
 | Ethernet PHY | §4.16 | EPCR/EPDR register access and auto-negotiation to 100 Mb/s full duplex while powered; PCR.IPRL holds it in reset |
-| Ethernet MAC | §4.15 | MCIR/MDR registers, address filter (MACAR, broadcast, multicast hash, promiscuous), 8 KB receive buffer with pause or drop when full, padding to 60 bytes, link sampling every 200 ms into WPLS and INT4 |
+| Ethernet MAC | §4.15 | MCIR/MDR registers, address filter (MACAR, broadcast, multicast hash, promiscuous), 8 KB receive buffer with pause or drop when full, padding to 60 bytes, link sampling every 200 ms into WPLS and INT4. MACAR's most significant byte is the first octet on the wire. |
 | TCP/IP offload engine | §4.14 | TCIR/TDR registers, ARP cache SRAM, transparent-mode RPBR and TPBR rings through the BDP, IPv4/TCP/UDP/ICMP/IGMP checksum checking (TCSR, TL4CR.DPCE) and insertion (TL4CR.EHCI), TSR/TIER interrupts, RPR and SP |
 | DMA arbitration | §4.6.2 | TOE and software DMA requests raise INT2 and DBAR.BUS_REQ; the transfers run when software sets BUS_GR |
 | Software DMA | §4.7.3 | SDSSAR/SDTSAR/SDBCR/SDCSR, ring-aware source (SAIR) and target (TAIT), SDSTSR.SDC and INT5 |
@@ -151,26 +153,80 @@ A watchdog reset sets WDCON.WTRF and keeps EWT enabled, while software resets pr
 | Uplink | None. Frames for any other address go nowhere, so uploads never leave the host. |
 | Port forwards | Each host connection to a forwarded port becomes a virtual router connection to the module. Bytes flow both ways until either side closes. |
 
-The LAN polls once per millisecond of simulated time and uses the simulated clock for its TCP timers. The run sleeps whenever simulated time gets more than 5 ms ahead of real time, so the firmware's timeouts match the browser's. A run that cannot keep up falls behind real time instead.
+The LAN polls once per millisecond of simulated time and uses the simulated clock for its TCP timers. The run sleeps whenever simulated time gets more than 5 ms ahead of real time, so the firmware's timeouts match the browser's. A run that falls more than 5 ms behind, because it cannot keep up or the computer is busy, carries on from there. It does not run faster than real time to catch up, which would shorten the delays that host programs measure. Each closed connection's line on stderr gives how long it lasted in simulated time.
 
 ### What the image does
 
 The image drives the TOE in transparent mode: whole Ethernet frames pass through, its own uIP stack handles ARP and TCP, and the TOE checks and inserts the checksums (`TL2CR = 0xAA`, `TL4CR = 0x0B`). Its Buffer Descriptor Page is at xDATA `0x5700`, with a 24-page receive ring at `0x5800–0x6FFF` and a 16-page transmit ring at `0x7000–0x7FFF`. The main loop at `0x04683A` dequeues received packets until the receive ring is empty (`0x0354C9`). Sending a packet waits for TL4CMR.SP to clear, then sets it again (`0x04E371`). The INT4 handler at `0x04996D` reads PISS1R and services the link (`0x04F53F`) and TOE (`0x04F060`) events.
 
-The MAC address is `00-00-00-00-00-00`. On a real module the boot-time I²C EEPROM loads MACAR, and the simulator loads no EEPROM. The virtual LAN works with this address. A real network would not.
+The image's web server serves four connections at a time. While four are open, it accepts a further connection and then resets it without a response. Through the virtual router, the host program sees the connection close instead.
+
+### The MAC address
+
+The image never writes MACAR during startup: it reads the MAC address from it at `0x034BCA`. On a real module, something that runs before the image has loaded it with the module's ASIX-assigned address (`00-0E-C6-…`): the configuration EEPROM's Node ID (Table 6), or the vendor boot loader. Which of the two, and where the address is stored, is not known. The simulator loads no EEPROM, so MACAR reads 0 and the module uses `00-00-00-00-00-00` unless `--mac` sets an address. The address survives every reset, as an EEPROM-loaded one does ("Reset value is determined by the I2C EEPROM"). The virtual LAN works with the all-zero address. A real network would not.
+
+MACAR holds the address with its first octet in NODE_ADDR 5, the most significant byte. The image reads MDR least significant byte first, as §4.15 specifies, into the end of a buffer (`0x04B567`), then sends that buffer from its start as its own address. The datasheet's unicast filtering figure instead pairs NODE_ADDR 0 with the first octet received. That reading would make a real module reject frames addressed to it, because the image does not enable RCR.PRO.
+
+### The receive ring end
+
+The image clears TL4CR.ERCB, so every received packet must be stored contiguously in the receive ring (§4.14). The datasheet does not say what the TOE does with a packet that does not fit between RTPR and the ring's last page. `--receive-ring-end` selects a behavior:
+
+| Value | Behavior |
+| --- | --- |
+| `skip` (default) | Write a zero-length record from RTPR to the ring's end whose next-packet pointer is the ring's start, then store the packet at the start. The image frees zero-length records without handing them on (`0x0355CD`). |
+| `fault` | Stop the run. |
+| `drop` | Drop the packet and leave RTPR where it is. |
+| `halt` | Stop receiving as if the ring were full (TSR.RPBRF) until software sets TL4CMR.RPR. |
+
+A real module answered every request whatever its size (see [Comparing with a real module](#comparing-with-a-real-module)), which rules out `fault`, `drop` and `halt`. A TOE that stored the packet across the ring's end, as if ERCB were set, also served every request in a trial build of the simulator. Such a TOE would break §4.14's rule that packets are stored contiguously, so the simulator does not offer it.
 
 ### What stops the run
 
 These cases stop with a fault, because the datasheet does not say what the hardware does or because the image never uses them:
 
 - TOE non-transparent mode, VLAN tags, SNAP and PPPoE.
-- A received packet that does not fit before the end of the receive ring while TL4CR.ERCB is clear (`receive packet past REPP with TL4CR.ERCB clear`). The image clears ERCB. §4.14 says such packets are always stored contiguously, but not what the TOE does when the pages before REPP are too few. Requests of more than about 250 bytes, which browsers send, can reach this case.
+- With `--receive-ring-end fault`, a received packet that does not fit before the end of the receive ring while TL4CR.ERCB is clear (`receive packet past REPP with TL4CR.ERCB clear`).
 - The MAC's packet buffer debug access (RTSCR, RTSDR).
 - Software DMA requests that end in DMAERR: a count of 0, equal or overlapping blocks, or a ring-aware address outside its ring.
 
 ### Load
 
-The receive loop at `0x04683A` returns to the main loop, where the image restarts the watchdog (`0x04FDEA`), only when the receive ring is empty. The image does not enable the watchdog interrupt (EIE.5), and the watchdog interval is 2^26 clocks (0.67 s at 100 MHz). If packets keep arriving for 0.67 s, which several pages loading at once can cause, the watchdog resets the module. The image then meets the watchdog reset problem in [Resets](#hardware-model) and does not recover. Single pages load without this.
+The receive loop at `0x04683A` returns to the main loop, where the image restarts the watchdog (`0x04FDEA`), only when the receive ring is empty. The image does not enable the watchdog interrupt (EIE.5), and the watchdog interval is 2^26 clocks (0.67 s at 100 MHz). A test harness that answers the module instantly in simulated time can keep the ring busy for that long, and the watchdog then resets the module. Clients that keep to real time do not. Up to 16 concurrent page loads leave both the simulated module and a real one serving (see [Comparing with a real module](#comparing-with-a-real-module)), and bursts of six different pages at once, as a browser sends, leave the simulated module serving.
+
+### Comparing with a real module
+
+`observerip-probe` measures any ObserverIP web server, simulated or real, with `GET` requests for one page that has no query, so it never changes the module's settings:
+
+```sh
+target/release/observerip-probe timing http://192.168.0.50          # 10 fetches of /livedata.htm, one at a time
+target/release/observerip-probe sweep http://192.168.0.50           # requests filling 1 to 5 receive ring pages
+target/release/observerip-probe load http://192.168.0.50 --max-concurrency 16 --rounds 20
+target/release/observerip-probe sweep http://127.0.0.1:8080         # the same against a simulator run with --forward 8080:80
+```
+
+The sweep sends its five request sizes in a different order each round. Every page fetch moves the receive ring by the same number of pages, so a fixed order would keep revisiting a few ring positions on a quiet network and might never reach the ring's end. The load test raises the number of concurrent requests and checks after each level that the page is still served. If it is not, the probe waits up to 120 s for it to come back.
+
+A real module running 4.6.2 on a home LAN, measured from macOS, compared with the simulator at 100 MHz with the default `--receive-ring-end skip`:
+
+| Test | Real module | Simulator |
+| --- | --- | --- |
+| `timing`: first byte, median | 37 ms | 17 ms |
+| `timing`: whole page, median | 883 ms | 514 ms |
+| `sweep`, 24 rounds and 12 rounds | 120 of 120 served, none slow | 60 of 60 served, each in 518–526 ms of simulated time |
+| `load`: 1, 2 and 4 at once, 20 rounds each | All served | All served |
+| `load`: 8 at once, 20 rounds | 80 of 160 served; the rest reset after 90–180 ms | 80 of 160 served; the rest closed after 62–85 ms |
+| `load`: 16 at once, 20 rounds | 80 of 320 served; the rest reset after 127–1,098 ms | 80 of 320 served; the rest closed after 74–151 ms |
+| After `load` | Still served | Still served |
+
+The same sweep against the other ring-end behaviors in the simulator:
+
+| `--receive-ring-end` | 12 rounds of `sweep` |
+| --- | --- |
+| `fault` | The run stops in round 2, at a 5-page request |
+| `drop` | 2 requests fail and 2 take up to 7.5 s, waiting for other traffic to move RTPR past the ring's end |
+| `halt` | The module stops answering in round 2, and watchdog resets follow |
+
+Times differ between the two columns for reasons other than the CPU. The module's peer is macOS on a real LAN in one column and the virtual router in the other, and the two acknowledge the module's segments at different speeds. Running the simulator at 50 MHz changed neither the first-byte time nor how quickly the extra connections closed, so these timings do not settle the [system clock](#board-facts).
 
 ## Board facts
 
@@ -178,7 +234,7 @@ The receive loop at `0x04683A` returns to the main loop, where the image restart
 | --- | --- | --- |
 | System clock | 100 MHz | `docs/DEVICE.md` reports the 100 MHz part. The image supports all three settings (it reads CSREPR.SCS at `0x03FEF5`, `0x03FF40`, `0x043677` and `0x04D986`), so the board's SYSCK_SEL pins are not confirmed. |
 | PMS (external program SRAM) | 0 | `docs/DEVICE.md`: no memory outside the chip |
-| ICD (boot-time I2C EEPROM) | 1, disabled | No EEPROM is loaded at boot, so MACAR, TSIAR and TSMR read 0 |
+| ICD (boot-time I2C EEPROM) | 1, disabled | No EEPROM is loaded at boot, so TSIAR and TSMR read 0 and MACAR holds `--mac`. A real module starts the image with its MAC address in MACAR, which the EEPROM or the vendor boot loader puts there. |
 
 ## Verification
 
@@ -192,7 +248,7 @@ OBSERVERIP_FIRMWARE=/path/to/WH26x2_v4.6.2_0xB064B0E2.bin \
 | `firmware_boot` | Executes the main-loop back edge and verifies a UART interrupt trace. Cold and warm CLI boots at 25, 50, and 100 MHz reach service initialization, accept saved configuration on the second boot, and preserve the loaded firmware bytes. |
 | `ucsim_lockstep` | From the firmware's FLAT entry, compares PC, the active R0–R7 bank, A, B, SP, both DPTRs, and PSW excluding parity against µCsim 0.9.9's DS390F model after each of 169,357 instructions. Compares internal RAM and xDATA at the handoff, then checks the simulator's jump to `0x02D8EC`. |
 | `ucsim_differential` | 40 seeds of random instruction sequences match µCsim step by step |
-| `livedata` | A cold boot with `--forward 127.0.0.1:0:80` takes the DHCP lease and serves `/livedata.htm` with `HTTP/1.0 200 OK` and the `CurrTime` field |
+| `livedata` | A cold boot with `--forward 127.0.0.1:0:80` and `--mac` takes the DHCP lease under that address and serves `/livedata.htm` with `HTTP/1.0 200 OK` and the `CurrTime` field, then serves ten 1200-byte requests, at least one of which reaches the end of the receive ring. With `--receive-ring-end fault` the run stops at one of them. |
 
 The lockstep tests need `ucsim_51` from SDCC. The [µCsim probe](ObserverIP-uCsim-POC.md) reports 169,358 instructions because µCsim counts the breakpoint hit as an instruction.
 
@@ -206,6 +262,6 @@ Comparing against µCsim exposed these µCsim quirks:
 
 - **System clock.** The SYSCK_SEL setting of the ObserverIP board needs confirming; see [Board facts](#board-facts).
 - **PUSH and POP in FLAT mode.** The datasheet lists PUSH, POP and RET among the instructions that differ in FLAT mode without saying how. The core treats PUSH and POP as in LARGE mode, which matches µCsim and the image's startup; the ASIX CPU instruction guide, which is not public, would settle it.
-- **MAC address.** MACAR reads 0 because the simulator loads no boot-time EEPROM, and the console shows `MAC Addr: 00 00 00 00 00 00`. The EEPROM's contents on a real module are not known.
-- **Receive ring end with TL4CR.ERCB clear.** See [What stops the run](#what-stops-the-run). The image tolerates zero-length records in its receive ring (`0x0355CD`), which fits a TOE that writes a skip record and wraps, but the datasheet does not say so and the ASIX driver sources are not public.
-- **Watchdog recovery.** Under sustained traffic the image's watchdog resets it (see [Load](#load)), and the simulator cannot reproduce the recovery, which depends on the vendor boot loader.
+- **MAC address source.** Whether a real module's configuration EEPROM or its vendor boot loader loads MACAR, and from where; see [the MAC address](#the-mac-address). Opening a module to look for an 8-pin EEPROM beside the AX11015 would settle it.
+- **Receive ring end.** A real module rules out dropping or halting, and the simulator writes a skip record. A TOE that stores the packet across the ring's end looks the same to the image; see [The receive ring end](#the-receive-ring-end).
+- **Watchdog recovery.** After a watchdog reset the image does not recover in the simulator, which depends on what the vendor boot loader does.

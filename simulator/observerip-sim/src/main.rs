@@ -22,6 +22,7 @@ use observerip_sim::disasm;
 use observerip_sim::image::{ENTRY_ADDRESS, FLASH_SIZE, FirmwareImage};
 use observerip_sim::machine::{Machine, StepError};
 use observerip_sim::net::{DEFAULT_LEASE, VirtualLan};
+use observerip_sim::periph::toe::RingEnd;
 
 const USAGE: &str = "\
 Usage:
@@ -32,6 +33,8 @@ Usage:
                      [--max-instructions N] [--clock-mhz 25|50|100]
                      [--break ADDR]... [--trace N]
                      [--forward [HOST:]PORT:MODULE_PORT]...
+                     [--mac XX-XX-XX-XX-XX-XX]
+                     [--receive-ring-end fault|skip|drop|halt]
 
 `run` prints the firmware's UART0 console on stdout and diagnostics on stderr.
 Flash starts as the boot region (the built-in shim, or --boot-image) followed
@@ -44,6 +47,12 @@ exists the run boots from it instead, and the firmware image is left out.
 defaults to 127.0.0.1) to MODULE_PORT on the module. With --forward the run
 keeps to real time and has no instruction limit unless --max-instructions sets
 one: stop it with Ctrl-C.
+--mac sets the MAC address the module finds in MACAR (default all zero).
+--receive-ring-end chooses what the TOE does with a received packet that does
+not fit before the end of its ring while TL4CR.ERCB is clear, which the
+datasheet leaves open: write a skip record and wrap (skip, the default, which
+matches a real module), stop the run (fault), drop the packet (drop), or stop
+receiving (halt).
 
 `upgrade-shim` writes a new flash state with the FARM reset fix for the old built-in shim.";
 
@@ -52,7 +61,8 @@ const DEFAULT_MAX_INSTRUCTIONS: u64 = 100_000_000;
 /// Simulated time between virtual LAN polls.
 const LAN_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
-/// How far simulated time may run ahead of real time before the run waits.
+/// How far simulated time may run ahead of or behind real time before the run
+/// waits or gives up the lost time.
 const PACING_SLACK: Duration = Duration::from_millis(5);
 
 /// The SYSCK_SEL setting `docs/DEVICE.md` reports for the ObserverIP's SoC.
@@ -160,6 +170,8 @@ struct RunOptions {
     breakpoints: Vec<u32>,
     trace_len: usize,
     forwards: Vec<PortForward>,
+    mac_address: [u8; 6],
+    ring_end: RingEnd,
 }
 
 /// A `--forward` option: a host address and the module port it leads to.
@@ -212,6 +224,8 @@ impl RunOptions {
             breakpoints: Vec::new(),
             trace_len: 0,
             forwards: Vec::new(),
+            mac_address: [0; 6],
+            ring_end: RingEnd::default(),
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -221,6 +235,8 @@ impl RunOptions {
                     options.max_instructions = Some(parse_number(value()?)?);
                 }
                 Some("--forward") => options.forwards.push(PortForward::parse(value()?)?),
+                Some("--mac") => options.mac_address = parse_mac_address(value()?)?,
+                Some("--receive-ring-end") => options.ring_end = parse_ring_end(value()?)?,
                 Some("--break") => options
                     .breakpoints
                     .push(u32::try_from(parse_number(value()?)?)?),
@@ -280,6 +296,42 @@ impl RunOptions {
             None => BootRegion::Synthetic,
         };
         Ok(image.flash_contents(&boot.bytes()))
+    }
+}
+
+/// Parses six hexadecimal octets separated by `-` or `:`.
+fn parse_mac_address(text: &OsString) -> Result<[u8; 6], Box<dyn Error>> {
+    let text = text.to_str().ok_or("--mac takes ASCII")?;
+    let invalid = || format!("--mac {text}: expected six octets such as 00-0E-C6-00-00-01");
+    let mut address = [0; 6];
+    let mut octets = text.split(['-', ':']);
+    for byte in &mut address {
+        let octet = octets.next().ok_or_else(invalid)?;
+        if octet.len() != 2 {
+            return Err(invalid().into());
+        }
+        *byte = u8::from_str_radix(octet, 16).map_err(|_| invalid())?;
+    }
+    if octets.next().is_some() {
+        return Err(invalid().into());
+    }
+    if address[0] & 1 != 0 {
+        return Err(format!("--mac {text}: a MAC address cannot be multicast").into());
+    }
+    Ok(address)
+}
+
+fn parse_ring_end(text: &OsString) -> Result<RingEnd, Box<dyn Error>> {
+    match text.to_str() {
+        Some("fault") => Ok(RingEnd::Fault),
+        Some("skip") => Ok(RingEnd::Skip),
+        Some("drop") => Ok(RingEnd::Drop),
+        Some("halt") => Ok(RingEnd::Halt),
+        _ => Err(format!(
+            "--receive-ring-end {}: expected fault, skip, drop or halt",
+            text.display()
+        )
+        .into()),
     }
 }
 
@@ -443,17 +495,44 @@ impl Network {
         for event in self.lan.take_events() {
             eprintln!("observerip-sim: {event}");
         }
-        let elapsed = self.started.elapsed();
-        if simulated > elapsed + PACING_SLACK {
-            thread::sleep(simulated - elapsed);
+        let now = Instant::now();
+        match pace(now.duration_since(self.started), simulated) {
+            Pace::Wait(ahead) => thread::sleep(ahead),
+            Pace::GiveUp(behind) => self.started += behind,
+            Pace::Continue => {}
         }
+    }
+}
+
+/// What keeping to real time asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    /// Simulated time is this far ahead: wait.
+    Wait(Duration),
+    /// Simulated time is this far behind, because the run could not keep up:
+    /// carry on from here rather than run faster than real time to catch up,
+    /// which would shorten every delay the host programs see.
+    GiveUp(Duration),
+    Continue,
+}
+
+fn pace(elapsed: Duration, simulated: Duration) -> Pace {
+    if simulated > elapsed + PACING_SLACK {
+        Pace::Wait(simulated - elapsed)
+    } else if elapsed > simulated + PACING_SLACK {
+        Pace::GiveUp(elapsed - simulated)
+    } else {
+        Pace::Continue
     }
 }
 
 fn simulate(args: &[OsString]) -> CliResult {
     let options = RunOptions::parse(args)?;
     let max_instructions = options.instruction_limit();
-    let mut machine = Machine::new(Board::new(options.initial_flash()?, options.clock));
+    let mut board = Board::new(options.initial_flash()?, options.clock);
+    board.set_mac_address(options.mac_address);
+    board.set_receive_ring_end(options.ring_end);
+    let mut machine = Machine::new(board);
     let mut network = Network::open(&options)?;
     let mut stdout = io::stdout().lock();
     let mut trace = VecDeque::new();
@@ -577,6 +656,35 @@ mod tests {
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn pacing_waits_when_ahead_and_gives_up_lost_time() {
+        let ms = Duration::from_millis;
+        assert_eq!(pace(ms(100), ms(150)), Pace::Wait(ms(50)));
+        assert_eq!(pace(ms(100), ms(103)), Pace::Continue);
+        assert_eq!(pace(ms(100), ms(97)), Pace::Continue);
+        assert_eq!(pace(ms(900), ms(150)), Pace::GiveUp(ms(750)));
+    }
+
+    #[test]
+    fn network_hardware_options_parse() {
+        let mac = |text: &str| parse_mac_address(&OsString::from(text)).ok();
+        let expected = [0x00, 0x0E, 0xC6, 0x00, 0x00, 0x01];
+        assert_eq!(mac("00-0E-C6-00-00-01"), Some(expected));
+        assert_eq!(mac("00:0e:c6:00:00:01"), Some(expected));
+        for invalid in [
+            "00-0E-C6-00-00",
+            "00-0E-C6-00-00-01-02",
+            "0-0E-C6-00-00-01",
+            "01-00-5E-00-00-01",
+        ] {
+            assert_eq!(mac(invalid), None, "{invalid}");
+        }
+        let ring_end = |text: &str| parse_ring_end(&OsString::from(text)).ok();
+        assert_eq!(ring_end("skip"), Some(RingEnd::Skip));
+        assert_eq!(ring_end("halt"), Some(RingEnd::Halt));
+        assert_eq!(ring_end("wrap"), None);
     }
 
     #[test]
