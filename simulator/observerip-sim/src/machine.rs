@@ -53,11 +53,17 @@ impl Error for StepError {
 }
 
 /// A CPU core and the board it runs on.
+///
+/// A software reboot takes effect after the instruction that follows its
+/// CSREPR.SW_RBT write; see [`Machine::step`].
 #[derive(Debug)]
 pub struct Machine {
     cpu: Cpu,
     board: Board,
     reset: Option<Reset>,
+    /// A software reboot requested by an earlier instruction, applied once the
+    /// next instruction has run.
+    reboot_pending: bool,
 }
 
 impl Machine {
@@ -68,6 +74,7 @@ impl Machine {
             cpu: Cpu::new(),
             board,
             reset: None,
+            reboot_pending: false,
         }
     }
 
@@ -95,6 +102,13 @@ impl Machine {
 
     /// Executes one instruction or interrupt entry.
     ///
+    /// A software or watchdog reset applies as soon as the step that requested it
+    /// ends. A software reboot applies one instruction later: the 4.6.2 image writes
+    /// CSREPR.SW_RBT at `0x03FFA3` and clears WDCON.WTRF in the next instruction,
+    /// and it reboots forever if that clear never runs. The datasheet gives no
+    /// latency for SW_RBT; one instruction is the project's ruling. Interrupt entries
+    /// do not count as that instruction, and any other reset replaces the reboot.
+    ///
     /// # Errors
     ///
     /// Returns an error if the opcode is undefined or the step touched hardware that
@@ -113,15 +127,24 @@ impl Machine {
         })?;
         let clocks = self.cpu.clocks() - start;
         self.board.tick(clocks, self.cpu.ckcon(), self.cpu.pcon());
-        if let Some(kind) = self.board.take_reset() {
-            self.cpu.reset();
-            self.board.reset(kind);
-            self.reset = Some(kind);
+        let reboot_due = self.reboot_pending && matches!(step, Step::Instruction { .. });
+        match self.board.take_reset() {
+            Some(Reset::Reboot) if !reboot_due => self.reboot_pending = true,
+            Some(kind) => self.apply_reset(kind),
+            None if reboot_due => self.apply_reset(Reset::Reboot),
+            None => {}
         }
         match self.board.take_fault() {
             Some(fault) => Err(StepError::Fault { step, fault }),
             None => Ok(step),
         }
+    }
+
+    fn apply_reset(&mut self, kind: Reset) {
+        self.reboot_pending = false;
+        self.cpu.reset();
+        self.board.reset(kind);
+        self.reset = Some(kind);
     }
 
     /// Removes and returns the last reset the machine applied since the previous
@@ -223,6 +246,56 @@ mod tests {
         assert_eq!(registers.sp, 0x07);
         assert_eq!(registers.mode, AddressMode::Large);
         assert_eq!(machine.cpu().iram()[0x30], 0x5A);
+    }
+
+    #[test]
+    fn software_reboot_lets_the_next_instruction_run_first() {
+        let mut flash = vec![ERASED; FLASH_SIZE].into_boxed_slice();
+        let program = [
+            0x75, 0x8F, 0x02, // MOV CSREPR,#0x02  (SW_RBT)
+            0x75, 0x30, 0x5A, // MOV 0x30,#0x5A  (runs before the reboot)
+            0x75, 0x31, 0xA5, // MOV 0x31,#0xA5  (never runs)
+        ];
+        flash[..program.len()].copy_from_slice(&program);
+        let mut machine = Machine::new(Board::new(flash, SystemClock::Mhz100));
+        machine.step().expect("request the reboot");
+        assert_eq!(machine.take_reset(), None, "not yet");
+        assert_eq!(machine.cpu().pc(), 3);
+        machine.step().expect("run the next instruction");
+        assert_eq!(machine.take_reset(), Some(Reset::Reboot));
+        assert_eq!(machine.cpu().pc(), 0);
+        assert_eq!(machine.cpu().iram()[0x30], 0x5A);
+        assert_eq!(machine.cpu().iram()[0x31], 0x00);
+    }
+
+    #[test]
+    fn software_reboot_waits_for_an_instruction_past_an_interrupt_entry() {
+        let mut flash = vec![ERASED; FLASH_SIZE].into_boxed_slice();
+        let program = [
+            0x75, 0x98, 0x02, // MOV SCON0,#TI  (UART0 request, masked)
+            0x75, 0xA8, 0x90, // MOV IE,#EA|ES0  (the next instruction still runs)
+            0x75, 0x8F, 0x02, // MOV CSREPR,#0x02  (SW_RBT)
+            0x75, 0x31, 0xA5, // MOV 0x31,#0xA5  (never runs)
+        ];
+        flash[..program.len()].copy_from_slice(&program);
+        flash[0x23..0x26].copy_from_slice(&[0x75, 0x30, 0x5A]); // MOV 0x30,#0x5A
+        let mut machine = Machine::new(Board::new(flash, SystemClock::Mhz100));
+        for _ in 0..3 {
+            machine.step().expect("request the reboot");
+        }
+        assert_eq!(
+            machine.step().expect("enter the handler"),
+            Step::Interrupt(Interrupt::Uart0)
+        );
+        assert_eq!(
+            machine.take_reset(),
+            None,
+            "an interrupt entry is not the instruction"
+        );
+        machine.step().expect("run the handler's first instruction");
+        assert_eq!(machine.take_reset(), Some(Reset::Reboot));
+        assert_eq!(machine.cpu().iram()[0x30], 0x5A);
+        assert_eq!(machine.cpu().iram()[0x31], 0x00);
     }
 
     /// P2 and IE are among Table 9's "CPU core related" registers, so the watchdog

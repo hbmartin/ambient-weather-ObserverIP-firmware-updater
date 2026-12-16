@@ -31,6 +31,25 @@ fn legacy_flash() -> Vec<u8> {
     flash
 }
 
+/// The legacy shim with the FARM reset fix, which still entered the image directly.
+fn farm_fixed_flash() -> Vec<u8> {
+    let mut flash = legacy_flash();
+    flash[0x7C..0x80].copy_from_slice(&[0x02, 0x00, 0x60, 0x1F]); // LJMP 0x00601F
+    flash[0x70..0x7C].copy_from_slice(&[
+        0x53, 0x8F, 0xFB, // ANL CSREPR,#~FARM
+        0x75, 0xEB, 0xAA, // MOV TA,#0xAA
+        0x75, 0xEB, 0x55, // MOV TA,#0x55
+        0x75, 0x9D, 0x02, // MOV ACON,#0x02
+    ]);
+    flash
+}
+
+fn current_boot_sector() -> Vec<u8> {
+    let mut sector = boot::synthetic();
+    sector.resize(PROGRAM_SRAM_SIZE, ERASED);
+    sector
+}
+
 fn upgrade_shim(source: &Path, destination: &Path) -> Command {
     let mut command = sim();
     command.arg("upgrade-shim").arg(source).arg(destination);
@@ -49,69 +68,74 @@ fn firmware(directory: &ScratchDir, len: usize) -> PathBuf {
 }
 
 #[test]
-fn upgrades_a_legacy_flash_copy_that_reenters_the_firmware_after_watchdog_reset() {
+fn upgrades_earlier_flash_copies_that_reenter_the_firmware_after_watchdog_reset() {
     const CODE: usize = 0x8000;
-    let directory = ScratchDir::new("upgrade-shim");
-    let source = directory.path().join("module.flash");
-    let destination = directory.path().join("module-upgraded.flash");
-    let mut legacy = legacy_flash();
-    legacy[0x4000] = 0x5A;
-    legacy[0x5FFF] = 0x35;
-    legacy[FLASH_SIZE - 1] = 0x42;
-    let entry = usize::try_from(ENTRY_ADDRESS).expect("small");
-    legacy[entry..entry + 4].copy_from_slice(&[0x02, 0x00, 0x80, 0x00]);
-    let fixture = [
-        0x20, 0xDA, 0x0E, // JB WDCON.2,done
-        0x43, 0x8F, 0x04, // ORL CSREPR,#FARM
-        0x75, 0xEB, 0xAA, // MOV TA,#0xAA
-        0x75, 0xEB, 0x55, // MOV TA,#0x55
-        0x75, 0xD8, 0x03, // MOV WDCON,#EWT|RWT
-        0x80, 0xFE, // SJMP $
-    ];
-    legacy[CODE..CODE + fixture.len()].copy_from_slice(&fixture);
-    fs::write(&source, &legacy).expect("write legacy state");
+    for (name, earlier) in [("legacy", legacy_flash()), ("farm", farm_fixed_flash())] {
+        let directory = ScratchDir::new(&format!("upgrade-shim-{name}"));
+        let source = directory.path().join("module.flash");
+        let destination = directory.path().join("module-upgraded.flash");
+        let mut earlier = earlier;
+        earlier[0x4000] = 0x5A;
+        earlier[0x5FFF] = 0x35;
+        earlier[FLASH_SIZE - 1] = 0x42;
+        let entry = usize::try_from(ENTRY_ADDRESS).expect("small");
+        earlier[entry..entry + 4].copy_from_slice(&[0x02, 0x00, 0x80, 0x00]);
+        let fixture = [
+            0x20, 0xDA, 0x0E, // JB WDCON.2,done
+            0x43, 0x8F, 0x04, // ORL CSREPR,#FARM
+            0x75, 0xEB, 0xAA, // MOV TA,#0xAA
+            0x75, 0xEB, 0x55, // MOV TA,#0x55
+            0x75, 0xD8, 0x03, // MOV WDCON,#EWT|RWT
+            0x80, 0xFE, // SJMP $
+        ];
+        earlier[CODE..CODE + fixture.len()].copy_from_slice(&fixture);
+        fs::write(&source, &earlier).expect("write earlier state");
 
-    let (output, diagnostics) = diag(
-        sim()
-            .args(["run", "--flash-state"])
-            .arg(&source)
-            .args(["--max-instructions", "0"]),
-    );
-    assert!(output.status.success(), "{diagnostics}");
-    assert!(fs::read(&source).expect("read legacy state") == legacy);
+        let (output, diagnostics) = diag(
+            sim()
+                .args(["run", "--flash-state"])
+                .arg(&source)
+                .args(["--max-instructions", "0"]),
+        );
+        assert!(output.status.success(), "{name}: {diagnostics}");
+        assert!(fs::read(&source).expect("read earlier state") == earlier);
 
-    let (output, diagnostics) = diag(&mut upgrade_shim(&source, &destination));
-    assert!(output.status.success(), "{diagnostics}");
-    assert!(fs::read(&source).expect("read the source after upgrading") == legacy);
-    let mut expected = legacy;
-    expected[0x70..0x80].copy_from_slice(&boot::synthetic()[0x70..0x80]);
-    assert!(fs::read(&destination).expect("read upgraded state") == expected);
-    #[cfg(unix)]
-    assert_eq!(
-        fs::metadata(&destination)
-            .expect("state")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
+        let (output, diagnostics) = diag(&mut upgrade_shim(&source, &destination));
+        assert!(output.status.success(), "{name}: {diagnostics}");
+        assert!(fs::read(&source).expect("read the source after upgrading") == earlier);
+        let mut expected = earlier;
+        expected[..PROGRAM_SRAM_SIZE].copy_from_slice(&current_boot_sector());
+        assert!(
+            fs::read(&destination).expect("read upgraded state") == expected,
+            "{name}: the upgraded boot sector is the current shim"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&destination)
+                .expect("state")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
 
-    let (output, diagnostics) = diag(
-        sim()
-            .args(["run", "--flash-state"])
-            .arg(&destination)
-            .args(["--break", "0x8011", "--max-instructions", "1000000"]),
-    );
-    assert!(output.status.success(), "{diagnostics}");
-    assert!(
-        diagnostics.contains("breakpoint at 0x008011"),
-        "{diagnostics}"
-    );
-    assert_eq!(
-        diagnostics.matches("watchdog reset after").count(),
-        1,
-        "{diagnostics}"
-    );
+        let (output, diagnostics) = diag(
+            sim()
+                .args(["run", "--flash-state"])
+                .arg(&destination)
+                .args(["--break", "0x8011", "--max-instructions", "1000000"]),
+        );
+        assert!(output.status.success(), "{name}: {diagnostics}");
+        assert!(
+            diagnostics.contains("breakpoint at 0x008011"),
+            "{name}: {diagnostics}"
+        );
+        assert_eq!(
+            diagnostics.matches("watchdog reset after").count(),
+            1,
+            "{name}: {diagnostics}"
+        );
+    }
 }
 
 #[test]
@@ -121,13 +145,12 @@ fn rejects_invalid_unknown_and_already_upgraded_flash_states() {
     let destination = directory.path().join("destination.flash");
     let mut custom = legacy_flash();
     custom[PROGRAM_SRAM_SIZE - 1] ^= 1;
-    let current_shim = boot::synthetic();
     let mut current = vec![ERASED; FLASH_SIZE];
-    current[..current_shim.len()].copy_from_slice(&current_shim);
+    current[..PROGRAM_SRAM_SIZE].copy_from_slice(&current_boot_sector());
     for (flash, diagnostic) in [
         (vec![ERASED; FLASH_SIZE - 1], "524288 of a flash state"),
-        (custom, "does not contain the recognized legacy boot shim"),
-        (current, "already has the FARM reset fix"),
+        (custom, "does not contain a recognized earlier boot shim"),
+        (current, "already has the current boot shim"),
     ] {
         fs::write(&source, &flash).expect("write state to reject");
         let (output, diagnostics) = diag(&mut upgrade_shim(&source, &destination));
@@ -167,7 +190,7 @@ fn upgrade_never_replaces_an_existing_destination() {
     );
     let winner = if first_won { &first } else { &second };
     let mut expected = fs::read(winner).expect("read the winning source");
-    expected[0x70..0x80].copy_from_slice(&boot::synthetic()[0x70..0x80]);
+    expected[..PROGRAM_SRAM_SIZE].copy_from_slice(&current_boot_sector());
     assert!(fs::read(&destination).expect("read the destination") == expected);
 
     let (output, diagnostics) = diag(&mut upgrade_shim(&second, &destination));

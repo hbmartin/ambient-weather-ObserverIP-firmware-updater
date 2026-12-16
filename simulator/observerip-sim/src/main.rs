@@ -54,7 +54,8 @@ datasheet leaves open: write a skip record and wrap (skip, the default, which
 matches a real module), stop the run (fault), drop the packet (drop), or stop
 receiving (halt).
 
-`upgrade-shim` writes a new flash state with the FARM reset fix for the old built-in shim.";
+`upgrade-shim` writes a new flash state with the current built-in shim, for a state
+saved with an earlier one (before the FARM reset fix or the watchdog reset handling).";
 
 const DEFAULT_MAX_INSTRUCTIONS: u64 = 100_000_000;
 
@@ -351,14 +352,32 @@ fn load_flash_state(path: &Path) -> Result<Box<[u8]>, Box<dyn Error>> {
 fn upgrade_shim(args: &[OsString]) -> CliResult {
     // SA0 from a flash state created by the simulator at cd4c71a, including erased bytes.
     const LEGACY_SHIM: &[u8; PROGRAM_SRAM_SIZE] = include_bytes!("boot/pre-farm-shim.rom");
+    // The shim's layout in each generation, fixed here independent of future
+    // shim layouts: the reset slot, and the watchdog routine it now enters.
     const RESET_START: usize = 0x70;
-    // Fixed to the reset slot in that shim, independent of future shim layouts.
-    const RESET_CODE: [u8; 16] = [
+    const WATCHDOG_START: usize = 0x90;
+    // The reset slot with the FARM fix (0c3dc78), entering the image directly.
+    const FARM_RESET_CODE: [u8; 16] = [
         0x53, 0x8F, 0xFB, // ANL CSREPR,#~FARM
         0x75, 0xEB, 0xAA, // MOV TA,#0xAA
         0x75, 0xEB, 0x55, // MOV TA,#0x55
         0x75, 0x9D, 0x02, // MOV ACON,#0x02 (FLAT mode)
         0x02, 0x00, 0x60, 0x1F, // LJMP 0x00601F
+    ];
+    // The current reset slot, entering the image through the watchdog routine.
+    const RESET_CODE: [u8; 16] = [
+        0x53, 0x8F, 0xFB, // ANL CSREPR,#~FARM
+        0x75, 0xEB, 0xAA, // MOV TA,#0xAA
+        0x75, 0xEB, 0x55, // MOV TA,#0x55
+        0x75, 0x9D, 0x02, // MOV ACON,#0x02 (FLAT mode)
+        0x02, 0x00, 0x00, 0x90, // LJMP 0x000090
+    ];
+    const WATCHDOG_CODE: [u8; 15] = [
+        0x30, 0xDA, 0x08, // JNB WDCON.2,enter (WTRF: after a watchdog reset only)
+        0x75, 0xEB, 0xAA, // MOV TA,#0xAA
+        0x75, 0xEB, 0x55, // MOV TA,#0x55
+        0xC2, 0xD9, // CLR WDCON.1 (EWT)
+        0x02, 0x00, 0x60, 0x1F, // enter: LJMP 0x00601F
     ];
     let [source, destination] = args else {
         return Err(USAGE.into());
@@ -366,20 +385,24 @@ fn upgrade_shim(args: &[OsString]) -> CliResult {
     let source = Path::new(source);
     let destination = Path::new(destination);
     let mut flash = load_flash_state(source)?;
-    let reset_slot = RESET_START..RESET_START + RESET_CODE.len();
-    let boot_sector = &flash[..PROGRAM_SRAM_SIZE];
-    if boot_sector != LEGACY_SHIM {
-        let mut upgraded = *LEGACY_SHIM;
-        upgraded[reset_slot].copy_from_slice(&RESET_CODE);
-        let reason = if boot_sector == upgraded {
-            "already has the FARM reset fix"
-        } else {
-            "does not contain the recognized legacy boot shim"
-        };
-        return Err(format!("{} {reason}", source.display()).into());
+    let mut farm_fixed = *LEGACY_SHIM;
+    farm_fixed[RESET_START..RESET_START + FARM_RESET_CODE.len()].copy_from_slice(&FARM_RESET_CODE);
+    let mut current = *LEGACY_SHIM;
+    current[RESET_START..RESET_START + RESET_CODE.len()].copy_from_slice(&RESET_CODE);
+    current[WATCHDOG_START..WATCHDOG_START + WATCHDOG_CODE.len()].copy_from_slice(&WATCHDOG_CODE);
+    let boot_sector = &mut flash[..PROGRAM_SRAM_SIZE];
+    if *boot_sector == current {
+        return Err(format!("{} already has the current boot shim", source.display()).into());
+    }
+    if *boot_sector != *LEGACY_SHIM && *boot_sector != farm_fixed {
+        return Err(format!(
+            "{} does not contain a recognized earlier boot shim",
+            source.display()
+        )
+        .into());
     }
 
-    flash[reset_slot].copy_from_slice(&RESET_CODE);
+    boot_sector.copy_from_slice(&current);
     save_flash(destination, &flash, FlashPublish::CreateNew)
         .map_err(|error| format!("creating {}: {error}", destination.display()))?;
     println!("Created upgraded flash state at {}", destination.display());

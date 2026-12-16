@@ -11,6 +11,13 @@
 //!   itself uses at `0x009A52`, then jumps there. The simulator keeps FARM across a
 //!   watchdog reset, following the reset split in Figure 50. With FARM set, the
 //!   jump would land in the boot sector.
+//! - **Watchdog reset.** A watchdog reset leaves WDCON.EWT set and CKCON at its
+//!   2^17-clock interval (§4.9.3). The image arms the watchdog only at `0x02DA7C`,
+//!   after the WTRF check at `0x03FFA0` that turns a watchdog reset into a software
+//!   reboot, and it takes about 2.3 million clocks to reach that check. So when
+//!   WDCON.WTRF is set, the shim clears EWT under timed access before entering the
+//!   image, and leaves WTRF for the image to find. The vendor loader's own handling
+//!   is unknown; this is the least the image needs.
 //! - **Interrupt vectors.** Hardware vectors to `0x03 + 8·i` (Table 18). The image
 //!   relocates its vector table to `VECTOR_BASE + v`, so each vector the image
 //!   implements jumps to its relocated slot. `docs/ObserverIP-Simulator.md` records
@@ -65,6 +72,8 @@ pub const CONFIG_SECTOR: std::ops::Range<u32> = 0x4000..0x6000;
 const RESET_CODE: u32 = 0x0070;
 /// Where the shim's INT2 service routine starts.
 const INT2_ROUTINE: u32 = 0x0080;
+/// Where the shim's watchdog-reset handling starts, which the reset code enters.
+const WATCHDOG_ROUTINE: u32 = 0x0090;
 
 const TA: u8 = 0xEB;
 const ACON: u8 = 0x9D;
@@ -72,6 +81,9 @@ const ACON_FLAT: u8 = 0x02;
 const DBAR: u8 = 0x9A;
 const DBAR_BUS_GR: u8 = 0x80;
 const ACC: u8 = 0xE0;
+/// Bit addresses of WDCON.1 (EWT) and WDCON.2 (WTRF).
+const WDCON_EWT: u8 = 0xD9;
+const WDCON_WTRF: u8 = 0xDA;
 /// Bit address of ACC.0, which holds DBAR.BUS_REQ after `MOV A,DBAR`.
 const ACC_0: u8 = 0xE0;
 /// Bit addresses of ACC.5 and ACC.7, which hold Q5 and Q7 of a flash status read.
@@ -410,30 +422,39 @@ pub fn synthetic() -> Vec<u8> {
         0x75, TA, 0x55, // MOV TA,#0x55
         0x75, ACON, ACON_FLAT, // MOV ACON,#0x02  (FLAT mode)
     ];
-    reset.extend_from_slice(&ljmp_flat(ENTRY_ADDRESS));
+    reset.extend_from_slice(&ljmp_flat(WATCHDOG_ROUTINE));
     assert!(
         RESET_CODE + u32::try_from(reset.len()).expect("small") <= INT2_ROUTINE,
         "the reset code must end before the INT2 routine"
     );
     asm.at(RESET_CODE, &reset);
-    asm.at(
-        INT2_ROUTINE,
-        &[
-            0xC0,
-            ACC, // PUSH ACC
-            0x43,
-            DBAR,
-            DBAR_BUS_GR, // ORL DBAR,#0x80  (grant the bus)
-            0xE5,
-            DBAR, // MOV A,DBAR
-            0x20,
-            ACC_0,
-            0xFB, // JB ACC.0,-5  (until BUS_REQ clears)
-            0xD0,
-            ACC,  // POP ACC
-            0x32, // RETI
-        ],
+    let mut watchdog = Routine::new(WATCHDOG_ROUTINE);
+    watchdog.branch(&[0x30, WDCON_WTRF], "enter"); // JNB WTRF,enter
+    watchdog.emit(&[0x75, TA, 0xAA, 0x75, TA, 0x55]); // timed access
+    watchdog.emit(&[0xC2, WDCON_EWT]); // CLR EWT
+    watchdog.label("enter");
+    watchdog.emit(&ljmp_flat(ENTRY_ADDRESS));
+    asm.at(WATCHDOG_ROUTINE, &watchdog.finish());
+    let int2 = [
+        0xC0,
+        ACC, // PUSH ACC
+        0x43,
+        DBAR,
+        DBAR_BUS_GR, // ORL DBAR,#0x80  (grant the bus)
+        0xE5,
+        DBAR, // MOV A,DBAR
+        0x20,
+        ACC_0,
+        0xFB, // JB ACC.0,-5  (until BUS_REQ clears)
+        0xD0,
+        ACC,  // POP ACC
+        0x32, // RETI
+    ];
+    assert!(
+        INT2_ROUTINE + u32::try_from(int2.len()).expect("small") <= WATCHDOG_ROUTINE,
+        "the INT2 routine must end before the watchdog routine"
     );
+    asm.at(INT2_ROUTINE, &int2);
     let store = config_store();
     assert!(
         CONFIG_STORE + u32::try_from(store.len()).expect("small") < 0x3FFF,
@@ -447,7 +468,7 @@ pub fn synthetic() -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::board::{Board, Reset, SystemClock};
-    use crate::cpu::AddressMode;
+    use crate::cpu::{AddressMode, Bus, SfrRead};
     use crate::disasm;
     use crate::machine::Machine;
 
@@ -479,7 +500,17 @@ mod tests {
         );
         assert_eq!(
             listing(&shim, AddressMode::Flat, RESET_CODE + 12, 1),
-            ["LJMP 0x00601f"]
+            ["LJMP 0x000090"]
+        );
+        assert_eq!(
+            listing(&shim, AddressMode::Flat, WATCHDOG_ROUTINE, 5),
+            [
+                "JNB WDCON.2,0x00009b",
+                "MOV TA,#0xaa",
+                "MOV TA,#0x55",
+                "CLR WDCON.1",
+                "LJMP 0x00601f"
+            ]
         );
     }
 
@@ -640,6 +671,42 @@ mod tests {
             Some(0x5A),
             "the shim cleared FARM"
         );
+    }
+
+    #[test]
+    fn watchdog_reset_enters_the_image_with_the_watchdog_reset_off() {
+        const CODE: u32 = 0x8000;
+        const WDCON: u8 = 0xD8;
+        let mut flash = vec![ERASED; crate::image::FLASH_SIZE].into_boxed_slice();
+        let shim = synthetic();
+        flash[..shim.len()].copy_from_slice(&shim);
+        let entry = usize::try_from(ENTRY_ADDRESS).expect("small");
+        flash[entry..entry + 4].copy_from_slice(&ljmp_flat(CODE));
+        let program = [
+            0x20, 0xDA, 0x0B, // JB WDCON.2,done  (WTRF: the watchdog restarted us)
+            0x75, 0xEB, 0xAA, // MOV TA,#0xAA
+            0x75, 0xEB, 0x55, // MOV TA,#0x55
+            0x75, 0xD8, 0x03, // MOV WDCON,#EWT|RWT
+            0x80, 0xFE, // SJMP $  (wait for the watchdog)
+            0x80, 0xFE, // done: SJMP $
+        ];
+        let code = usize::try_from(CODE).expect("small");
+        flash[code..code + program.len()].copy_from_slice(&program);
+        let done = CODE + u32::try_from(program.len()).expect("small") - 2;
+        let mut machine = Machine::new(Board::new(flash, SystemClock::Mhz100));
+
+        let reached = machine
+            .run_to(done, 1_000_000)
+            .expect("the shim re-enters the image");
+        assert!(reached, "the watchdog restart did not reach the image");
+        assert_eq!(machine.take_reset(), Some(Reset::Watchdog));
+        let wdcon = machine.board_mut().sfr_read(WDCON, SfrRead::Value);
+        assert_eq!(wdcon & 0x06, 0x04, "EWT clear, WTRF kept");
+
+        // Several 2^17-clock intervals pass without another reset.
+        machine.run_to(0, 300_000).expect("the image keeps running");
+        assert_eq!(machine.cpu().pc(), done);
+        assert_eq!(machine.take_reset(), None);
     }
 
     #[test]
