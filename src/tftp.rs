@@ -1,22 +1,24 @@
 use std::cmp::Ordering;
+use std::fmt;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{self, AtomicBool};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::firmware::FirmwareImage;
-use crate::udp;
 
 pub(crate) const LISTEN_PORT: u16 = 69;
 const BLOCK_SIZE: usize = 512;
 const HEADER_LEN: usize = 4;
 /// Both vendor apps use 1500 bytes for the initial request. The Mac uses 516 in transfer.
 const PACKET_BUFFER_LEN: usize = 1500;
-/// Check the listener during an ACK wait without changing the retransmit deadline.
-const LISTENER_INTERVAL: Duration = Duration::from_millis(10);
-const LISTENER_BATCH_LIMIT: usize = 8;
-/// The most receive work allowed when switching between listening and sending DATA.
-const QUEUE_CLEAR_LIMIT: usize = 256;
-const QUEUE_CLEAR_TIMEOUT: Duration = Duration::from_millis(10);
+/// Datagrams received but not yet handled. This bounds memory only: a full inbox makes a
+/// reader wait while the kernel keeps queuing, and nothing is discarded.
+const INBOX_CAPACITY: usize = 64;
+/// How often a reader waiting for a datagram checks whether serving has ended.
+const READER_WAKE_INTERVAL: Duration = Duration::from_millis(50);
 
 const RRQ: [u8; 2] = [0, 1];
 const DATA: [u8; 2] = [0, 3];
@@ -87,12 +89,81 @@ enum Reply {
     PeerError { code: u16, message: String },
 }
 
+/// The socket a datagram arrived on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Port {
+    /// UDP port 69, where read requests arrive.
+    Listener,
+    /// The OS-assigned port that sends DATA.
+    Transfer,
+}
+
+impl fmt::Display for Port {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Listener => "TFTP listener",
+            Self::Transfer => "TFTP transfer socket",
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Datagram {
+    port: Port,
+    bytes: Vec<u8>,
+    from: SocketAddr,
+}
+
+/// Datagrams from both sockets, in the order the readers received them.
+struct Inbox(Receiver<io::Result<Datagram>>);
+
+impl Inbox {
+    /// Wait for the next datagram until `deadline`, or without limit when it is `None`.
+    ///
+    /// At or after the deadline this still returns datagrams that have already arrived.
+    /// IP Tools.exe handles pending socket notifications before its timer message runs.
+    fn next(&self, deadline: Option<Instant>) -> io::Result<Option<Datagram>> {
+        let received = match deadline {
+            None => self.0.recv().map_err(|_| TryRecvError::Disconnected),
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match self.0.recv_timeout(remaining) {
+                    Ok(datagram) => Ok(datagram),
+                    Err(RecvTimeoutError::Timeout) => self.0.try_recv(),
+                    Err(RecvTimeoutError::Disconnected) => Err(TryRecvError::Disconnected),
+                }
+            }
+        };
+        match received {
+            Ok(datagram) => datagram.map(Some),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                Err(io::Error::other("the TFTP socket readers stopped"))
+            }
+        }
+    }
+}
+
+/// Tell the readers to stop when serving ends, including when it ends with an error.
+struct StopReaders<'a>(&'a AtomicBool);
+
+impl Drop for StopReaders<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, atomic::Ordering::Relaxed);
+    }
+}
+
 /// Serve `firmware` until one **Read session** reaches **Transfer completion**.
 ///
 /// Like both vendor apps, this accepts a read request from any address and serves the
 /// loaded image whatever filename, mode, and options it names. Like IP Tools.exe, it
 /// ignores read requests during a session, drops a session that stalls, and then waits
 /// for a new read request. A **Peer abort** ends serving with an error.
+///
+/// Both sockets are read the whole time. As in the Mac app, each socket has its own reader
+/// thread (`0x100003d0b`, `0x1000040af`). As in IP Tools.exe, which receives one datagram per
+/// socket notification (`0x1400095b0`, `0x140008320`), datagrams are handled in arrival
+/// order. Neither app drains, caps, or times its receive queues, so this does not either.
 pub(crate) fn serve(
     listener: &UdpSocket,
     transfer: &UdpSocket,
@@ -100,28 +171,80 @@ pub(crate) fn serve(
     timing: Timing,
     on_event: &mut impl FnMut(Event),
 ) -> io::Result<TransferCompletion> {
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let (sender, receiver) = mpsc::sync_channel(INBOX_CAPACITY);
+        // Readers stop at their next wake or send, whichever of these drops comes first.
+        let _stop_readers = StopReaders(&stop);
+        for (socket, port) in [(listener, Port::Listener), (transfer, Port::Transfer)] {
+            let (sender, stop) = (sender.clone(), &stop);
+            scope.spawn(move || read_into(socket, port, &sender, stop));
+        }
+        drop(sender);
+        serve_inbox(&Inbox(receiver), transfer, firmware, timing, on_event)
+    })
+}
+
+/// Forward every datagram `socket` receives until `stop` is set or the inbox is gone.
+/// A receive error is forwarded and ends this reader.
+fn read_into(
+    socket: &UdpSocket,
+    port: Port,
+    inbox: &SyncSender<io::Result<Datagram>>,
+    stop: &AtomicBool,
+) {
+    let context = |error: io::Error| {
+        io::Error::new(error.kind(), format!("receiving on the {port} ({error})"))
+    };
+    if let Err(error) = socket
+        .set_nonblocking(false)
+        .and_then(|()| socket.set_read_timeout(Some(READER_WAKE_INTERVAL)))
+    {
+        let _ = inbox.send(Err(context(error)));
+        return;
+    }
     let mut buffer = [0; PACKET_BUFFER_LEN];
+    while !stop.load(atomic::Ordering::Relaxed) {
+        let received = match socket.recv_from(&mut buffer) {
+            Ok((size, from)) => Ok(Datagram {
+                port,
+                bytes: buffer[..size].to_vec(),
+                from,
+            }),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => Err(context(error)),
+        };
+        let failed = received.is_err();
+        if inbox.send(received).is_err() || failed {
+            break;
+        }
+    }
+    let _ = socket.set_read_timeout(None);
+}
+
+fn serve_inbox(
+    inbox: &Inbox,
+    transfer: &UdpSocket,
+    firmware: &FirmwareImage,
+    timing: Timing,
+    on_event: &mut impl FnMut(Event),
+) -> io::Result<TransferCompletion> {
     loop {
-        let (peer, filename) = wait_for_read_request(listener, &mut buffer, timing)?;
+        let (peer, filename) = wait_for_read_request(inbox, timing.request_timeout)?;
         on_event(Event::ReadRequest {
             from: peer,
             filename,
         });
-        // IP Tools.exe ignores replies while idle (`0x140008320`). Clear replies already
-        // queued on our reused socket. Replies still in flight can arrive during this session.
-        transfer.set_nonblocking(true)?;
-        let cleared = clear_session_queue("transfer socket", || {
-            transfer.recv_from(&mut buffer).map(|_| ())
-        });
-        let restore_transfer = transfer.set_nonblocking(false);
-        cleared.and(restore_transfer)?;
-
-        listener.set_nonblocking(true)?;
-        let session = run_session(listener, transfer, peer, firmware, timing, &mut buffer);
-        let restore_listener = listener.set_nonblocking(false);
-        let session = session?;
-        restore_listener?;
-        match session {
+        match run_session(inbox, transfer, peer, firmware, timing)? {
             SessionEnd::Completed { acknowledged_by } => {
                 return Ok(TransferCompletion {
                     requester: peer,
@@ -139,56 +262,27 @@ pub(crate) fn serve(
     }
 }
 
-/// Observe an empty listener queue before resuming service. Notify the peer even if the
-/// backlog prevents resuming. A datagram can arrive between observing empty and notifying.
-fn drop_session(
-    listener: &UdpSocket,
-    buffer: &mut [u8],
-    notify_peer: impl FnOnce(),
-) -> io::Result<()> {
-    let cleared = clear_session_queue("listener", || listener.recv_from(buffer).map(|_| ()));
-    notify_peer();
-    cleared
-}
-
-fn clear_session_queue(queue: &str, receive: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-    let state = udp::discard_queued(
-        QUEUE_CLEAR_LIMIT,
-        Instant::now() + QUEUE_CLEAR_TIMEOUT,
-        receive,
-    )
-    .map_err(|error| {
-        io::Error::new(error.kind(), format!("clearing the TFTP {queue} ({error})"))
-    })?;
-    match state {
-        udp::QueueState::Empty => Ok(()),
-        udp::QueueState::BudgetExhausted => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("The TFTP {queue} backlog did not clear. The update stopped."),
-        )),
-    }
-}
-
+/// Wait for a read request on port 69 and discard every other datagram.
+///
+/// IP Tools.exe reads its transfer socket while idle and ignores what arrives there
+/// (`0x140008320`). A read request on the transfer port is ignored too: the Mac acts only on
+/// ACKs there (`0x1000040af`).
 fn wait_for_read_request(
-    listener: &UdpSocket,
-    buffer: &mut [u8],
-    timing: Timing,
+    inbox: &Inbox,
+    request_timeout: Option<Duration>,
 ) -> io::Result<(SocketAddr, String)> {
-    let deadline = timing
-        .request_timeout
-        .map(|timeout| Instant::now() + timeout);
+    let deadline = request_timeout.map(|timeout| Instant::now() + timeout);
     loop {
-        let (size, source) = match deadline {
-            None => udp::receive(listener, buffer)?,
-            Some(deadline) => udp::receive_until(listener, buffer, deadline)?.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "timed out waiting for a TFTP read request",
-                )
-            })?,
-        };
-        if let Some(filename) = read_request_filename(&buffer[..size]) {
-            return Ok((source, filename));
+        let datagram = inbox.next(deadline)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for a TFTP read request",
+            )
+        })?;
+        if datagram.port == Port::Listener
+            && let Some(filename) = read_request_filename(&datagram.bytes)
+        {
+            return Ok((datagram.from, filename));
         }
     }
 }
@@ -204,13 +298,16 @@ fn read_request_filename(packet: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(name).into_owned())
 }
 
+/// Send `firmware` to `peer` until its final block is acknowledged or the session drops.
+///
+/// Replies count from either socket: IP Tools.exe handles an ACK or ERROR on port 69 like
+/// one on its transfer socket (`0x140007280`). Read requests from either socket are ignored.
 fn run_session(
-    listener: &UdpSocket,
+    inbox: &Inbox,
     socket: &UdpSocket,
     peer: SocketAddr,
     firmware: &FirmwareImage,
     timing: Timing,
-    buffer: &mut [u8],
 ) -> io::Result<SessionEnd> {
     let mut data = [0; HEADER_LEN + BLOCK_SIZE];
     data[..2].copy_from_slice(&DATA);
@@ -225,33 +322,25 @@ fn run_session(
             send_data(socket, peer, packet, &mut send_error);
             let deadline = Instant::now() + timing.retransmit_interval;
             let mut resent_early = false;
-            while Instant::now() < deadline {
-                udp::discard_queued(LISTENER_BATCH_LIMIT, deadline, || {
-                    listener.recv_from(buffer).map(|_| ())
-                })?;
-                let slice_deadline = deadline.min(Instant::now() + LISTENER_INTERVAL);
-                let Some((size, from)) = udp::receive_until(socket, buffer, slice_deadline)? else {
-                    continue;
-                };
-                match read_reply(&buffer[..size], from, peer, block) {
-                    Some(Reply::Acknowledged) => break 'await_ack from,
+            // Datagrams that arrived by the deadline are handled before a timeout counts.
+            while let Some(datagram) = inbox.next(Some(deadline))? {
+                match read_reply(&datagram.bytes, datagram.from, peer, block) {
+                    Some(Reply::Acknowledged) => break 'await_ack datagram.from,
                     Some(Reply::LaterBlock) if !resent_early && Instant::now() < deadline => {
                         // A later ACK can prompt a resend without extending the deadline.
                         send_data(socket, peer, packet, &mut send_error);
                         resent_early = true;
                     }
                     Some(Reply::PeerError { code, message }) => {
-                        return Err(peer_abort(from, code, &message));
+                        return Err(peer_abort(datagram.from, code, &message));
                     }
                     _ => {}
                 }
             }
             timeouts += 1;
             if timeouts >= timing.timeouts_per_session {
-                drop_session(listener, buffer, || {
-                    // Both vendor apps ignore send failures.
-                    let _ = socket.send_to(DROP_SESSION, peer);
-                })?;
+                // Both vendor apps ignore send failures.
+                let _ = socket.send_to(DROP_SESSION, peer);
                 return Ok(SessionEnd::Dropped { block, send_error });
             }
         };
@@ -323,11 +412,55 @@ mod tests {
         socket
     }
 
-    fn active_listener() -> UdpSocket {
-        let listener = loopback_socket();
-        listener.set_nonblocking(true).unwrap();
-        listener
+    fn assert_silent(socket: &UdpSocket) {
+        socket
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let error = socket
+            .recv_from(&mut [0; PACKET_BUFFER_LEN])
+            .expect_err("the server must not send another packet");
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "{error}"
+        );
     }
+
+    fn datagram(port: Port, bytes: &[u8], from: SocketAddr) -> Datagram {
+        Datagram {
+            port,
+            bytes: bytes.to_vec(),
+            from,
+        }
+    }
+
+    /// An inbox holding `datagrams`. Keep the sender so an empty inbox waits instead of failing.
+    fn scripted_inbox(
+        datagrams: impl IntoIterator<Item = Datagram>,
+    ) -> (Inbox, mpsc::Sender<io::Result<Datagram>>) {
+        let (sender, receiver) = mpsc::channel();
+        for datagram in datagrams {
+            sender.send(Ok(datagram)).unwrap();
+        }
+        (Inbox(receiver), sender)
+    }
+
+    fn one_block_image() -> FirmwareImage {
+        FirmwareImage::new("test.bin".into(), vec![42]).unwrap()
+    }
+
+    fn one_block_data() -> Vec<u8> {
+        b"\0\x03\0\x01\x2a".to_vec()
+    }
+
+    /// Fail a session at its first timeout, after handling what is already queued.
+    const FIRST_TIMEOUT_DROPS: Timing = Timing {
+        request_timeout: None,
+        retransmit_interval: Duration::ZERO,
+        timeouts_per_session: 1,
+    };
 
     #[test]
     fn accepts_read_requests_regardless_of_filename_mode_or_options() {
@@ -387,72 +520,132 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_session_queue_returns_a_backlog_error() {
-        for queue in ["listener", "transfer socket"] {
-            let error = clear_session_queue(queue, || Ok(())).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-            assert!(
-                error.to_string().contains(&format!("{queue} backlog")),
-                "{error}"
-            );
-        }
-    }
+    fn waiting_discards_everything_but_a_read_request_on_port_69() {
+        let requester = SocketAddr::from(([192, 0, 2, 20], 3000));
+        let (inbox, _sender) = scripted_inbox([
+            // A stale ACK from a dropped session must not count in the next one.
+            datagram(Port::Transfer, b"\0\x04\0\x01", requester),
+            datagram(Port::Transfer, DROP_SESSION, requester),
+            datagram(
+                Port::Transfer,
+                b"\0\x01transfer-port.bin\0octet\0",
+                requester,
+            ),
+            datagram(Port::Listener, b"\0\x04\0\x01", requester),
+            datagram(Port::Listener, b"\0\x01boot.bin\0octet\0", requester),
+        ]);
 
-    #[test]
-    fn drop_session_discards_queued_requests_before_telling_the_peer() {
-        let (listener, transfer, client) =
-            (loopback_socket(), loopback_socket(), loopback_socket());
-        let mut buffer = [0; PACKET_BUFFER_LEN];
-        client
-            .send_to(b"\0\x01boot.bin\0octet\0", listener.local_addr().unwrap())
-            .unwrap();
-        // Wait until the request is queued, as one sent during the session would be.
-        listener.peek_from(&mut buffer).unwrap();
-        listener.set_nonblocking(true).unwrap();
-
-        drop_session(&listener, &mut buffer, || {
-            let error = listener
-                .peek_from(&mut [0; PACKET_BUFFER_LEN])
-                .expect_err("the listener queue must be empty when notifying the peer");
-            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-            transfer
-                .send_to(DROP_SESSION, client.local_addr().unwrap())
-                .unwrap();
-        })
-        .unwrap();
-
-        let (len, from) = client.recv_from(&mut buffer).unwrap();
         assert_eq!(
-            (&buffer[..len], from),
-            (DROP_SESSION, transfer.local_addr().unwrap())
+            wait_for_read_request(&inbox, Some(Duration::ZERO)).unwrap(),
+            (requester, "boot.bin".into())
         );
+        assert!(inbox.next(Some(Instant::now())).unwrap().is_none());
+        let error = wait_for_read_request(&inbox, Some(Duration::ZERO)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
-    fn a_peer_error_stops_serving() {
+    fn an_ack_on_port_69_completes_a_block() {
         let (transfer, client) = (loopback_socket(), loopback_socket());
         let peer = client.local_addr().unwrap();
-        let image = FirmwareImage::new("test.bin".into(), vec![42]).unwrap();
-        client
-            .send_to(b"\0\x05\0\x02\x1b[2Jgone\0", transfer.local_addr().unwrap())
-            .unwrap();
+        let (inbox, _sender) = scripted_inbox([
+            datagram(Port::Listener, b"\0\x01again.bin\0octet\0", peer),
+            datagram(Port::Listener, b"\0\x04\0\x01", peer),
+        ]);
 
-        let Err(error) = run_session(
-            &active_listener(),
+        let end = run_session(
+            &inbox,
             &transfer,
             peer,
-            &image,
+            &one_block_image(),
             Timing::STANDARD,
-            &mut [0; PACKET_BUFFER_LEN],
-        ) else {
-            panic!("a peer error must end serving");
-        };
-        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
-        let message = error.to_string();
+        )
+        .unwrap();
         assert!(
-            message.contains(&format!("TFTP error 2 from {peer} (\\u{{1b}}[2Jgone)")),
-            "{message}"
+            matches!(end, SessionEnd::Completed { acknowledged_by } if acknowledged_by == peer)
         );
+        let mut packet = [0; PACKET_BUFFER_LEN];
+        let (len, from) = client.recv_from(&mut packet).unwrap();
+        assert_eq!(
+            (&packet[..len], from),
+            (&one_block_data()[..], transfer.local_addr().unwrap())
+        );
+        assert_silent(&client);
+    }
+
+    #[test]
+    fn replies_from_another_ip_are_ignored_on_both_ports() {
+        let (transfer, client) = (loopback_socket(), loopback_socket());
+        let peer = client.local_addr().unwrap();
+        let other_ip = SocketAddr::from(([192, 0, 2, 21], peer.port()));
+        let (inbox, _sender) = scripted_inbox([
+            datagram(Port::Listener, b"\0\x04\0\x01", other_ip),
+            datagram(Port::Transfer, b"\0\x04\0\x01", other_ip),
+            datagram(Port::Listener, b"\0\x05\0\x02gone\0", other_ip),
+        ]);
+
+        let end = run_session(
+            &inbox,
+            &transfer,
+            peer,
+            &one_block_image(),
+            FIRST_TIMEOUT_DROPS,
+        )
+        .unwrap();
+        assert!(matches!(
+            end,
+            SessionEnd::Dropped {
+                block: 1,
+                send_error: None
+            }
+        ));
+    }
+
+    #[test]
+    fn a_reply_that_arrived_by_the_deadline_counts_before_the_timeout() {
+        let (transfer, client) = (loopback_socket(), loopback_socket());
+        let peer = client.local_addr().unwrap();
+        let (inbox, _sender) = scripted_inbox([datagram(Port::Transfer, b"\0\x04\0\x01", peer)]);
+
+        let end = run_session(
+            &inbox,
+            &transfer,
+            peer,
+            &one_block_image(),
+            FIRST_TIMEOUT_DROPS,
+        )
+        .unwrap();
+        assert!(matches!(end, SessionEnd::Completed { .. }));
+        let mut packet = [0; PACKET_BUFFER_LEN];
+        let (len, _) = client.recv_from(&mut packet).unwrap();
+        assert_eq!(&packet[..len], &one_block_data()[..], "DATA 1 is sent once");
+        assert_silent(&client);
+    }
+
+    #[test]
+    fn a_peer_error_on_either_port_stops_serving() {
+        for port in [Port::Listener, Port::Transfer] {
+            let (transfer, client) = (loopback_socket(), loopback_socket());
+            let peer = client.local_addr().unwrap();
+            let (inbox, _sender) =
+                scripted_inbox([datagram(port, b"\0\x05\0\x02\x1b[2Jgone\0", peer)]);
+
+            let Err(error) = run_session(
+                &inbox,
+                &transfer,
+                peer,
+                &one_block_image(),
+                Timing::STANDARD,
+            ) else {
+                panic!("a peer error on the {port} must end serving");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("TFTP error 2 from {peer} (\\u{{1b}}[2Jgone)")),
+                "{message}"
+            );
+        }
     }
 
     #[test]
@@ -460,23 +653,35 @@ mod tests {
         let transfer = loopback_socket();
         // An IPv4 socket cannot send to the IPv6 loopback address.
         let peer: SocketAddr = "[::1]:4000".parse().unwrap();
-        let image = FirmwareImage::new("test.bin".into(), vec![42]).unwrap();
+        let (inbox, _sender) = scripted_inbox([]);
         let end = run_session(
-            &active_listener(),
+            &inbox,
             &transfer,
             peer,
-            &image,
-            Timing {
-                retransmit_interval: Duration::from_millis(20),
-                timeouts_per_session: 1,
-                ..Timing::STANDARD
-            },
-            &mut [0; PACKET_BUFFER_LEN],
+            &one_block_image(),
+            FIRST_TIMEOUT_DROPS,
         )
         .unwrap();
         assert!(matches!(
             end,
             SessionEnd::Dropped { block: 1, send_error: Some(error) } if !error.is_empty()
         ));
+    }
+
+    #[test]
+    fn a_receive_error_reaches_the_inbox_with_the_socket_name() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender
+            .send(Err(io::Error::other(
+                "receiving on the TFTP listener (gone)",
+            )))
+            .unwrap();
+        drop(sender);
+        let inbox = Inbox(receiver);
+
+        let error = inbox.next(None).unwrap_err();
+        assert!(error.to_string().contains("TFTP listener"), "{error}");
+        let error = inbox.next(None).unwrap_err();
+        assert!(error.to_string().contains("readers stopped"), "{error}");
     }
 }

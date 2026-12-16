@@ -299,24 +299,13 @@ fn drops_after_five_timeouts_then_serves_a_fresh_read_request() {
             }
             assert_eq!(receive(&stalled), (DROP_SESSION.to_vec(), transfer_address));
 
-            // An ACK that arrives between sessions must not count in the next one.
-            acknowledge(&stalled, transfer_address, 1);
-            let mut queued = [0; 4];
-            assert_eq!(
-                transfer.peek_from(&mut queued).unwrap(),
-                (queued.len(), stalled.local_addr().unwrap())
-            );
+            // `waiting_discards_everything_but_a_read_request_on_port_69` covers an ACK that
+            // arrives between sessions. Here the reader threads could reorder it with the RRQ.
             stalled.send_to(READ_REQUEST, listener_address).unwrap();
-            let restarted = (data_packet(1, image.bytes()), transfer_address);
             assert_eq!(
                 receive(&stalled),
-                restarted,
+                (data_packet(1, image.bytes()), transfer_address),
                 "the transfer socket is reused"
-            );
-            assert_eq!(
-                receive(&stalled),
-                restarted,
-                "block 1 is still unacknowledged"
             );
             acknowledge(&stalled, transfer_address, 1);
             stalled.local_addr().unwrap()
@@ -342,6 +331,48 @@ fn drops_after_five_timeouts_then_serves_a_fresh_read_request() {
             },
             read_request_from(requester, "device-request.bin"),
         ]
+    );
+}
+
+#[test]
+fn replies_queued_before_a_read_request_do_not_stop_the_update() {
+    let (listener, transfer) = (loopback_socket(), loopback_socket());
+    let listener_address = listener.local_addr().unwrap();
+    let transfer_address = transfer.local_addr().unwrap();
+    let image = image(47);
+
+    let (completion, client_address) = thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let client = loopback_socket();
+            // More than the 256 queued datagrams that once stopped the update. An ACK for
+            // block 0 never matches DATA, so one read after the request is still ignored.
+            for _ in 0..300 {
+                acknowledge(&client, transfer_address, 0);
+            }
+            client.send_to(READ_REQUEST, listener_address).unwrap();
+            assert_eq!(
+                receive(&client),
+                (data_packet(1, image.bytes()), transfer_address)
+            );
+            acknowledge(&client, transfer_address, 1);
+            client.local_addr().unwrap()
+        });
+        let completion = tftp::serve(
+            &listener,
+            &transfer,
+            &image,
+            timing(Duration::from_secs(2)),
+            &mut |_| {},
+        )
+        .unwrap();
+        (completion, peer.join().unwrap())
+    });
+    assert_eq!(
+        completion,
+        TransferCompletion {
+            requester: client_address,
+            acknowledged_by: client_address,
+        }
     );
 }
 
@@ -421,10 +452,6 @@ fn ignores_a_read_request_during_an_active_session() {
                 receive(&client),
                 (data_packet(2, &image.bytes()[512..]), transfer)
             );
-            let error = listener
-                .peek_from(&mut [0; 1])
-                .expect_err("the listener should discard the extra request during block 1");
-            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
             acknowledge(&client, transfer, 2);
             assert_silent(&other_requester);
             client.local_addr().unwrap()
@@ -436,12 +463,10 @@ fn ignores_a_read_request_during_an_active_session() {
             timing(Duration::from_secs(2)),
             &mut |event| {
                 if matches!(&event, Event::ReadRequest { .. }) && events.is_empty() {
+                    // Send the extra request after admitting the client and before DATA 1.
                     other_requester
                         .send_to(READ_REQUEST, listener_address)
                         .unwrap();
-                    // Queue the extra request after admitting the client and before DATA 1.
-                    let (_, from) = listener.peek_from(&mut [0; 1]).unwrap();
-                    assert_eq!(from, other_requester.local_addr().unwrap());
                 }
                 events.push(event);
             },
