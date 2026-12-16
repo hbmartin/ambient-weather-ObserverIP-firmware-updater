@@ -73,17 +73,17 @@ _Avoid_: Crash, error
 
 **CPU core**
 
-The part of the AX11015 that the datasheet's SFR map marks as core related: the 80390 processor with its interrupt controls, watchdog, GPIO port latches, timers and UART0/1. ASIX's other on-chip peripherals, such as the flash remap control, the millisecond timer and the Ethernet blocks, lie outside it.
+The 1T 80390 processor block inside the AX11015. It fetches and executes instructions from the **Firmware image** and accesses memory and peripheral registers.
 _Avoid_: CPU
 
 **Watchdog reset**
 
-A reset of the **CPU core** triggered by the watchdog timer. The rest of the chip keeps its state.
+A reset of the **CPU core** triggered by a watchdog timeout while watchdog resets are enabled.
 
 **Software reset**
 
-A reset requested by the **Firmware image** that resets the **CPU core** and the chip's other peripheral logic.
+A reset requested by the **Firmware image** that restarts the **CPU core** and resets system logic.
 
 **Software reboot**
 
-A reset requested by the **Firmware image** that resets the **CPU core** and the chip's other peripheral logic, then reruns the boot loader's program mirroring.
+A reset requested by the **Firmware image** that restarts the **CPU core**, resets system logic, and reruns the boot loader's program mirroring.

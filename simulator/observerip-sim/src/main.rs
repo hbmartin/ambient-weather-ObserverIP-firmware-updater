@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use observerip_sim::board::{Board, SystemClock};
+use observerip_sim::board::{Board, PROGRAM_SRAM_SIZE, SystemClock};
 use observerip_sim::boot::BootRegion;
 use observerip_sim::cpu::{AddressMode, Interrupt, Registers, Step};
 use observerip_sim::disasm;
@@ -23,6 +23,7 @@ const USAGE: &str = "\
 Usage:
   observerip-sim info <firmware.bin>
   observerip-sim dis <firmware.bin> <address> [count]
+  observerip-sim upgrade-shim <source.flash> <destination.flash>
   observerip-sim run [<firmware.bin>] [--flash-state PATH] [--boot-image PATH]
                      [--max-instructions N] [--clock-mhz 25|50|100]
                      [--break ADDR]... [--trace N]
@@ -32,7 +33,9 @@ Flash starts as the boot region (the built-in shim, or --boot-image) followed
 by the firmware image. --flash-state keeps flash in PATH across runs: when PATH
 exists the run boots from it instead, and the firmware image is left out.
 --max-instructions limits retired instructions. --break stops before ADDR.
---trace prints the last N instructions or interrupt entries with registers.";
+--trace prints the last N instructions or interrupt entries with registers.
+
+`upgrade-shim` writes a new flash state with the FARM reset fix for the old built-in shim.";
 
 const DEFAULT_MAX_INSTRUCTIONS: u64 = 100_000_000;
 
@@ -66,6 +69,7 @@ fn run(args: &[OsString]) -> CliResult {
     match command {
         Some("info") => info(rest),
         Some("dis") => dis(rest),
+        Some("upgrade-shim") => upgrade_shim(rest),
         Some("run") => simulate(rest),
         _ => Err(USAGE.into()),
     }
@@ -195,16 +199,7 @@ impl RunOptions {
                 )
                 .into());
             }
-            let flash = fs::read(state).map_err(|error| format!("{}: {error}", state.display()))?;
-            if flash.len() != FLASH_SIZE {
-                return Err(format!(
-                    "{} holds {} bytes, not the {FLASH_SIZE} of a flash state",
-                    state.display(),
-                    flash.len()
-                )
-                .into());
-            }
-            return Ok(flash.into_boxed_slice());
+            return load_flash_state(state);
         }
         let firmware = self.firmware.as_ref().ok_or(USAGE)?;
         let image = FirmwareImage::load(firmware)
@@ -217,8 +212,64 @@ impl RunOptions {
     }
 }
 
+fn load_flash_state(path: &Path) -> Result<Box<[u8]>, Box<dyn Error>> {
+    let flash = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if flash.len() != FLASH_SIZE {
+        return Err(format!(
+            "{} holds {} bytes, not the {FLASH_SIZE} of a flash state",
+            path.display(),
+            flash.len()
+        )
+        .into());
+    }
+    Ok(flash.into_boxed_slice())
+}
+
+fn upgrade_shim(args: &[OsString]) -> CliResult {
+    // SA0 from a flash state created by the simulator at cd4c71a, including erased bytes.
+    const LEGACY_SHIM: &[u8; PROGRAM_SRAM_SIZE] = include_bytes!("boot/pre-farm-shim.rom");
+    const RESET_START: usize = 0x70;
+    // Fixed to the reset slot in that shim, independent of future shim layouts.
+    const RESET_CODE: [u8; 16] = [
+        0x53, 0x8F, 0xFB, // ANL CSREPR,#~FARM
+        0x75, 0xEB, 0xAA, // MOV TA,#0xAA
+        0x75, 0xEB, 0x55, // MOV TA,#0x55
+        0x75, 0x9D, 0x02, // MOV ACON,#0x02 (FLAT mode)
+        0x02, 0x00, 0x60, 0x1F, // LJMP 0x00601F
+    ];
+    let [source, destination] = args else {
+        return Err(USAGE.into());
+    };
+    let source = Path::new(source);
+    let destination = Path::new(destination);
+    let mut flash = load_flash_state(source)?;
+    let reset_slot = RESET_START..RESET_START + RESET_CODE.len();
+    let boot_sector = &flash[..PROGRAM_SRAM_SIZE];
+    if boot_sector != LEGACY_SHIM {
+        let mut upgraded = *LEGACY_SHIM;
+        upgraded[reset_slot].copy_from_slice(&RESET_CODE);
+        let reason = if boot_sector == upgraded {
+            "already has the FARM reset fix"
+        } else {
+            "does not contain the recognized legacy boot shim"
+        };
+        return Err(format!("{} {reason}", source.display()).into());
+    }
+
+    flash[reset_slot].copy_from_slice(&RESET_CODE);
+    save_flash(destination, &flash, FlashPublish::CreateNew)
+        .map_err(|error| format!("creating {}: {error}", destination.display()))?;
+    println!("Created upgraded flash state at {}", destination.display());
+    Ok(())
+}
+
+enum FlashPublish {
+    Replace,
+    CreateNew,
+}
+
 /// Publishes a complete flash state using a private, exclusively created sibling.
-fn save_flash(path: &Path, flash: &[u8]) -> io::Result<()> {
+fn save_flash(path: &Path, flash: &[u8], publish: FlashPublish) -> io::Result<()> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -240,8 +291,11 @@ fn save_flash(path: &Path, flash: &[u8]) -> io::Result<()> {
     };
     let written = file.write_all(flash).and_then(|()| file.sync_all());
     drop(file);
-    let saved = written.and_then(|()| fs::rename(&temporary, path));
-    if saved.is_err() {
+    let saved = written.and_then(|()| match publish {
+        FlashPublish::Replace => fs::rename(&temporary, path),
+        FlashPublish::CreateNew => fs::hard_link(&temporary, path),
+    });
+    if saved.is_err() || matches!(publish, FlashPublish::CreateNew) {
         let _ = fs::remove_file(&temporary);
     }
     saved
@@ -334,7 +388,7 @@ fn simulate(args: &[OsString]) -> CliResult {
             if let Some(path) = &options.flash_state
                 && machine.board_mut().take_flash_modified()
             {
-                save_flash(path, machine.board().flash())
+                save_flash(path, machine.board().flash(), FlashPublish::Replace)
                     .map_err(|error| format!("saving {}: {error}", path.display()))?;
             }
         }
@@ -342,7 +396,7 @@ fn simulate(args: &[OsString]) -> CliResult {
     stdout.write_all(&machine.board_mut().uart0_mut().take_output())?;
     stdout.flush()?;
     if let Some(path) = &options.flash_state {
-        save_flash(path, machine.board().flash())
+        save_flash(path, machine.board().flash(), FlashPublish::Replace)
             .map_err(|error| format!("saving {}: {error}", path.display()))?;
     }
     for (event, registers) in &trace {
@@ -376,7 +430,7 @@ mod tests {
             .expect("create a destination that cannot be replaced by a file");
         let neighbor = destination.join("keep");
         fs::write(&neighbor, b"keep").expect("write a neighboring file");
-        assert!(save_flash(&destination, &[0xFF; 16]).is_err());
+        assert!(save_flash(&destination, &[0xFF; 16], FlashPublish::Replace).is_err());
         assert_eq!(fs::read(&neighbor).expect("neighbor remains"), b"keep");
         assert_eq!(
             fs::read_dir(directory.path())
@@ -393,7 +447,7 @@ mod tests {
         let initial = vec![0xFF; FLASH_SIZE];
         let first = vec![0xAA; FLASH_SIZE];
         let second = vec![0x55; FLASH_SIZE];
-        save_flash(&destination, &initial).expect("write the initial state");
+        save_flash(&destination, &initial, FlashPublish::Replace).expect("write the initial state");
         let barrier = Barrier::new(3);
         thread::scope(|scope| {
             for image in [&first, &second] {
@@ -402,7 +456,8 @@ mod tests {
                 scope.spawn(move || {
                     barrier.wait();
                     for _ in 0..4 {
-                        save_flash(destination, image).expect("publish flash state");
+                        save_flash(destination, image, FlashPublish::Replace)
+                            .expect("publish flash state");
                     }
                 });
             }

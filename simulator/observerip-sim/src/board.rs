@@ -91,19 +91,17 @@ const TCON_IE1: u8 = 1 << 3;
 
 /// A reset that restarts the CPU core (§4.2, §4.9).
 ///
-/// Every reset returns the registers that Table 9 prints in bold as "1T-80390 CPU
-/// core related" to their reset values. Those are the core registers of Table 10,
-/// the interrupt enables and priorities, EIF, WDCON (apart from the bits §4.9.3
-/// keeps), the P0–P3 latches, Timers 0–2 and UART0/1. Software reset and reboot
-/// also drive `system_rst_n` (Figure 50), which resets the rest of the chip's
-/// logic: CSREPR, the software DMA and millisecond timer block, and the other
-/// peripheral registers. The watchdog does not drive `system_rst_n`, so a watchdog
-/// reset leaves those as they were.
+/// The simulator uses the modeled CPU core-related registers in Table 9 as its
+/// watchdog reset boundary. That includes the interrupt controls, WDCON (with
+/// the exceptions in §4.9.3), P0–P3, Timers 0–2 and UART0/1. Figure 50 shows
+/// software reset and reboot driving `system_rst_n`. The simulator also resets
+/// CSREPR, the DMA and millisecond timer block, and the startup peripheral stubs
+/// on those resets.
 ///
-/// None of them clears memory: the image relies on xDATA surviving a software reset
-/// (it sets `0x44D9` before CSREPR.SW_RST at `0x04F121` and tests it at
-/// `0x03FFA8`). None of them resets the Ethernet PHY or the flash, which Figure 50
-/// resets only from power-on and the reset pin.
+/// The CPU keeps internal RAM and the board keeps xDATA, flash and modeled PHY
+/// state. Reboot reloads the program SRAM mirror from flash. The image relies on
+/// xDATA surviving a software reset. It sets `0x44D9` before CSREPR.SW_RST at
+/// `0x04F121` and tests it at `0x03FFA8`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reset {
     /// CSREPR.SW_RST.
@@ -401,11 +399,11 @@ impl Board {
         self.reset.take()
     }
 
-    /// Applies the reset to the board's share of the CPU core's registers: the
-    /// watchdog, Timers 0–2, UART0/1, EIF and the P0–P3 latches. Software reset and
-    /// reboot also reset CSREPR, the millisecond timer and the other startup stubs.
-    /// Every reset keeps memory, flash, the PHY and the bytes the host has not
-    /// exchanged with the UARTs.
+    /// Resets the watchdog, Timers 0–2, UART0/1, EIF and the P0–P3 latches.
+    /// Software reset and reboot also reset CSREPR, the millisecond timer and
+    /// the other startup stubs.
+    /// The board keeps xDATA, flash, modeled PHY state and the host-side UART
+    /// queues across every reset. Reboot reloads program SRAM from flash.
     pub fn reset(&mut self, kind: Reset) {
         self.watchdog.reset(kind == Reset::Watchdog);
         self.timers = Timers::new();
@@ -765,23 +763,27 @@ mod tests {
         ]
     }
 
-    /// Table 9's bold registers reset on every reset. The other peripheral logic
-    /// resets only with `system_rst_n` (Figure 50), which the watchdog does not drive.
+    /// Exercises the simulator's split between core-related registers and the
+    /// peripheral state that survives a watchdog reset.
     #[test]
     fn only_system_resets_clear_the_peripheral_logic() {
-        use crate::periph::timers::sfr::{TCON, TMOD};
+        use crate::periph::timers::sfr::{T2CON, TCON, TMOD};
         const TCON_TR0_TF0: u8 = 0x30;
+        const T2CON_TF2: u8 = 0x80;
         const SCON_TI: u8 = 0x02;
         /// MSTR = 0x900A: INT5 every 10 ms, as the image programs it.
         const MSTR_10_MS: [u8; 2] = [0x0A, 0x90];
         const TEN_MS: u64 = 1_000_000;
+        const ELAPSED_IN_NEXT_PERIOD: u64 = 350_000;
+        const REMAINING: u64 = TEN_MS - ELAPSED_IN_NEXT_PERIOD;
 
         for kind in [Reset::Software, Reset::Reboot, Reset::Watchdog] {
             let mut board = board();
             board.sfr_write(TMOD, 0x01, SfrWrite::Normal);
             board.sfr_write(TCON, TCON_TR0_TF0, SfrWrite::Normal);
+            board.sfr_write(T2CON, T2CON_TF2, SfrWrite::Normal);
             board.sfr_write(SCON0, SCON_TI, SfrWrite::Normal);
-            board.sfr_write(EIF, EIF_INT5F, SfrWrite::Normal);
+            board.sfr_write(SCON1, SCON_TI, SfrWrite::Normal);
             board.sfr_write(CSREPR, CSREPR_FARM, SfrWrite::Normal);
             board.sfr_write(DBAR, DBAR_BUS_GR, SfrWrite::Normal);
             board.sfr_write(TDR, 0x42, SfrWrite::Normal);
@@ -789,11 +791,16 @@ mod tests {
                 board.sfr_write(dma_timer::DDR, byte, SfrWrite::Normal);
             }
             board.sfr_write(dma_timer::DCIR, 0x0C, SfrWrite::Normal);
+            board.tick(TEN_MS + ELAPSED_IN_NEXT_PERIOD, 0x07, 0);
+            // The elapsed clocks also set WDIF with watchdog resets disabled.
+            board.sfr_write(watchdog::WDCON, 0, SfrWrite::Timed);
             assert_eq!(
                 board.interrupt_requests(),
                 InterruptSet::EMPTY
                     .with(Interrupt::Timer0)
+                    .with(Interrupt::Timer2)
                     .with(Interrupt::Uart0)
+                    .with(Interrupt::Uart1)
                     .with(Interrupt::Int5),
                 "{kind}: requests before the reset"
             );
@@ -801,7 +808,7 @@ mod tests {
             board.reset(kind);
 
             assert_eq!(board.interrupt_requests(), InterruptSet::EMPTY, "{kind}");
-            for address in [TMOD, TCON, SCON0, EIF] {
+            for address in [TMOD, TCON, T2CON, SCON0, SCON1, EIF] {
                 assert_eq!(board.sfr_read(address, SfrRead::Value), 0, "{kind}");
             }
             let system = kind != Reset::Watchdog;
@@ -821,7 +828,18 @@ mod tests {
                 if system { [0x01, 0x00] } else { MSTR_10_MS },
                 "{kind}: MSTR"
             );
-            board.tick(TEN_MS, 0x07, 0);
+            assert_eq!(
+                board.sfr_read(dma_timer::SDSTSR, SfrRead::Value),
+                if system { 0 } else { dma_timer::SDSTSR_STT },
+                "{kind}: timer status"
+            );
+            board.tick(REMAINING - 1, 0x07, 0);
+            assert_eq!(
+                board.sfr_read(EIF, SfrRead::Value) & EIF_INT5F,
+                0,
+                "{kind}: no early timer interrupt"
+            );
+            board.tick(1, 0x07, 0);
             assert_eq!(
                 board.sfr_read(EIF, SfrRead::Value) & EIF_INT5F != 0,
                 !system,
