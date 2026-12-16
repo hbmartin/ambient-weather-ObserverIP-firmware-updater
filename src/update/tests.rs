@@ -15,10 +15,10 @@ fn loopback_socket() -> UdpSocket {
 }
 
 fn loopback_socket_on(address: Ipv4Addr) -> UdpSocket {
-    let socket = UdpSocket::bind((address, 0)).expect("binding the loopback simulator");
+    let socket = UdpSocket::bind((address, 0)).expect("binding a loopback test socket");
     socket
         .set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("setting the simulator read timeout");
+        .expect("setting the loopback test socket read timeout");
     socket
 }
 
@@ -35,7 +35,7 @@ fn receive(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
     let mut packet = [0; 1024];
     let (len, peer) = socket
         .recv_from(&mut packet)
-        .expect("receiving a simulator datagram");
+        .expect("receiving a datagram at the loopback test peer");
     (packet[..len].to_vec(), peer)
 }
 
@@ -354,7 +354,9 @@ fn replies_queued_before_a_read_request_do_not_stop_the_update() {
                 receive(&client),
                 (data_packet(1, image.bytes()), transfer_address)
             );
-            acknowledge(&client, transfer_address, 1);
+            // On Linux the stale ACKs can still fill the transfer socket's receive buffer,
+            // which would drop this one. Port 69 holds only the request.
+            acknowledge(&client, listener_address, 1);
             client.local_addr().unwrap()
         });
         let completion = tftp::serve(
@@ -384,7 +386,7 @@ fn timeout_budget_spans_the_whole_session_then_listening_can_time_out() {
     let mut events = Vec::new();
     let timing = Timing {
         request_timeout: Some(Duration::from_millis(300)),
-        ..timing(Duration::from_millis(80))
+        ..timing(Duration::from_millis(150))
     };
 
     let (error, client_address) = thread::scope(|scope| {
@@ -447,7 +449,9 @@ fn ignores_a_read_request_during_an_active_session() {
             let (packet, transfer) = receive(&client);
             assert_eq!(packet, data_packet(1, &image.bytes()[..512]));
 
-            acknowledge(&client, transfer, 1);
+            // Acknowledge on port 69, behind the extra request, so the session must read that
+            // request before it can send block 2.
+            acknowledge(&client, listener_address, 1);
             assert_eq!(
                 receive(&client),
                 (data_packet(2, &image.bytes()[512..]), transfer)
@@ -549,47 +553,55 @@ fn later_acks_cannot_keep_a_stalled_session_alive() {
 }
 
 #[test]
-fn a_peer_error_stops_the_update() {
-    let (listener, transfer) = (loopback_socket(), loopback_socket());
-    let listener_address = listener.local_addr().unwrap();
-    let image = image(47);
-    let mut events = Vec::new();
+fn a_peer_error_on_either_port_stops_the_update() {
+    // IP Tools.exe handles an ERROR on port 69 like one on its transfer socket.
+    for error_to_port_69 in [false, true] {
+        let (listener, transfer) = (loopback_socket(), loopback_socket());
+        let listener_address = listener.local_addr().unwrap();
+        let image = image(47);
+        let mut events = Vec::new();
 
-    let (error, client_address) = thread::scope(|scope| {
-        let expected = data_packet(1, image.bytes());
-        let peer = scope.spawn(move || {
-            let client = loopback_socket();
-            client.send_to(READ_REQUEST, listener_address).unwrap();
-            let (packet, transfer) = receive(&client);
-            assert_eq!(packet, expected);
-            client
-                .send_to(b"\0\x05\0\x02Access violation\0", transfer)
-                .unwrap();
+        let (error, client_address) = thread::scope(|scope| {
+            let expected = data_packet(1, image.bytes());
+            let peer = scope.spawn(move || {
+                let client = loopback_socket();
+                client.send_to(READ_REQUEST, listener_address).unwrap();
+                let (packet, transfer) = receive(&client);
+                assert_eq!(packet, expected);
+                let destination = if error_to_port_69 {
+                    listener_address
+                } else {
+                    transfer
+                };
+                client
+                    .send_to(b"\0\x05\0\x02Access violation\0", destination)
+                    .unwrap();
 
-            // IP Tools.exe serves no further request after a peer error.
-            client.send_to(READ_REQUEST, listener_address).unwrap();
-            assert_silent(&client);
-            client.local_addr().unwrap()
+                // IP Tools.exe serves no further request after a peer error.
+                client.send_to(READ_REQUEST, listener_address).unwrap();
+                assert_silent(&client);
+                client.local_addr().unwrap()
+            });
+            let error = tftp::serve(
+                &listener,
+                &transfer,
+                &image,
+                timing(Duration::from_secs(2)),
+                &mut |event| events.push(event),
+            )
+            .unwrap_err();
+            (error, peer.join().unwrap())
         });
-        let error = tftp::serve(
-            &listener,
-            &transfer,
-            &image,
-            timing(Duration::from_secs(2)),
-            &mut |event| events.push(event),
-        )
-        .unwrap_err();
-        (error, peer.join().unwrap())
-    });
-    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
-    assert!(
-        error.to_string().contains(&format!(
-            "TFTP error 2 from {client_address} (Access violation)"
-        )),
-        "{error}"
-    );
-    assert_eq!(
-        events,
-        [read_request_from(client_address, "device-request.bin")]
-    );
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(
+            error.to_string().contains(&format!(
+                "TFTP error 2 from {client_address} (Access violation)"
+            )),
+            "{error}"
+        );
+        assert_eq!(
+            events,
+            [read_request_from(client_address, "device-request.bin")]
+        );
+    }
 }
