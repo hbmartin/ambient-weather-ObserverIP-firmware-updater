@@ -91,6 +91,8 @@ pub enum Event {
     Closed {
         /// The host program's address.
         peer: SocketAddr,
+        /// How long it lasted on the station's clock.
+        lasted: Duration,
     },
     /// A host program's connection could not be forwarded.
     Refused {
@@ -120,7 +122,11 @@ impl fmt::Display for Event {
             Self::Connected { peer, port } => {
                 write!(f, "connection from {peer} to module port {port}")
             }
-            Self::Closed { peer } => write!(f, "connection from {peer} closed"),
+            Self::Closed { peer, lasted } => write!(
+                f,
+                "connection from {peer} closed after {} ms of simulated time",
+                lasted.as_millis()
+            ),
             Self::Refused { peer, reason } => {
                 write!(f, "refused connection from {peer}: {reason}")
             }
@@ -207,6 +213,8 @@ struct Connection {
     host_finished: bool,
     /// The module ever accepted the connection.
     established: bool,
+    /// When the router opened it, on the station's clock.
+    opened: Duration,
 }
 
 /// The virtual LAN: the router, its DHCP server and the forwarded ports.
@@ -219,6 +227,8 @@ pub struct VirtualLan {
     connections: Vec<Connection>,
     next_port: u16,
     events: Vec<Event>,
+    /// The station's clock at the last poll.
+    now: Duration,
 }
 
 impl fmt::Debug for VirtualLan {
@@ -265,6 +275,7 @@ impl VirtualLan {
             connections: Vec::new(),
             next_port: *LOCAL_PORTS.start(),
             events: Vec::new(),
+            now: Duration::ZERO,
         }
     }
 
@@ -299,6 +310,7 @@ impl VirtualLan {
     /// Moves frames between `station` and the router, and bytes between the
     /// router and the host programs, at time `now` on the station's clock.
     pub fn poll(&mut self, now: Duration, station: &mut impl Station) {
+        self.now = now;
         let micros = i64::try_from(now.as_micros()).unwrap_or(i64::MAX);
         let timestamp = Instant::from_micros(micros);
         for frame in station.take_transmitted_frames() {
@@ -405,6 +417,7 @@ impl VirtualLan {
             downstream: Vec::new(),
             host_finished: false,
             established: false,
+            opened: self.now,
         });
         self.events.push(Event::Connected {
             peer,
@@ -450,6 +463,7 @@ impl VirtualLan {
                 self.events.push(if connection.established {
                     Event::Closed {
                         peer: connection.peer,
+                        lasted: self.now.saturating_sub(connection.opened),
                     }
                 } else {
                     Event::Refused {

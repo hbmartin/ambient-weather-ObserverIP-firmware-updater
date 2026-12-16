@@ -13,6 +13,10 @@ path = "src/lib.rs"
 name = "observerip-sim"
 path = "src/main.rs"
 
+[[bin]]
+name = "observerip-probe"
+path = "src/bin/observerip-probe.rs"
+
 [dependencies]
 smoltcp = { version = "0.14.0", default-features = false, features = [
     "std",

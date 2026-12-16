@@ -1,5 +1,6 @@
 //! Boots the stock 4.6.2 image on the virtual LAN and fetches its live data page
-//! through a forwarded port. Requires OBSERVERIP_FIRMWARE naming the vendor image.
+//! through a forwarded port, with requests large enough to reach the end of the
+//! TOE's receive ring. Requires OBSERVERIP_FIRMWARE naming the vendor image.
 
 use std::env;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -18,6 +19,19 @@ use scratch::ScratchDir;
 /// for its lease about 6 s after reset.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A MAC address whose octets differ, so that reading MACAR in the wrong
+/// order would show.
+const STATION: &str = "02-00-00-0a-0b-0c";
+
+/// A request that fills 5 of the 24 pages of the image's receive ring.
+const LARGE_REQUEST: usize = 1200;
+
+/// Large requests to send. A page fetch stores 39 one-page frames in the ring
+/// besides the request, so each large one moves the ring by 44 pages, or 4 back.
+/// Six in a row land one request in the last four pages, where it does not fit,
+/// from any starting position.
+const LARGE_REQUESTS: usize = 10;
 
 /// Kills the simulator when the test ends, however it ends.
 struct Simulator(Child);
@@ -67,9 +81,21 @@ fn wait_for<T>(
 
 /// Sends a one-line HTTP/1.0 request and reads the response to the close.
 fn get(address: SocketAddr, path: &str) -> std::io::Result<String> {
+    get_padded(address, path, 0)
+}
+
+/// Sends an HTTP/1.0 request padded with a header to at least `len` bytes and
+/// reads the response to the close.
+fn get_padded(address: SocketAddr, path: &str, len: usize) -> std::io::Result<String> {
+    let mut request = format!("GET {path} HTTP/1.0\r\n");
+    let pad = len.saturating_sub(request.len() + "X-Pad: \r\n\r\n".len());
+    if pad > 0 {
+        request.push_str(&format!("X-Pad: {}\r\n", "x".repeat(pad)));
+    }
+    request.push_str("\r\n");
     let mut stream = TcpStream::connect(address)?;
     stream.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
-    stream.write_all(format!("GET {path} HTTP/1.0\r\n\r\n").as_bytes())?;
+    stream.write_all(request.as_bytes())?;
     let mut response = Vec::new();
     stream.read_to_end(&mut response)?;
     Ok(String::from_utf8_lossy(&response).into_owned())
@@ -87,7 +113,7 @@ fn serves_the_live_data_page_through_a_forwarded_port() {
         .arg(&firmware)
         .arg("--flash-state")
         .arg(directory.path().join("module.flash"))
-        .args(["--forward", "127.0.0.1:0:80"])
+        .args(["--forward", "127.0.0.1:0:80", "--mac", STATION])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -103,9 +129,9 @@ fn serves_the_live_data_page_through_a_forwarded_port() {
             .parse()
             .ok()
     });
+    let lease = format!("observerip-sim: leased 192.168.0.100 to {STATION}");
     wait_for(&diagnostics, deadline, "DHCP lease", |line| {
-        line.starts_with("observerip-sim: leased 192.168.0.100 to ")
-            .then_some(())
+        (line == lease).then_some(())
     });
     wait_for(&console, deadline, "HTTP server", |line| {
         line.contains("init_parameter_rf31 OK!").then_some(())
@@ -125,4 +151,13 @@ fn serves_the_live_data_page_through_a_forwarded_port() {
     assert!(response.starts_with("HTTP/1.0 200 OK\r\n"), "{response}");
     assert!(response.contains("<title>LiveData</title>"), "{response}");
     assert!(response.contains(r#"name="CurrTime""#), "{response}");
+
+    for index in 0..LARGE_REQUESTS {
+        let response = get_padded(address, "/livedata.htm", LARGE_REQUEST)
+            .unwrap_or_else(|error| panic!("large request {index}: {error}"));
+        assert!(
+            response.starts_with("HTTP/1.0 200 OK\r\n"),
+            "large request {index}: {response:?}"
+        );
+    }
 }
