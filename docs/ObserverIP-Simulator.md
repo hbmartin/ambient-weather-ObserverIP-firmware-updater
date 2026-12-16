@@ -148,7 +148,7 @@ The 4.6.2 image turns a watchdog reset into a software reboot. At `0x03FFA0`, CP
 
 Reaching the WTRF check takes about 2.28 million clocks from reset in the simulator, at 25, 50 and 100 MHz alike. The 32 KiB xDATA clear at `0x009A6C` alone takes 1,348,960. A watchdog reset leaves EWT set and returns CKCON to `0x07`, so the watchdog sets WDIF again 131,072 clocks later and resets the CPU 512 clocks after that (§4.9.3, CKCON). With nothing turning the watchdog reset off, the image is reset again inside its xDATA clear, every time. Its recovery can work only if the watchdog reset is off when it starts. The image's own entry code doesn't touch the watchdog, so whatever runs before it must turn it off. On hardware that is the vendor boot loader, whose handling is unknown. The shim clears EWT when WTRF is set, which is the least the image needs. It keeps WTRF so the image can see it.
 
-The datasheet does not say how soon a SW_RBT write takes effect. Applied at once, the reboot skips the image's `CLR WTRF`. WTRF survives every reset except the reset pin, so the image then reboots forever. In a test that ran 80 million instructions, it rebooted 471 times and never reached its main loop. The simulator applies SW_RBT after the next instruction, so the image's own clear runs. Interrupt entries don't count as that instruction. Any other reset in the meantime replaces the reboot, and so does a watchdog time-out during the SW_RBT write itself. Clearing EWT in the shim and the one-instruction delay are the project's rulings, not datasheet facts. With both, a watchdog reset costs one software reboot. The image then boots normally and arms the watchdog again.
+The datasheet does not say how soon a SW_RBT write takes effect. Applied at once, the reboot skips the image's `CLR WTRF`. WTRF survives every reset except the reset pin, so the image then reboots forever. In a test that ran 80 million instructions, it rebooted 471 times and never reached its main loop. The simulator applies SW_RBT after the next instruction, so the image's own clear runs. Interrupt entries don't count as that instruction. Any other reset in the meantime replaces the reboot, and so does a watchdog time-out during the SW_RBT write itself. Clearing EWT in the shim and the one-instruction delay are the project's rulings, not datasheet facts. With both, a watchdog reset costs one software reboot. With no traffic during the reboot, the image then boots normally and arms the watchdog again. Under load it does not get that far: the router still holds the lease, so it forwards new connections while the rebooted image waits for DHCP, and the image answers one with a transmit record of length 0, which stops the run (see [Open questions](#open-questions)).
 
 ## Networking
 
@@ -195,13 +195,14 @@ The image clears TL4CR.ERCB, so every received packet must be stored contiguousl
 | `drop` | Drop the packet and leave RTPR where it is. |
 | `halt` | Stop receiving as if the ring were full (TSR.RPBRF) until software sets TL4CMR.RPR. |
 
-A real module answered every request whatever its size (see [Comparing with a real module](#comparing-with-a-real-module)), which rules out `fault`, `drop` and `halt`. A TOE that stored the packet across the ring's end, as if ERCB were set, also served every request in a trial build of the simulator. Such a TOE would break §4.14's rule that packets are stored contiguously, so the simulator does not offer it.
+In the runs in [Comparing with a real module](#comparing-with-a-real-module), a real module answered every request whatever its size, where the simulator with `fault`, `drop` or `halt` failed some. That argues against those three for 4.6.2 under that workload. It doesn't prove what the TOE does: the probe can't see the module's ring, so it can't show that those runs reached the ring's end. A TOE that stored the packet across the ring's end, as if ERCB were set, also served every request in a trial build of the simulator. Such a TOE would break §4.14's rule that packets are stored contiguously, so the simulator does not offer it.
 
 ### What stops the run
 
 These cases stop with a fault, because the datasheet does not say what the hardware does or because the image never uses them:
 
 - TOE non-transparent mode, VLAN tags, SNAP, PPPoE transmit, and received IPv4 in a PPPoE session.
+- A transmit record shorter than an Ethernet header or longer than a frame, or whose next-packet pointer is outside the transmit ring. The datasheet defines Length only as the frame's size in bytes.
 - A UDP length field shorter than the UDP header or longer than the IPv4 payload.
 - A transmit while RCR.SO stops the MAC, and an MII access to the embedded PHY while PCR.IPRL holds it in reset.
 - With `--receive-ring-end fault`, a received packet that does not fit before the end of the receive ring while TL4CR.ERCB is clear (`receive packet past REPP with TL4CR.ERCB clear`).
@@ -210,7 +211,7 @@ These cases stop with a fault, because the datasheet does not say what the hardw
 
 ### Load
 
-The receive loop at `0x04683A` returns to the main loop, where the image restarts the watchdog (`0x04FDEA`), only when the receive ring is empty. The image does not enable the watchdog interrupt (EIE.5), and the watchdog interval is 2^26 clocks (0.67 s at 100 MHz). A test harness that answers the module instantly in simulated time can keep the ring busy for that long, and the watchdog then resets the module. Clients that keep to real time do not. Up to 16 concurrent page loads leave both the simulated module and a real one serving (see [Comparing with a real module](#comparing-with-a-real-module)), and bursts of six different pages at once, as a browser sends, leave the simulated module serving.
+The receive loop at `0x04683A` returns to the main loop, where the image restarts the watchdog (`0x04FDEA`), only when the receive ring is empty. The image does not enable the watchdog interrupt (EIE.5), and the watchdog interval is 2^26 clocks (0.67 s at 100 MHz). A test harness that answers the module instantly in simulated time can keep the ring busy for that long, and the watchdog then resets the module. Clients that keep to real time do not. In the runs in [Comparing with a real module](#comparing-with-a-real-module), up to 16 concurrent page loads left both the simulated module and a real one serving, and bursts of six different pages at once, as a browser sends, left the simulated module serving.
 
 ### Comparing with a real module
 
@@ -223,9 +224,11 @@ target/release/observerip-probe load http://192.168.0.50 --max-concurrency 16 --
 target/release/observerip-probe sweep http://127.0.0.1:8080         # the same against a simulator run with --forward 8080:80
 ```
 
-The sweep sends its five request sizes in a different order each round. Every page fetch moves the receive ring by the same number of pages, so a fixed order would keep revisiting a few ring positions on a quiet network and might never reach the ring's end. The load test raises the number of concurrent requests and checks after each level that the page is still served. If it is not, the probe waits up to 120 s for it to come back.
+The sweep sends its five request sizes in a different order each round. Every page fetch moves the receive ring by the same number of pages, so a fixed order would keep revisiting a few ring positions on a quiet network and might never reach the ring's end. The load test first checks that the page is served, then raises the number of concurrent requests and checks after each level that the page is still served. If it is not, the probe waits up to 120 s for it to come back.
 
-A real module running 4.6.2 on a home LAN, measured from macOS, compared with the simulator at 100 MHz with the default `--receive-ring-end skip`:
+A request counts as served only with a whole response: the end of the headers, as many body bytes as a `Content-Length` gives, an HTML body that ends in `</html>` (the firmware marks the end of a page only by closing the connection), and for `/livedata.htm` the Live Data title. Each request gets 30 s from connecting to its last byte. Failures are grouped by error or HTTP status, with their real durations. The sweep builds all five requests before sending any, and stops with an error when the host and page make a request too long for the smallest size. The ring pages it reports per size are an estimate, for a request that arrives in one segment.
+
+One real module running 4.6.2 on a home LAN, measured from one macOS host in one session, compared with the simulator at 100 MHz with the default `--receive-ring-end skip`. Other firmware, networks or loads may behave differently:
 
 | Test | Real module | Simulator |
 | --- | --- | --- |
@@ -245,13 +248,13 @@ The same sweep against the other ring-end behaviors in the simulator:
 | `drop` | 2 requests fail and 2 take up to 7.5 s, waiting for other traffic to move RTPR past the ring's end |
 | `halt` | The module stops answering in round 2, and watchdog resets follow |
 
-Times differ between the two columns for reasons other than the CPU. The module's peer is macOS on a real LAN in one column and the virtual router in the other, and the two acknowledge the module's segments at different speeds. The clock speed changes the simulator's medians very little: the first byte takes 19, 18 and 17 ms, and the whole page 556, 539 and 521 ms, at 25, 50 and 100 MHz. Neither the first-byte time nor how quickly the extra connections close changes with it. So these timings do not settle the [system clock](#board-facts).
+Times differ between the two columns for reasons other than the CPU. The module's peer is macOS on a real LAN in one column and the virtual router in the other, and the two acknowledge the module's segments at different speeds. The clock speed makes only a small difference to the simulator's medians: the first byte takes 19, 18 and 17 ms, and the whole page 556, 539 and 521 ms, at 25, 50 and 100 MHz. Those differences are far smaller than the gap to the real module, so these timings do not settle the [system clock](#board-facts).
 
 ## Board facts
 
 | Fact | Model | Evidence |
 | --- | --- | --- |
-| System clock | 100 MHz | `docs/DEVICE.md` reports the 100 MHz part. The image supports all three settings. It reads CSREPR.SCS at `0x03FEF5`, `0x03FF40`, `0x043677` and `0x04D986`. From it the image derives:<br>• CKCON and WTST (WTST = 1 only at 100 MHz)<br>• the clock in MHz, at xDATA `0x4720` (`0x04A40C`), which scales its timer constants (`0x04A460`, `0x0476FE`)<br>• the I²C prescaler<br>Nothing in the image or its timing reveals the setting, so the board's SYSCK_SEL pins are not confirmed. |
+| System clock | 100 MHz | `docs/DEVICE.md` reports the 100 MHz part. The image supports all three settings. It reads CSREPR.SCS at `0x03FEF5`, `0x03FF40`, `0x043677` and `0x04D986`. From it the image derives:<br>• CKCON and WTST (WTST = 1 only at 100 MHz)<br>• the clock in MHz, at xDATA `0x4720` (`0x04A40C`), which scales its timer constants (`0x04A460`, `0x0476FE`)<br>• the I²C prescaler<br>CSREPR.SCS reports the SYSCK_SEL pins (p.100), but the image neither prints nor serves it, and page timing doesn't reveal it, so the board's setting is not confirmed. |
 | PMS (external program SRAM) | 0 | `docs/DEVICE.md`: no memory outside the chip |
 | ICD (boot-time I2C EEPROM) | 1, disabled | No EEPROM is loaded at boot, so TSIAR and TSMR read 0 and MACAR holds `--mac`. A real module starts the image with its MAC address in MACAR, which the EEPROM or the vendor boot loader puts there. |
 
@@ -267,7 +270,7 @@ OBSERVERIP_FIRMWARE=/path/to/WH26x2_v4.6.2_0xB064B0E2.bin \
 | `firmware_boot` | Executes the main-loop back edge and verifies a UART interrupt trace. Cold and warm CLI boots at 25, 50, and 100 MHz reach service initialization, accept saved configuration on the second boot, and preserve the loaded firmware bytes. After a watchdog reset at 25 and 100 MHz, the image reboots once and returns to its main loop with the watchdog armed and WTRF clear. |
 | `ucsim_lockstep` | From the firmware's FLAT entry, compares PC, the active R0–R7 bank, A, B, SP, both DPTRs, and PSW excluding parity against µCsim 0.9.9's DS390F model after each of 169,357 instructions. Compares internal RAM and xDATA at the handoff, then checks the simulator's jump to `0x02D8EC`. |
 | `ucsim_differential` | 40 seeds of random instruction sequences match µCsim step by step |
-| `livedata` | A cold boot with `--forward 127.0.0.1:0:80` and `--mac` takes the DHCP lease under that address and serves `/livedata.htm` with `HTTP/1.0 200 OK` and the `CurrTime` field, then serves ten 1200-byte requests, at least one of which reaches the end of the receive ring. With `--receive-ring-end fault` the run stops at one of them. |
+| `livedata` | A cold boot with `--forward 127.0.0.1:0:80` and `--mac` takes the DHCP lease under that address and serves the whole of `/livedata.htm`, ending in `</html>`, with the `CurrTime` field. `img/1.jpg`, `axcss0.css` and `axjs0.js` match the image's own bytes. Ten 1200-byte requests are each served whole, and a second run with `--receive-ring-end fault` stops at one of them, so they reach the end of the receive ring. In a third, in-process run, a watchdog reset with page requests in flight leads to one software reboot, then stops at a transmit record of length 0 while the image waits for DHCP (see [Open questions](#open-questions)). |
 
 The lockstep tests need `ucsim_51` from SDCC. The [µCsim probe](ObserverIP-uCsim-POC.md) reports 169,358 instructions because µCsim counts the breakpoint hit as an instruction.
 
@@ -279,8 +282,9 @@ Comparing against µCsim exposed these µCsim quirks:
 
 ## Open questions
 
-- **System clock.** The SYSCK_SEL setting of the ObserverIP board needs confirming. The image adapts to all three settings, and page timing doesn't reveal it, so only the board's strap pins can settle it. See [Board facts](#board-facts).
+- **System clock.** The SYSCK_SEL setting of the ObserverIP board needs confirming. The image adapts to all three settings and doesn't report CSREPR.SCS, and page timing doesn't reveal it. Reading CSREPR.SCS on a running module, or the board's strap pins, would settle it. See [Board facts](#board-facts).
 - **PUSH and POP in FLAT mode.** The datasheet lists PUSH, POP and RET among the instructions that differ in FLAT mode without saying how. The core treats PUSH and POP as in LARGE mode, which matches µCsim and the image's startup; the ASIX CPU instruction guide, which is not public, would settle it.
 - **MAC address source.** Whether a real module's configuration EEPROM or its vendor boot loader loads MACAR, and from where. See [the MAC address](#the-mac-address). The image uses an EEPROM at the configuration EEPROM's address but never touches its Node ID, so the address must already be in MACAR when the image starts. The `I2C_BOOT_DIS` strap, a dump of the EEPROM's first `0x30` bytes, or the boot loader would settle it.
-- **Receive ring end.** A real module rules out dropping or halting, and the simulator writes a skip record. A TOE that stores the packet across the ring's end looks the same to the image; see [The receive ring end](#the-receive-ring-end).
+- **Receive ring end.** The tested runs on a real module argue against dropping or halting, and the simulator writes a skip record. A TOE that stores the packet across the ring's end looks the same to the image; see [The receive ring end](#the-receive-ring-end).
 - **Watchdog recovery.** The simulator now recovers by clearing EWT in the shim and delaying SW_RBT by one instruction; see [Watchdog recovery](#watchdog-recovery). Whether the vendor boot loader clears EWT itself, and how soon SW_RBT takes effect on hardware, are unknown. A dump of the boot region would answer the first.
+- **Transmit records of length 0.** After a reboot under load, the image answers TCP that arrives before its DHCP lease with a record of length 0 (enqueue at `0x0394E4`, called from `0x02B65D` with the length at xDATA `0x3E59`), and sets TL4CMR.SP. The datasheet doesn't say whether the TOE sends nothing, sends a runt, or stops. The simulator stops the run (`TPBR packet record shorter than an Ethernet header`), so it doesn't yet show recovery from a reboot under load. Making a real module reboot while a host keeps connecting would show whether it recovers, but not what its TOE does.

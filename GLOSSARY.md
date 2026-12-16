@@ -104,7 +104,12 @@ _Avoid_: Receive buffer (the Ethernet MAC's own buffer)
 
 **Skip record**
 
-An empty entry that the **Simulator**'s **TCP/IP offload engine** writes at the end of the **Receive ring** when the next packet does not fit before the end, so that the packet starts on the first page. The datasheet does not say what the hardware does there; a real module's behavior is consistent with it.
+An empty entry that the **Simulator**'s **TCP/IP offload engine** writes at the end of the **Receive ring** when the next packet does not fit before the end, so that the packet starts on the first page. The datasheet does not say what the hardware does there; a real module's behavior in the tested runs is consistent with it.
+
+**Transmit ring**
+
+The pages of memory where the **Firmware image** queues packets for the **TCP/IP offload engine** to send. Each packet starts with a record giving its length and the page of the next one.
+_Avoid_: Transmit buffer (the Ethernet MAC's own buffer)
 
 **Virtual LAN**
 
@@ -113,10 +118,15 @@ _Avoid_: Virtual network, bridge, tap
 
 **Virtual router**
 
-The member of the **Virtual LAN** that leases the simulated module its address and relays **Port forward** connections to it.
+The member of the **Virtual LAN** that gives the simulated module its **Lease** and relays **Port forward** connections to it.
 _Avoid_: Gateway, host stack
+
+**Lease**
+
+The address the **Virtual router** lends the simulated module over DHCP. It lasts 24 hours of simulated time unless the module renews it, and it is the only way the module gets an address the router forwards to.
+_Avoid_: Static address
 
 **Port forward**
 
-A host address whose connections the **Virtual router** relays to one port on the simulated module.
+A host address whose connections the **Virtual router** relays to one port on the simulated module while the module holds its **Lease**.
 _Avoid_: Tunnel, proxy
