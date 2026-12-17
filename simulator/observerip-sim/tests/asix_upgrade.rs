@@ -20,7 +20,9 @@ use observerip_sim::boot::CONFIG_SECTOR;
 use observerip_sim::config::{self, BLOCK_LEN, RAM_COPY};
 use observerip_sim::net::DEFAULT_LEASE;
 use observerip_sim::periph::mac::Delivery;
-use smoltcp::wire::EthernetAddress;
+use smoltcp::wire::{
+    EthernetAddress, EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, TcpPacket,
+};
 
 #[path = "support/station.rs"]
 mod station;
@@ -45,7 +47,11 @@ const FILE_NAME: &[u8] = b"WH26x2_v4.6.2_0xB064B0E2.bin";
 
 const SIGNATURE: Range<usize> = 0x00..0x08;
 const MESSAGE_TYPE: usize = 0x08;
-/// Bit 0 asks the image to reboot after a Set or Reset request.
+/// After a Set or Reset request the image reboots when bit 0 of this byte is
+/// set, whatever the other bits: both handlers keep only bit 0 (`ANL A,#0x01`
+/// at `0x0463DA` for Set and `0x0497D5` for Reset) and reboot when it is 1
+/// (`CJNE A,#0x01` at `0x046476` and `0x04984D`, then `LCALL 0x04C951`). Set
+/// also saves the whole byte; see [`SAVED_FLAGS`].
 const FLAGS: usize = 0x09;
 const NAME: Range<usize> = 0x0A..0x1A;
 const MAC: Range<usize> = 0x1A..0x20;
@@ -101,7 +107,7 @@ const SWEEP_WAIT: Duration = Duration::from_millis(40);
 
 /// What the module did with one request.
 struct Outcome {
-    /// What it sent to the requester's port.
+    /// Every datagram it sent to the requester's port, whatever it carries.
     replies: Vec<Datagram>,
     /// Every ASIX management datagram it sent, to any address and port.
     management: Vec<Datagram>,
@@ -122,6 +128,7 @@ struct Outcome {
 
 impl Outcome {
     fn assert_ignored(&self, case: &str) {
+        assert!(self.replies.is_empty(), "{case}: {:?}", self.replies);
         assert!(self.management.is_empty(), "{case}: {:?}", self.management);
         assert_eq!(self.reset, None, "{case}");
         assert!(!self.flash_written, "{case}");
@@ -135,14 +142,22 @@ fn working_block(station: &Station) -> Vec<u8> {
     station.machine.board().xram()[start..start + BLOCK_LEN].to_vec()
 }
 
-/// The ASIX management datagrams the module sent since `since`, identified
-/// by their signature whatever their address and port.
-fn management_since(station: &Station, since: Duration) -> Vec<Datagram> {
-    station
-        .datagrams_since(since)
+/// What the module sent since `since`, sorted two ways from one collection:
+/// every datagram to the requester's port, [`REPLY_PORT`], whatever it
+/// carries, and every ASIX management datagram, identified by its signature,
+/// whatever its address and port.
+fn sent_since(station: &Station, since: Duration) -> (Vec<Datagram>, Vec<Datagram>) {
+    let datagrams = station.datagrams_since(since);
+    let replies = datagrams
+        .iter()
+        .filter(|datagram| datagram.destination.port() == REPLY_PORT)
+        .cloned()
+        .collect();
+    let management = datagrams
         .into_iter()
         .filter(|datagram| datagram.payload.starts_with(&UPGRADE[SIGNATURE]))
-        .collect()
+        .collect();
+    (replies, management)
 }
 
 /// The file name saved in `block`, which the image always ends with a NUL.
@@ -190,14 +205,10 @@ fn send(
         xram[REQUEST_POINTER],
         xram[REQUEST_POINTER + 1],
     ]));
-    let management = management_since(station, since);
+    let (replies, management) = sent_since(station, since);
     Outcome {
         seen: xram[pointer..pointer + LONGEST_REQUEST].to_vec(),
-        replies: management
-            .iter()
-            .filter(|datagram| datagram.destination.port() == REPLY_PORT)
-            .cloned()
-            .collect(),
+        replies,
         management,
         reset: station.resets.get(resets).map(|&(_, reset)| reset),
         marker: station.machine.cpu().iram()[LOADER_MARKER].to_vec(),
@@ -214,6 +225,24 @@ fn boot_and_send(request: &[u8], broadcast: bool) -> (Station, Outcome) {
     let mut station = Station::boot(&image, MODULE_MAC);
     let outcome = send(&mut station, REQUEST_PORT, request, broadcast, ANSWER_LIMIT);
     (station, outcome)
+}
+
+/// Checks that the module answered with one datagram from `port` on its own
+/// address to the requester, the router's [`REPLY_PORT`], and sent nothing
+/// else to that port or with the ASIX signature. Returns the answer.
+fn assert_answer<'a>(station: &Station, outcome: &'a Outcome, port: u16) -> &'a [u8] {
+    assert_eq!(outcome.replies.len(), 1, "{:?}", outcome.replies);
+    assert_eq!(
+        outcome.management, outcome.replies,
+        "the answer is the only ASIX datagram"
+    );
+    let reply = &outcome.replies[0];
+    assert_eq!(reply.source, SocketAddrV4::new(station.address(), port));
+    assert_eq!(
+        reply.destination,
+        SocketAddrV4::new(DEFAULT_LEASE.router, REPLY_PORT)
+    );
+    &reply.payload
 }
 
 /// Checks that the image took `request` as an Upgrade: it answered from `port`
@@ -234,14 +263,11 @@ fn assert_upgraded<'a>(
         answer,
         "the dispatcher's request pointer"
     );
-    assert_eq!(outcome.replies.len(), 1, "{:?}", outcome.replies);
-    let reply = &outcome.replies[0];
-    assert_eq!(reply.source, SocketAddrV4::new(station.address(), port));
     assert_eq!(
-        reply.destination,
-        SocketAddrV4::new(DEFAULT_LEASE.router, REPLY_PORT)
+        assert_answer(station, outcome, port),
+        answer,
+        "the request, as type 6"
     );
-    assert_eq!(reply.payload, answer, "the request, as type 6");
     assert_eq!(outcome.reset, Some(Reset::Reboot), "{}", station.report());
     assert_eq!(outcome.marker, b"asix");
 
@@ -478,22 +504,24 @@ fn the_image_ignores_every_other_request_type() {
     station.machine.board_mut().take_flash_modified();
     let resets = station.resets.len();
     let since = station.now();
+    let console_mark = station.console.len();
     station.run_for(ANSWER_LIMIT);
     assert_eq!(station.resets.len(), resets);
     assert!(!station.machine.board_mut().take_flash_modified());
-    let late = management_since(&station, since);
-    assert!(late.is_empty(), "{late:?}");
+    let (replies, management) = sent_since(&station, since);
+    assert!(replies.is_empty(), "{replies:?}");
+    assert!(management.is_empty(), "{management:?}");
+    assert!(!station.console[console_mark..].contains("gudpbc_Handle"));
 }
 
 #[test]
 #[ignore = "requires OBSERVERIP_FIRMWARE"]
 fn a_version_request_names_the_firmware_version() {
     let request = with_type(&UPGRADE[..=MESSAGE_TYPE], VERSION);
-    let (_, outcome) = boot_and_send(&request, false);
+    let (station, outcome) = boot_and_send(&request, false);
     let mut answer = b"ASIXXISA\x11\x004.6.2".to_vec();
     answer.resize(30, 0);
-    assert_eq!(outcome.replies.len(), 1, "{:?}", outcome.replies);
-    assert_eq!(outcome.replies[0].payload, answer);
+    assert_eq!(assert_answer(&station, &outcome, REQUEST_PORT), answer);
     assert_eq!(outcome.reset, None);
     assert!(!outcome.flash_written);
 }
@@ -502,9 +530,11 @@ fn a_version_request_names_the_firmware_version() {
 #[ignore = "requires OBSERVERIP_FIRMWARE"]
 fn a_reboot_request_is_answered_then_reboots_without_the_loader_marker() {
     let request = with_type(UPGRADE, REBOOT);
-    let (_, outcome) = boot_and_send(&request, false);
-    assert_eq!(outcome.replies.len(), 1, "{:?}", outcome.replies);
-    assert_eq!(outcome.replies[0].payload, with_type(&request, REBOOT + 1));
+    let (station, outcome) = boot_and_send(&request, false);
+    assert_eq!(
+        assert_answer(&station, &outcome, REQUEST_PORT),
+        with_type(&request, REBOOT + 1)
+    );
     assert_eq!(outcome.reset, Some(Reset::Reboot));
     assert_ne!(outcome.marker, b"asix");
     assert!(!outcome.flash_written);
@@ -520,6 +550,14 @@ const SET_FILE_NAME: Range<usize> = 0x7F..0xBF;
 /// and a file name, neither of which the image acts on without a loader.
 const NEW_TFTP_SERVER: [u8; 4] = [192, 0, 2, 9];
 const NEW_FILE_NAME: &[u8] = b"set-test.bin";
+/// The configuration byte in which Set saves the whole of request byte 9
+/// ([`FLAGS`]): the parser copies it to xDATA `0x3047` (`0x0383FE`), and the
+/// reply builder at `0x031606` puts it back at byte 9 (`0x03163E`).
+const SAVED_FLAGS: usize = 0x88;
+/// Byte 9 for a Set or Reset request with every flag bit set but bit 0, and
+/// with all of them set: only bit 0 decides the reboot.
+const BIT_0_CLEAR: u8 = 0xFE;
+const BIT_0_SET: u8 = 0xFF;
 
 /// The module's own settings as a Set request, with the TFTP server and file
 /// name changed and byte 9 set to `flags`.
@@ -533,12 +571,12 @@ fn set_request(flags: u8) -> Vec<u8> {
 }
 
 /// Checks that a Set reply, and the block in RAM and in flash, carry the new
-/// TFTP server and file name.
-fn assert_settings_set(station: &Station, outcome: &Outcome) {
-    assert_eq!(outcome.replies.len(), 1, "{:?}", outcome.replies);
-    let reply = &outcome.replies[0].payload;
+/// TFTP server and file name, and the whole of byte 9 as sent, `flags`.
+fn assert_settings_set(station: &Station, outcome: &Outcome, flags: u8) {
+    let reply = assert_answer(station, outcome, REQUEST_PORT);
     assert_eq!(reply.len(), LONGEST_REQUEST);
     assert_eq!(reply[MESSAGE_TYPE], SET + 1);
+    assert_eq!(reply[FLAGS], flags, "the reply's byte 9");
     assert_eq!(reply[MAC], MODULE_MAC);
     assert_eq!(
         reply[SET_TFTP_SERVER], NEW_TFTP_SERVER,
@@ -556,22 +594,23 @@ fn assert_settings_set(station: &Station, outcome: &Outcome) {
     for (copy, block) in [("flash", block), ("RAM", &outcome.ram_after[..])] {
         assert_eq!(block[config::TFTP_SERVER], NEW_TFTP_SERVER, "{copy}");
         assert_eq!(config::file_name(block), Some(NEW_FILE_NAME), "{copy}");
+        assert_eq!(block[SAVED_FLAGS], flags, "{copy}: byte 9, whole");
     }
 }
 
 #[test]
 #[ignore = "requires OBSERVERIP_FIRMWARE"]
 fn a_set_request_saves_its_settings_without_rebooting_when_bit_0_is_clear() {
-    let (station, outcome) = boot_and_send(&set_request(0x00), false);
-    assert_settings_set(&station, &outcome);
+    let (station, outcome) = boot_and_send(&set_request(BIT_0_CLEAR), false);
+    assert_settings_set(&station, &outcome, BIT_0_CLEAR);
     assert_eq!(outcome.reset, None, "flag bit 0 is clear");
 }
 
 #[test]
 #[ignore = "requires OBSERVERIP_FIRMWARE"]
 fn a_set_request_saves_its_settings_and_reboots_when_bit_0_is_set() {
-    let (station, outcome) = boot_and_send(&set_request(0x01), false);
-    assert_settings_set(&station, &outcome);
+    let (station, outcome) = boot_and_send(&set_request(BIT_0_SET), false);
+    assert_settings_set(&station, &outcome, BIT_0_SET);
     assert_eq!(outcome.reset, Some(Reset::Reboot), "flag bit 0 is set");
     assert_ne!(outcome.marker, b"asix");
 }
@@ -582,6 +621,10 @@ fn upgrade_then_reset(flags: u8) -> (Station, Outcome) {
     let (mut station, upgrade) = boot_and_send(UPGRADE, false);
     assert_upgraded(&station, &upgrade, UPGRADE, REQUEST_PORT);
     run_to_ready(&mut station, upgrade.console_mark);
+    // Flash still holds what the Upgrade saved, right up to the Reset.
+    let block = saved_block(&station);
+    assert_eq!(block[config::TFTP_SERVER], [192, 168, 0, 1]);
+    assert_eq!(saved_file_name(block), FILE_NAME);
 
     let mut request = with_type(UPGRADE, RESET);
     request[FLAGS] = flags;
@@ -591,8 +634,7 @@ fn upgrade_then_reset(flags: u8) -> (Station, Outcome) {
 
 /// Checks that a Reset answered and restored the defaults to flash.
 fn assert_defaults_restored(station: &Station, outcome: &Outcome) {
-    assert_eq!(outcome.replies.len(), 1, "{:?}", outcome.replies);
-    let reply = &outcome.replies[0].payload;
+    let reply = assert_answer(station, outcome, REQUEST_PORT);
     assert_eq!(reply.len(), LONGEST_REQUEST);
     assert_eq!(reply[MESSAGE_TYPE], RESET + 1);
     assert!(outcome.flash_written);
@@ -605,7 +647,7 @@ fn assert_defaults_restored(station: &Station, outcome: &Outcome) {
 #[test]
 #[ignore = "requires OBSERVERIP_FIRMWARE"]
 fn a_reset_request_restores_the_defaults_without_rebooting_when_bit_0_is_clear() {
-    let (station, outcome) = upgrade_then_reset(0x00);
+    let (station, outcome) = upgrade_then_reset(BIT_0_CLEAR);
     assert_defaults_restored(&station, &outcome);
     assert_eq!(outcome.reset, None, "flag bit 0 is clear");
 }
@@ -613,10 +655,42 @@ fn a_reset_request_restores_the_defaults_without_rebooting_when_bit_0_is_clear()
 #[test]
 #[ignore = "requires OBSERVERIP_FIRMWARE"]
 fn a_reset_request_restores_the_defaults_and_reboots_when_asked() {
-    let (station, outcome) = upgrade_then_reset(0x01);
+    let (station, outcome) = upgrade_then_reset(BIT_0_SET);
     assert_defaults_restored(&station, &outcome);
     assert_eq!(outcome.reset, Some(Reset::Reboot), "flag bit 0 is set");
     assert_ne!(outcome.marker, b"asix");
+}
+
+/// A TCP segment the module sent from its web server's port.
+#[derive(Debug)]
+struct WebSegment {
+    destination_port: u16,
+    syn: bool,
+    ack: bool,
+    rst: bool,
+}
+
+/// The TCP segments from port 80 in the frames the module sent since `mark`
+/// in [`Station::sent`], from its own MAC address.
+fn web_segments(station: &Station, mark: usize) -> Vec<WebSegment> {
+    station.sent[mark..]
+        .iter()
+        .filter_map(|sent| {
+            let ethernet = EthernetFrame::new_checked(&sent.frame[..]).ok()?;
+            (ethernet.src_addr() == EthernetAddress(MODULE_MAC)
+                && ethernet.ethertype() == EthernetProtocol::Ipv4)
+                .then_some(())?;
+            let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
+            (ip.next_header() == IpProtocol::Tcp).then_some(())?;
+            let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+            (tcp.src_port() == 80).then_some(WebSegment {
+                destination_port: tcp.dst_port(),
+                syn: tcp.syn(),
+                ack: tcp.ack(),
+                rst: tcp.rst(),
+            })
+        })
+        .collect()
 }
 
 /// Posts `body` to `path` with HTTP/1.0 and reads to the close.
@@ -661,6 +735,7 @@ fn the_web_server_takes_no_tftp_server_or_file_name() {
     station.lan.forward(listener, 80).expect("forward");
     let (before, saved_before) = (working_block(&station), saved_block(&station).to_vec());
     for page in FORM_PAGES {
+        let sent_mark = station.sent.len();
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let _ = sender.send(post(
@@ -677,11 +752,29 @@ fn the_web_server_takes_no_tftp_server_or_file_name() {
             assert!(Instant::now() < deadline, "{page} {}", station.report());
             station.step();
         };
-        // The settings pages answer with themselves. The image resets a POST
-        // of these fields to the Live Data page instead.
+        // The settings pages answer 200 OK; the test checks only the status
+        // line, not which page answered. The image resets a POST of these
+        // fields to the Live Data page instead. The router would also reset
+        // the host's connection if the module's side timed out, so the reset
+        // must be one the module sent, on that page's connection.
         if page == LIVE_DATA_PAGE {
             let error = response.expect_err("the module resets the connection");
             assert_eq!(error.kind(), ErrorKind::ConnectionReset, "{page}: {error}");
+            let segments = web_segments(&station, sent_mark);
+            let accepted: Vec<u16> = segments
+                .iter()
+                .filter(|segment| segment.syn && segment.ack)
+                .map(|segment| segment.destination_port)
+                .collect();
+            let [connection] = accepted[..] else {
+                panic!("one connection to {page}: {segments:?}");
+            };
+            assert!(
+                segments
+                    .iter()
+                    .any(|segment| segment.rst && segment.destination_port == connection),
+                "the module reset the connection to {page} itself: {segments:?}"
+            );
         } else {
             let response = response.unwrap_or_else(|error| panic!("{page}: {error}"));
             assert!(response.starts_with(b"HTTP/1.0 200 OK\r\n"), "{page}");
