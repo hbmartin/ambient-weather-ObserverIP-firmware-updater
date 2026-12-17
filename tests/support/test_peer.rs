@@ -2,9 +2,14 @@
 //! it answers Searches for scripted modules, takes the Upgrade request, then
 //! fetches the image over TFTP the way the script says.
 //!
-//! Once told to stop, the peer still takes what already reached its sockets,
-//! so that a test sees an Upgrade request sent just before the CLI exited.
-//! Dropping the peer waits for its threads, which closes its sockets.
+//! The test tells the peer when the CLI has exited, which ends what only the
+//! CLI could answer: Searches, the wait for the Upgrade request, and a
+//! session's wait for its outcome. The peer still takes what already reached
+//! its sockets, so that a test sees an Upgrade request sent just before the
+//! CLI exited. A TFTP client the peer runs is not stopped by the CLI's exit:
+//! it may still have its file to write. Only a cancel stops it early, when the
+//! peer is dropped or does not finish within its script's limit. Dropping the
+//! peer cancels it and waits for its threads, which closes its sockets.
 
 use std::fs::{self, File};
 use std::io;
@@ -27,10 +32,17 @@ const SEARCH_PORT: u16 = 25_122;
 const UPGRADE_PORT: u16 = 25_124;
 const TFTP_PORT: u16 = 69;
 const BLOCK_SIZE: usize = 512;
+/// The ERROR the updater sends when it drops a session: code 0 and
+/// `Drop session`, without a trailing NUL.
+pub const DROP_SESSION: &[u8] = b"\0\x05\0\0Drop session";
 /// How often the peer's threads look up from a socket to see if they should stop.
 const POLL: Duration = Duration::from_millis(50);
 /// How long the peer waits for the CLI at each step.
 const STEP_LIMIT: Duration = Duration::from_secs(30);
+/// How long a relay stays after its client exits, for the updater to take the
+/// client's last ACK and exit: the updater's budget for the last block, five
+/// 2 s timers, and a margin.
+const SETTLE_LIMIT: Duration = Duration::from_secs(12);
 
 /// A module the peer answers Searches for.
 #[derive(Clone, Copy, Debug)]
@@ -78,18 +90,24 @@ pub enum Script {
     /// fetch the whole image with a fresh read request from another port.
     Stall { block: u16 },
     /// Fetch with a strict client through an **Impairment proxy**, starting a
-    /// fresh session through a fresh proxy after each one that fails, up to
-    /// `sessions` in all.
+    /// fresh session through a fresh proxy after each one that does not end
+    /// with the updater's exit, up to `sessions` in all. The client stays
+    /// after the last block until the updater exits, drops the session, or
+    /// its dally runs out. With `lose_first_end`, the first session's proxy
+    /// also loses every ACK of the last block and the first ERROR.
     Impaired {
         impairment: Impairment,
         seed: u64,
         timing: ClientTiming,
         sessions: usize,
+        lose_first_end: bool,
     },
     /// Run a TFTP client: `sh -c COMMAND sh HOST PORT OUTPUT` in `directory`,
     /// where OUTPUT is a file name in it. With `relay`, the client talks to a
     /// recording relay in front of the updater; otherwise to the updater's
-    /// port 69. The whole process group is killed after `limit`.
+    /// port 69. The whole process group is killed after `limit`. A relay
+    /// stays after the client exits, until the updater exits too or
+    /// [`SETTLE_LIMIT`] passes.
     Client {
         command: String,
         directory: PathBuf,
@@ -98,14 +116,17 @@ pub enum Script {
     },
 }
 
-/// Why a session of [`Script::Impaired`] ended without the updater's
-/// completion, as the peer chose.
+/// Why a session of [`Script::Impaired`] ended without the updater's exit,
+/// so that the peer started another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
     /// The strict client heard nothing for its give-up time.
     GaveUp,
     /// The updater sent its Drop session ERROR.
     Dropped,
+    /// The client had every byte, but in its whole dally the updater neither
+    /// exited nor dropped the session: the last ACK may never have arrived.
+    Unresolved,
 }
 
 /// One read session.
@@ -121,12 +142,16 @@ pub struct Session {
 /// What a [`Script::Client`] command did.
 #[derive(Debug)]
 pub struct ClientRun {
-    /// `None` if the command ran past its limit and was killed.
+    /// `None` if the command was killed: it ran past its limit, or the peer
+    /// was cancelled.
     pub status: Option<ExitStatus>,
     /// What it wrote to stdout and stderr.
     pub output: String,
     /// The file it wrote, if any.
     pub bytes: Option<Vec<u8>>,
+    /// Why killing the command's process group failed, if it did. Only the
+    /// shell was killed then.
+    pub cleanup_error: Option<String>,
 }
 
 /// What the peer saw.
@@ -144,12 +169,48 @@ pub struct Report {
     pub client: Option<ClientRun>,
     /// DATA packets for the stalled block, resends included.
     pub stalled_copies: usize,
-    /// The ERROR the updater sent when it dropped a session.
-    pub drop_error: Option<Vec<u8>>,
+    /// Every ERROR the updater sent, in order.
+    pub errors: Vec<Vec<u8>>,
+}
+
+/// What the test tells the peer's threads.
+#[derive(Debug, Default)]
+struct Signals {
+    /// The CLI has exited: nothing more will come from it.
+    updater_exited: AtomicBool,
+    /// Stop at once, killing a client the peer runs.
+    cancel: AtomicBool,
+}
+
+impl Signals {
+    fn updater_exited(&self) -> bool {
+        self.updater_exited.load(Ordering::Relaxed)
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// The CLI has exited or the peer was cancelled: waiting for the CLI is
+    /// over.
+    fn over(&self) -> bool {
+        self.updater_exited() || self.cancelled()
+    }
+
+    /// Waits until the CLI has exited, the peer was cancelled, or `limit`
+    /// passes.
+    fn wait_for_updater(&self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while !self.over() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 pub struct TestPeer {
-    stop: Arc<AtomicBool>,
+    signals: Arc<Signals>,
+    /// How long [`TestPeer::finish`] waits for the script before cancelling.
+    limit: Duration,
     search: Option<JoinHandle<io::Result<Vec<SocketAddr>>>>,
     upgrade: Option<JoinHandle<io::Result<Report>>>,
 }
@@ -184,7 +245,14 @@ impl TestPeer {
         script: Script,
         replies: SearchReplies,
     ) -> io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
+        let signals = Arc::new(Signals::default());
+        // Each step of a script ends on its own within this, once the CLI
+        // has exited.
+        let limit = match &script {
+            Script::Client { limit, .. } => *limit + SETTLE_LIMIT,
+            Script::Impaired { timing, .. } => timing.give_up.max(timing.dally) + POLL * 10,
+            Script::Fetch | Script::Abort { .. } | Script::Stall { .. } => STEP_LIMIT,
+        };
         let search_socket = bind(search_bind, SEARCH_PORT)?;
         let reply_socket = match replies {
             SearchReplies::Unicast => None,
@@ -196,17 +264,18 @@ impl TestPeer {
         };
         let upgrade_socket = bind(address, UPGRADE_PORT)?;
         let search = {
-            let stop = Arc::clone(&stop);
+            let signals = Arc::clone(&signals);
             thread::spawn(move || {
-                answer_searches(&search_socket, reply_socket.as_ref(), &modules, &stop)
+                answer_searches(&search_socket, reply_socket.as_ref(), &modules, &signals)
             })
         };
         let upgrade = {
-            let stop = Arc::clone(&stop);
-            thread::spawn(move || take_upgrade(&upgrade_socket, address, host, script, &stop))
+            let signals = Arc::clone(&signals);
+            thread::spawn(move || take_upgrade(&upgrade_socket, address, host, script, &signals))
         };
         Ok(Self {
-            stop,
+            signals,
+            limit,
             search: Some(search),
             upgrade: Some(upgrade),
         })
@@ -217,10 +286,24 @@ impl TestPeer {
         self.upgrade.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    /// Stops the peer and returns what it saw. An error from the upgrade
+    /// Tells the peer that the CLI has exited.
+    pub fn note_updater_exit(&self) {
+        self.signals.updater_exited.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that the CLI has exited, lets the script end on its own, and
+    /// returns what the peer saw. The script is cancelled if it has not
+    /// ended within its limit, which is an error. An error from the upgrade
     /// thread means the CLI did not do what the script expected.
     pub fn finish(mut self) -> io::Result<Report> {
-        self.stop.store(true, Ordering::Relaxed);
+        self.note_updater_exit();
+        let deadline = Instant::now() + self.limit;
+        while !self.is_done() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if !self.is_done() {
+            self.signals.cancel.store(true, Ordering::Relaxed);
+        }
         let searches = self
             .search
             .take()
@@ -239,10 +322,10 @@ impl TestPeer {
 }
 
 impl Drop for TestPeer {
-    /// Stops the threads and waits for them, so that the fixed ports are free
-    /// for the next test.
+    /// Cancels the threads and waits for them, so that the fixed ports are
+    /// free for the next test.
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.signals.cancel.store(true, Ordering::Relaxed);
         if let Some(search) = self.search.take() {
             let _ = search.join();
         }
@@ -259,12 +342,12 @@ fn bind(address: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
-/// The next datagram, or `None` once `stop` is set and nothing is left in the
-/// socket. Stop is read before each wait, so a datagram that arrived before
-/// it was set is still returned.
-fn receive(socket: &UdpSocket, stop: &AtomicBool) -> io::Result<Option<(Vec<u8>, SocketAddr)>> {
+/// The next datagram, or `None` once waiting for the CLI is over and nothing
+/// is left in the socket. That is read before each wait, so a datagram that
+/// arrived before the CLI exited is still returned.
+fn receive(socket: &UdpSocket, signals: &Signals) -> io::Result<Option<(Vec<u8>, SocketAddr)>> {
     loop {
-        let stopping = stop.load(Ordering::Relaxed);
+        let stopping = signals.over();
         if let Some(datagram) = receive_once(socket)? {
             return Ok(Some(datagram));
         }
@@ -274,19 +357,28 @@ fn receive(socket: &UdpSocket, stop: &AtomicBool) -> io::Result<Option<(Vec<u8>,
     }
 }
 
-/// An error that ends a step because the test stopped the peer.
-fn stopped() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "the test stopped the peer")
+/// An error that ends a step because the test cancelled the peer.
+fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "the test cancelled the peer")
+}
+
+/// An error that ends a step because the CLI exited while the peer waited
+/// for it.
+fn updater_gone() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "the CLI exited while the peer waited for it",
+    )
 }
 
 fn answer_searches(
     socket: &UdpSocket,
     broadcast_from: Option<&UdpSocket>,
     modules: &[Module],
-    stop: &AtomicBool,
+    signals: &Signals,
 ) -> io::Result<Vec<SocketAddr>> {
     let mut searches = Vec::new();
-    while let Some((request, from)) = receive(socket, stop)? {
+    while let Some((request, from)) = receive(socket, signals)? {
         if request != SEARCH_REQUEST {
             continue;
         }
@@ -309,20 +401,20 @@ fn take_upgrade(
     address: Ipv4Addr,
     host: Ipv4Addr,
     script: Script,
-    stop: &AtomicBool,
+    signals: &Signals,
 ) -> io::Result<Report> {
     let mut report = Report::default();
-    let Some((request, from)) = receive(socket, stop)? else {
+    let Some((request, from)) = receive(socket, signals)? else {
         return Ok(report);
     };
     report.upgrade = Some((request, from));
-    if stop.load(Ordering::Relaxed) {
+    if signals.over() {
         // It arrived as the CLI exited: nobody is left to serve the image.
         return Ok(report);
     }
     let server = SocketAddr::from((host, TFTP_PORT));
     match script {
-        Script::Fetch => fetch_once(address, server, None, None, stop, &mut report)?,
+        Script::Fetch => fetch_once(address, server, None, None, signals, &mut report)?,
         Script::Abort {
             block,
             code,
@@ -332,46 +424,66 @@ fn take_upgrade(
             server,
             None,
             Some((block, code, message)),
-            stop,
+            signals,
             &mut report,
         )?,
         Script::Stall { block } => {
-            fetch_once(address, server, Some(block), None, stop, &mut report)?;
-            fetch_once(address, server, None, None, stop, &mut report)?;
+            fetch_once(address, server, Some(block), None, signals, &mut report)?;
+            fetch_once(address, server, None, None, signals, &mut report)?;
         }
         Script::Impaired {
             impairment,
             seed,
             timing,
             sessions,
+            lose_first_end,
         } => {
             for session in 0..sessions {
-                if stop.load(Ordering::Relaxed) {
-                    return Err(stopped());
+                if signals.over() {
+                    break;
                 }
-                let proxy = Proxy::start(address, server, impairment, seed + session as u64)?;
+                let seed = seed + session as u64;
+                let proxy = if lose_first_end && session == 0 {
+                    Proxy::start_losing_end(address, server, impairment, seed)?
+                } else {
+                    Proxy::start(address, server, impairment, seed)?
+                };
                 let client = bind(address, 0)?;
-                let fetched =
-                    strict_client::fetch(&client, proxy.request, "peer-request.bin", timing)?;
-                let complete = fetched.complete;
-                let dropped = fetched.error.is_some();
-                if dropped {
-                    report.drop_error = fetched.error;
-                }
+                let fetched = strict_client::fetch(
+                    &client,
+                    proxy.request,
+                    "peer-request.bin",
+                    timing,
+                    &|| signals.over(),
+                )?;
                 report.sessions.push(Session {
                     requester: proxy.upstream,
                     bytes: fetched.bytes,
-                    complete,
+                    complete: fetched.complete,
                 });
                 report.relayed.push(proxy.finish()?);
-                // A Drop session that came while the client dallied means
-                // the updater never saw the last ACK: start again.
-                if complete && !dropped {
-                    break;
-                }
-                report
-                    .stops
-                    .push(if dropped { Stop::Dropped } else { Stop::GaveUp });
+                let stop = match fetched.error {
+                    // Also when it came while the client dallied: the
+                    // updater never saw the last ACK.
+                    Some(error) if error == DROP_SESSION => {
+                        report.errors.push(error);
+                        Stop::Dropped
+                    }
+                    Some(error) => {
+                        return Err(io::Error::other(format!(
+                            "the updater sent {error:02x?}, not its Drop session ERROR"
+                        )));
+                    }
+                    None if !fetched.complete => Stop::GaveUp,
+                    // The CLI exited: whether it reported completion is
+                    // for the test to check.
+                    None if fetched.settled => break,
+                    None => Stop::Unresolved,
+                };
+                report.stops.push(stop);
+            }
+            if signals.cancelled() {
+                return Err(cancelled());
             }
         }
         Script::Client {
@@ -386,8 +498,11 @@ fn take_upgrade(
                 None
             };
             let target = proxy.as_ref().map_or(server, |proxy| proxy.request);
-            report.client = Some(run_client(&command, target, &directory, limit, stop)?);
+            report.client = Some(run_client(&command, target, &directory, limit, signals)?);
             if let Some(proxy) = proxy {
+                // The client may have sent its last ACK just before it
+                // exited: relay until the updater has taken it and exited.
+                signals.wait_for_updater(SETTLE_LIMIT);
                 report.relayed.push(proxy.finish()?);
             }
         }
@@ -400,11 +515,11 @@ fn fetch_once(
     server: SocketAddr,
     stall: Option<u16>,
     abort: Option<(u16, u16, &str)>,
-    stop: &AtomicBool,
+    signals: &Signals,
     report: &mut Report,
 ) -> io::Result<()> {
     let client = bind(address, 0)?;
-    let (bytes, complete) = fetch(&client, server, stall, abort, stop, report)?;
+    let (bytes, complete) = fetch(&client, server, stall, abort, signals, report)?;
     report.sessions.push(Session {
         requester: client.local_addr()?,
         bytes,
@@ -418,12 +533,15 @@ pub const CLIENT_OUTPUT: &str = "fetched.bin";
 /// Where a [`Script::Client`] command's stdout and stderr go.
 const CLIENT_LOG: &str = "client.log";
 
+/// Runs `command` until it exits, the peer is cancelled, or `limit` passes.
+/// The CLI's exit does not stop it: a client may write its file after it
+/// acknowledges the last block.
 fn run_client(
     command: &str,
     server: SocketAddr,
     directory: &Path,
     limit: Duration,
-    stop: &AtomicBool,
+    signals: &Signals,
 ) -> io::Result<ClientRun> {
     let output = directory.join(CLIENT_OUTPUT);
     match fs::remove_file(&output) {
@@ -446,27 +564,48 @@ fn run_client(
         .spawn()?;
     let deadline = Instant::now() + limit;
     let mut status = None;
-    while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+    while Instant::now() < deadline && !signals.cancelled() {
         status = child.try_wait()?;
         if status.is_some() {
             break;
         }
         thread::sleep(Duration::from_millis(20));
     }
+    let mut cleanup_error = None;
     if status.is_none() {
         // The child is not reaped yet, so its group ID is still its own:
-        // stop the shell and everything it started.
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .stderr(Stdio::null())
-            .status();
+        // stop the shell and everything it started. Failing that, stop the
+        // shell, so that the wait below cannot block.
+        if let Err(error) = kill_group(child.id()) {
+            cleanup_error = Some(error);
+            child.kill()?;
+        }
     }
     child.wait()?;
     Ok(ClientRun {
         status,
         output: fs::read_to_string(directory.join(CLIENT_LOG)).unwrap_or_default(),
         bytes: fs::read(&output).ok(),
+        cleanup_error,
     })
+}
+
+/// Sends SIGKILL to process group `group`, describing any failure.
+fn kill_group(group: u32) -> Result<(), String> {
+    let target = format!("-{group}");
+    match Command::new("kill")
+        .args(["-KILL", "--", &target])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(format!(
+            "kill -KILL -- {target}: {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Err(error) => Err(format!("kill -KILL -- {target}: {error}")),
+    }
 }
 
 /// Runs one read session from `client`, returning the bytes it delivered and
@@ -476,7 +615,7 @@ fn fetch(
     server: SocketAddr,
     stall: Option<u16>,
     abort: Option<(u16, u16, &str)>,
-    stop: &AtomicBool,
+    signals: &Signals,
     report: &mut Report,
 ) -> io::Result<(Vec<u8>, bool)> {
     client.send_to(b"\0\x01peer-request.bin\0octet\0", server)?;
@@ -484,8 +623,11 @@ fn fetch(
     let mut next = 1_u16;
     let deadline = Instant::now() + STEP_LIMIT;
     loop {
-        if stop.load(Ordering::Relaxed) {
-            return Err(stopped());
+        if signals.cancelled() {
+            return Err(cancelled());
+        }
+        if signals.updater_exited() {
+            return Err(updater_gone());
         }
         if Instant::now() > deadline {
             return Err(io::Error::new(
@@ -499,7 +641,7 @@ fn fetch(
         match packet.get(..2) {
             Some([0, 3]) if packet.len() >= 4 => {}
             Some([0, 5]) => {
-                report.drop_error = Some(packet);
+                report.errors.push(packet);
                 return Ok((received, false));
             }
             _ => return Err(io::Error::other(format!("not DATA: {packet:02x?}"))),
@@ -544,5 +686,77 @@ fn receive_once(socket: &UdpSocket) -> io::Result<Option<(Vec<u8>, SocketAddr)>>
             Ok(None)
         }
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join("test-peer")
+            .join(format!("{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    const NOWHERE: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9));
+
+    /// A client that writes its file after the CLI has exited, as U-Boot's
+    /// driver does after its last ACK, finishes and keeps its file.
+    #[test]
+    fn a_client_finishes_after_the_updater_exits() {
+        let signals = Signals::default();
+        signals.updater_exited.store(true, Ordering::Relaxed);
+        let run = run_client(
+            r#"sleep 0.3; printf x > "$3""#,
+            NOWHERE,
+            &scratch("after-exit"),
+            Duration::from_secs(10),
+            &signals,
+        )
+        .unwrap();
+        assert!(run.status.is_some_and(|status| status.success()), "{run:?}");
+        assert_eq!(run.bytes.as_deref(), Some(&b"x"[..]));
+        assert_eq!(run.cleanup_error, None);
+    }
+
+    /// A cancel kills the client's whole process group, not only its shell.
+    #[test]
+    fn a_cancel_kills_the_client_and_what_it_started() {
+        let signals = Signals::default();
+        signals.cancel.store(true, Ordering::Relaxed);
+        let directory = scratch("cancel");
+        let started = Instant::now();
+        let run = run_client(
+            r#"(sleep 1; printf late > "$3") & sleep 10"#,
+            NOWHERE,
+            &directory,
+            Duration::from_secs(10),
+            &signals,
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5), "{run:?}");
+        assert_eq!(run.status, None);
+        assert_eq!(run.cleanup_error, None);
+        thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !directory.join(CLIENT_OUTPUT).exists(),
+            "a process the client started outlived it"
+        );
+    }
+
+    /// A failed group kill says what failed, for the test to report.
+    #[test]
+    fn a_failed_group_kill_is_described() {
+        let mut gone = Command::new("true").process_group(0).spawn().unwrap();
+        gone.wait().unwrap();
+        let error = kill_group(gone.id()).unwrap_err();
+        assert!(
+            error.starts_with(&format!("kill -KILL -- -{}: ", gone.id())),
+            "{error}"
+        );
     }
 }

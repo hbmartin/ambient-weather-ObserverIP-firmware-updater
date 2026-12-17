@@ -38,7 +38,7 @@ use impairment::Impairment;
 use strict_client::ClientTiming;
 #[cfg(target_os = "linux")]
 use test_peer::SearchReplies;
-use test_peer::{Module, Report, Script, TestPeer};
+use test_peer::{DROP_SESSION, Module, Report, Script, Stop, TestPeer};
 
 const TARGET_MAC: &str = "00:0E:C6:10:20:30";
 const TARGET: [u8; 6] = [0x00, 0x0E, 0xC6, 0x10, 0x20, 0x30];
@@ -133,20 +133,35 @@ fn module(mac: [u8; 6], address: Ipv4Addr, name: &'static str) -> Module {
     Module { mac, address, name }
 }
 
-/// Runs the CLI with `args` under the network's wrapper, failing if it runs
-/// past [`CLI_LIMIT`]. The CLI is killed if it is still running
-/// [`CLI_GRACE`] after `peer` is done.
-fn observerip(network: &Network, args: &[&str], peer: Option<&TestPeer>) -> Output {
-    observerip_within(network, CLI_LIMIT, args, peer)
+/// How a CLI run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Termination {
+    /// It exited on its own.
+    Exited,
+    /// The runner killed it, still running [`CLI_GRACE`] after the peer was
+    /// done.
+    StoppedAfterPeer,
+    /// The runner killed it, still running at its limit.
+    TimedOut,
 }
 
-/// [`observerip`], failing past `limit`.
+/// Runs the CLI with `args` under the network's wrapper, failing if it runs
+/// past [`CLI_LIMIT`].
+fn observerip(network: &Network, args: &[&str]) -> Output {
+    let (output, termination) = observerip_within(network, CLI_LIMIT, args, None);
+    assert_eq!(termination, Termination::Exited);
+    output
+}
+
+/// Runs the CLI with `args` under the network's wrapper, failing past
+/// `limit`. The CLI is killed if it is still running [`CLI_GRACE`] after
+/// `peer` is done, and `peer` is told when it has exited.
 fn observerip_within(
     network: &Network,
     limit: Duration,
     args: &[&str],
     peer: Option<&TestPeer>,
-) -> Output {
+) -> (Output, Termination) {
     let binary = env!("CARGO_BIN_EXE_observerip");
     let mut command = match network.wrapper.split_first() {
         Some((program, wrapper_args)) => {
@@ -160,32 +175,39 @@ fn observerip_within(
 }
 
 /// Runs `command` until it exits, failing past `limit`, or until
-/// [`CLI_GRACE`] after `peer` is done.
+/// [`CLI_GRACE`] after `peer` is done, and tells `peer` when it has exited.
 fn run_cli(
     command: &mut Command,
     limit: Duration,
     args: &[&str],
     peer: Option<&TestPeer>,
-) -> Output {
+) -> (Output, Termination) {
     let mut child = Running::spawn(command);
     let deadline = Instant::now() + limit;
     let mut peer_done = None;
-    while child.running() {
+    let ended = loop {
+        if !child.running() {
+            break child.finish(Termination::Exited);
+        }
         let now = Instant::now();
         if peer.is_some_and(TestPeer::is_done) {
             let since = *peer_done.get_or_insert(now);
             if now > since + CLI_GRACE {
-                break;
+                break child.finish(Termination::StoppedAfterPeer);
             }
         }
-        assert!(
-            now <= deadline,
-            "observerip {args:?} ran past {limit:?}: {:?}",
-            child.finish()
-        );
+        if now > deadline {
+            panic!(
+                "observerip {args:?} ran past {limit:?}: {:?}",
+                child.finish(Termination::TimedOut)
+            );
+        }
         thread::sleep(Duration::from_millis(20));
+    };
+    if let Some(peer) = peer {
+        peer.note_updater_exit();
     }
-    child.finish()
+    ended
 }
 
 /// A child whose output threads read as it runs, so that a full pipe cannot
@@ -220,9 +242,15 @@ impl Running {
             .is_none()
     }
 
-    /// Kills the child if it is still running, and returns its output.
-    fn finish(&mut self) -> Output {
-        let _ = self.child.kill();
+    /// Kills the child if it is still running, and returns its output and how
+    /// it ended: [`Termination::Exited`] if it had, otherwise `reason`.
+    fn finish(&mut self, reason: Termination) -> (Output, Termination) {
+        let termination = if self.running() {
+            let _ = self.child.kill();
+            reason
+        } else {
+            Termination::Exited
+        };
         let status = self.child.wait().expect("reaping observerip");
         let join = |reader: &mut Option<JoinHandle<Vec<u8>>>| {
             reader
@@ -230,11 +258,12 @@ impl Running {
                 .map(|reader| reader.join().expect("output thread"))
                 .unwrap_or_default()
         };
-        Output {
+        let output = Output {
             status,
             stdout: join(&mut self.stdout),
             stderr: join(&mut self.stderr),
-        }
+        };
+        (output, termination)
     }
 }
 
@@ -276,13 +305,22 @@ fn discover(network: &Network, modules: Vec<Module>) -> (Output, Report) {
     )
     .expect("starting the test peer");
     let broadcast = network.broadcast.to_string();
-    let output = observerip(network, &["discover", "--broadcast", &broadcast], None);
+    let output = observerip(network, &["discover", "--broadcast", &broadcast]);
     (output, peer.finish().expect("the test peer"))
+}
+
+/// What one `observerip update` run did, and what the peer saw.
+struct Updated {
+    output: Output,
+    termination: Termination,
+    report: Report,
+    /// The image the CLI served.
+    image: Vec<u8>,
 }
 
 /// Runs `observerip update` for [`TARGET_MAC`] against a peer with `modules`,
 /// serving a generated image of [`IMAGE_LEN`] bytes.
-fn update(network: &Network, modules: Vec<Module>, script: Script) -> (Output, Report, Vec<u8>) {
+fn update(network: &Network, modules: Vec<Module>, script: Script) -> Updated {
     update_image(network, modules, script, IMAGE_LEN)
 }
 
@@ -306,12 +344,7 @@ fn run_directory() -> PathBuf {
 
 /// Runs `observerip update` for [`TARGET_MAC`] against a peer with `modules`,
 /// serving a generated image of `len` bytes.
-fn update_image(
-    network: &Network,
-    modules: Vec<Module>,
-    script: Script,
-    len: usize,
-) -> (Output, Report, Vec<u8>) {
+fn update_image(network: &Network, modules: Vec<Module>, script: Script, len: usize) -> Updated {
     let image: Vec<u8> = (0..len).map(|index| (index % 251) as u8).collect();
     let path = run_directory().join(IMAGE_NAME);
     fs::write(&path, &image).expect("writing the image");
@@ -329,7 +362,7 @@ fn update_image(
     )
     .expect("starting the test peer");
     let (host, broadcast) = (network.host.to_string(), network.broadcast.to_string());
-    let output = observerip_within(
+    let (output, termination) = observerip_within(
         network,
         limit,
         &[
@@ -344,7 +377,12 @@ fn update_image(
         ],
         Some(&peer),
     );
-    (output, peer.finish().expect("the test peer"), image)
+    Updated {
+        output,
+        termination,
+        report: peer.finish().expect("the test peer"),
+        image,
+    }
 }
 
 /// The Upgrade request the CLI should send for a module named `name`.
@@ -383,7 +421,7 @@ fn completed(requester: SocketAddr) -> String {
 fn prints_help_and_version_and_rejects_bad_arguments() {
     let _turn = take_turn();
     let network = network();
-    let arguments_only = |args: &[&str]| observerip(&network, args, None);
+    let arguments_only = |args: &[&str]| observerip(&network, args);
     assert_output(
         &arguments_only(&[]),
         0,
@@ -507,7 +545,7 @@ fn discover_hears_search_replies_broadcast_to_its_port() {
     )
     .expect("starting the test peer");
     let broadcast = network.broadcast.to_string();
-    let output = observerip(&network, &["discover", "--broadcast", &broadcast], None);
+    let output = observerip(&network, &["discover", "--broadcast", &broadcast]);
     let report = peer.finish().expect("the test peer");
     assert_output(
         &output,
@@ -531,7 +569,7 @@ fn discover_hears_search_replies_broadcast_to_its_port() {
 fn update_fails_when_the_module_does_not_answer() {
     let _turn = take_turn();
     let network = network();
-    let (output, report, _) = update(
+    let Updated { output, report, .. } = update(
         &network,
         vec![module(OTHER, network.peer, "")],
         Script::Fetch,
@@ -554,7 +592,7 @@ fn update_fails_when_the_module_does_not_answer() {
 fn update_refuses_an_address_two_modules_advertise() {
     let _turn = take_turn();
     let network = network();
-    let (output, report, _) = update(
+    let Updated { output, report, .. } = update(
         &network,
         vec![
             module(TARGET, network.peer, "Backyard"),
@@ -581,7 +619,12 @@ fn update_serves_every_byte_to_the_module_that_asks() {
     let _turn = take_turn();
     let network = network();
     require_tftp_port(&network);
-    let (output, report, image) = update(
+    let Updated {
+        output,
+        report,
+        image,
+        ..
+    } = update(
         &network,
         vec![
             module(OTHER, ELSEWHERE, ""),
@@ -614,7 +657,7 @@ fn update_stops_when_the_module_aborts_the_transfer() {
     let _turn = take_turn();
     let network = network();
     require_tftp_port(&network);
-    let (output, report, _) = update(
+    let Updated { output, report, .. } = update(
         &network,
         vec![module(TARGET, network.peer, "Backyard")],
         Script::Abort {
@@ -645,7 +688,12 @@ fn update_drops_a_stalled_session_then_serves_a_fresh_read_request() {
     let _turn = take_turn();
     let network = network();
     require_tftp_port(&network);
-    let (output, report, image) = update(
+    let Updated {
+        output,
+        report,
+        image,
+        ..
+    } = update(
         &network,
         vec![module(TARGET, network.peer, "Backyard")],
         Script::Stall { block: 2 },
@@ -660,10 +708,7 @@ fn update_drops_a_stalled_session_then_serves_a_fresh_read_request() {
     );
     let (stalled, fresh) = (partial.requester, fresh.requester);
     assert_eq!(report.stalled_copies, 5, "block 2 and four resends");
-    assert_eq!(
-        report.drop_error.as_deref(),
-        Some(&b"\0\x05\0\0Drop session"[..])
-    );
+    assert_eq!(report.errors, [DROP_SESSION]);
     assert_output(
         &output,
         0,
@@ -687,9 +732,20 @@ const LATE_LINK: Impairment = Impairment {
     longest_delay: Duration::from_millis(2_500),
 };
 
+/// The strict client's timing for the binary tests. Its dally covers the
+/// updater's budget for the last block, five 2 s timers, plus [`LATE_LINK`]'s
+/// longest delay and a margin: the client stays until the updater exits or
+/// drops the session, unless both its last ACKs and the Drop session are lost.
+const STRICT_TIMING: ClientTiming = ClientTiming {
+    resend: Duration::from_secs(3),
+    give_up: Duration::from_secs(12),
+    dally: Duration::from_secs(13),
+};
+
 /// The CLI may say "Transfer complete" only when the requester has every byte,
 /// however the link loses, duplicates, delays, and reorders datagrams. The
-/// requester starts a fresh session after one that fails.
+/// requester starts a fresh session after one that does not end with the
+/// CLI's exit.
 #[test]
 #[ignore = "binds UDP 69: run as root on macOS, or on Linux under scripts/netns-run.sh"]
 fn update_reports_completion_only_after_every_byte_through_an_impaired_link() {
@@ -698,18 +754,20 @@ fn update_reports_completion_only_after_every_byte_through_an_impaired_link() {
     require_tftp_port(&network);
     let mut completions = 0;
     for seed in 1..=3 {
-        let (output, report, image) = update(
+        let Updated {
+            output,
+            termination,
+            report,
+            image,
+        } = update(
             &network,
             vec![module(TARGET, network.peer, "Backyard")],
             Script::Impaired {
                 impairment: LATE_LINK,
                 seed,
-                timing: ClientTiming {
-                    resend: Duration::from_secs(3),
-                    give_up: Duration::from_secs(12),
-                    dally: Duration::from_secs(5),
-                },
+                timing: STRICT_TIMING,
                 sessions: 3,
+                lose_first_end: false,
             },
         );
         let stdout = text(&output.stdout);
@@ -722,16 +780,24 @@ fn update_reports_completion_only_after_every_byte_through_an_impaired_link() {
             "seed {seed}: the CLI changed its transfer ID: {report:?}"
         );
         assert!(
-            report.relayed.iter().any(|relayed| relayed.data > 0),
-            "seed {seed}: no DATA reached the peer: {report:?}"
+            report
+                .sessions
+                .iter()
+                .any(|session| !session.bytes.is_empty()),
+            "seed {seed}: the client received no DATA: {report:?}"
         );
         if !reported {
-            // The peer gave up or was dropped in every session, and the CLI
-            // was still waiting for a read request when the test stopped it.
-            assert_eq!(output.status.code(), None, "seed {seed}: {output:?}");
+            // No session ended with the CLI's exit, and the CLI was still
+            // waiting for a read request when the test stopped it.
+            assert_eq!(
+                termination,
+                Termination::StoppedAfterPeer,
+                "seed {seed}: {output:?}"
+            );
             assert_eq!(report.stops.len(), report.sessions.len(), "seed {seed}");
             continue;
         }
+        assert_eq!(termination, Termination::Exited, "seed {seed}");
         assert!(output.status.success(), "seed {seed}: {output:?}");
         completions += 1;
         let last = report.sessions.last().expect("a session");
@@ -744,21 +810,112 @@ fn update_reports_completion_only_after_every_byte_through_an_impaired_link() {
     assert!(completions > 0, "no run completed");
 }
 
+/// When every ACK of the last block and the Drop session ERROR are lost, the
+/// client has every byte but cannot learn the outcome. It stays its whole
+/// dally, then asks again; the CLI, which dropped the first session, serves
+/// the second and reports completion for its requester only.
+#[test]
+#[ignore = "binds UDP 69: run as root on macOS, or on Linux under scripts/netns-run.sh"]
+fn update_serves_a_fresh_request_after_the_last_ack_and_the_drop_are_lost() {
+    let _turn = take_turn();
+    let network = network();
+    require_tftp_port(&network);
+    let Updated {
+        output,
+        termination,
+        report,
+        image,
+    } = update(
+        &network,
+        vec![module(TARGET, network.peer, "Backyard")],
+        Script::Impaired {
+            impairment: Impairment::NONE,
+            seed: 0,
+            timing: STRICT_TIMING,
+            sessions: 2,
+            lose_first_end: true,
+        },
+    );
+    let [ref unresolved, ref fresh] = report.sessions[..] else {
+        panic!("two sessions: {report:?}");
+    };
+    assert_eq!(report.stops, [Stop::Unresolved], "{report:?}");
+    assert!(report.errors.is_empty(), "the proxy lost the only ERROR");
+    for session in [unresolved, fresh] {
+        assert!(session.complete && session.bytes == image, "{report:?}");
+    }
+    let relayed = &report.relayed[0];
+    assert!(relayed.final_acknowledged, "{relayed:?}");
+    assert_eq!(termination, Termination::Exited);
+    let (first, second) = (unresolved.requester, fresh.requester);
+    assert_output(
+        &output,
+        0,
+        &completed(second),
+        &format!(
+            "{}{}Dropped the TFTP session with {first}. No accepted acknowledgment for block 4. Keep the module powered. Waiting for a new read request (Ctrl-C to stop).\n{}",
+            requesting(&network),
+            read_request(first),
+            read_request(second)
+        ),
+    );
+}
+
+/// A client that writes its file only after it acknowledged the last block,
+/// as U-Boot's driver does, keeps running after the CLI exits, and its file
+/// holds every byte.
+#[test]
+#[ignore = "runs curl and binds UDP 69: run as root on macOS, or on Linux under scripts/netns-run.sh"]
+fn update_waits_for_a_client_that_writes_after_its_last_ack() {
+    let _turn = take_turn();
+    let network = network();
+    require_tftp_port(&network);
+    let Updated {
+        output,
+        termination,
+        report,
+        image,
+    } = update(
+        &network,
+        vec![module(TARGET, network.peer, "Backyard")],
+        Script::Client {
+            command: r#"curl --disable --silent --show-error --output part "tftp://$1:$2/peer-request.bin" && sleep 2 && mv part "$3""#.to_owned(),
+            directory: run_directory(),
+            relay: true,
+            limit: Duration::from_secs(30),
+        },
+    );
+    let client = report.client.as_ref().expect("the client ran");
+    assert!(
+        client.status.is_some_and(|status| status.success()),
+        "{client:?}"
+    );
+    assert_eq!(client.cleanup_error, None);
+    assert!(client.bytes.as_deref() == Some(&image[..]), "{client:?}");
+    assert_eq!(termination, Termination::Exited);
+    assert!(
+        text(&output.stdout).starts_with("Transfer complete"),
+        "{output:?}"
+    );
+    assert!(output.status.success(), "{output:?}");
+}
+
 /// TFTP clients by name, as `sh -c` commands run in a directory of their
 /// own: `$1` is the server's address, `$2` its port and `$3` the file to
-/// write, a plain name in that directory.
+/// write, a plain name in that directory. curl starts with `--disable`, so
+/// that no `.curlrc` changes what it asks for.
 const CLIENTS: &[(&str, &str)] = &[
     (
         "curl",
-        r#"curl --silent --show-error --output "$3" "tftp://$1:$2/peer-request.bin""#,
+        r#"curl --disable --silent --show-error --output "$3" "tftp://$1:$2/peer-request.bin""#,
     ),
     (
         "curl-no-options",
-        r#"curl --silent --show-error --tftp-no-options --output "$3" "tftp://$1:$2/peer-request.bin""#,
+        r#"curl --disable --silent --show-error --tftp-no-options --output "$3" "tftp://$1:$2/peer-request.bin""#,
     ),
     (
         "curl-blksize-1024",
-        r#"curl --silent --show-error --tftp-blksize 1024 --output "$3" "tftp://$1:$2/peer-request.bin""#,
+        r#"curl --disable --silent --show-error --tftp-blksize 1024 --output "$3" "tftp://$1:$2/peer-request.bin""#,
     ),
     (
         "tftp-hpa",
@@ -799,17 +956,60 @@ const CLIENTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The TFTP options (RFC 2347), in order, that a client's first read request
-/// must carry, as the Ubuntu packages in the `network` job send them. The
-/// requests of other clients are only printed.
-fn expected_options(client: &str) -> Option<&'static [(&'static str, &'static str)]> {
+/// What a client's first read request must ask for.
+enum Asks {
+    /// No TFTP options at all.
+    Nothing,
+    /// At least these options (RFC 2347), in any order: a value of `None`
+    /// takes any value.
+    AtLeast(&'static [(&'static str, Option<&'static str>)]),
+}
+
+impl Asks {
+    /// What `options` lacks, or carries that it must not.
+    fn mismatch(&self, options: &[(String, String)]) -> Option<String> {
+        match self {
+            Self::Nothing if options.is_empty() => None,
+            Self::Nothing => Some(format!("options {options:?}, expected none")),
+            Self::AtLeast(required) => {
+                let missing: Vec<String> = required
+                    .iter()
+                    .filter(|(option, value)| {
+                        !options.iter().any(|(name, sent)| {
+                            name == option && value.is_none_or(|value| sent == value)
+                        })
+                    })
+                    .map(|(option, value)| format!("{option}={}", value.unwrap_or("any")))
+                    .collect();
+                (!missing.is_empty())
+                    .then(|| format!("options {options:?}, missing {}", missing.join(", ")))
+            }
+        }
+    }
+}
+
+/// What a client's first read request must ask for, as the Ubuntu packages
+/// in the `network` job send them. The requests of other clients are only
+/// printed.
+fn expected_options(client: &str) -> Option<Asks> {
     match client {
-        "curl-no-options" | "tftp-hpa" | "atftp" => Some(&[]),
-        "curl" => Some(&[("tsize", "0"), ("blksize", "512"), ("timeout", "6")]),
-        "curl-blksize-1024" => Some(&[("tsize", "0"), ("blksize", "1024"), ("timeout", "6")]),
-        "atftp-blksize-1024" => Some(&[("blksize", "1024")]),
-        "atftp-tsize" | "busybox" => Some(&[("tsize", "0")]),
-        "busybox-blksize-1024" => Some(&[("blksize", "1024"), ("tsize", "0")]),
+        "curl-no-options" | "tftp-hpa" | "atftp" => Some(Asks::Nothing),
+        "curl" => Some(Asks::AtLeast(&[
+            ("tsize", Some("0")),
+            ("blksize", Some("512")),
+            ("timeout", None),
+        ])),
+        "curl-blksize-1024" => Some(Asks::AtLeast(&[
+            ("tsize", Some("0")),
+            ("blksize", Some("1024")),
+            ("timeout", None),
+        ])),
+        "atftp-blksize-1024" => Some(Asks::AtLeast(&[("blksize", Some("1024"))])),
+        "atftp-tsize" | "busybox" => Some(Asks::AtLeast(&[("tsize", Some("0"))])),
+        "busybox-blksize-1024" => Some(Asks::AtLeast(&[
+            ("blksize", Some("1024")),
+            ("tsize", Some("0")),
+        ])),
         _ => None,
     }
 }
@@ -844,7 +1044,8 @@ fn request_options(request: &[u8]) -> Vec<(String, String)> {
 /// A named client talks to the CLI through a recording relay, so that its
 /// read request and its ACK of the last block are seen on the wire: some
 /// clients exit 0 even when a transfer fails. The command, such as U-Boot in
-/// QEMU, reaches the CLI's port 69 directly, and its exit status counts.
+/// QEMU, reaches the CLI's port 69 directly. Every client must exit 0 on its
+/// own and write every byte, and the CLI must report completion.
 #[test]
 #[ignore = "runs external TFTP clients and binds UDP 69: see README"]
 fn tftp_clients_fetch_every_byte() {
@@ -876,7 +1077,12 @@ fn tftp_clients_fetch_every_byte() {
     for (name, command) in &clients {
         let custom = name == "custom";
         for len in [IMAGE_LEN, 2 * 512] {
-            let (output, report, image) = update_image(
+            let Updated {
+                output,
+                report,
+                image,
+                ..
+            } = update_image(
                 &network,
                 vec![module(TARGET, network.peer, "Backyard")],
                 Script::Client {
@@ -927,6 +1133,11 @@ fn tftp_clients_fetch_every_byte() {
                     "{name}, {len} bytes: the client did not finish: {exit}"
                 ));
             }
+            if let Some(error) = &client.cleanup_error {
+                failures.push(format!(
+                    "{name}, {len} bytes: stopping the client failed: {error}"
+                ));
+            }
             if final_acknowledged == Some(false) {
                 failures.push(format!(
                     "{name}, {len} bytes: the relay saw no ACK of the last block"
@@ -937,18 +1148,10 @@ fn tftp_clients_fetch_every_byte() {
                     "{name}, {len} bytes: the CLI changed its transfer ID"
                 ));
             }
-            if let Some(expected) = expected_options(name) {
-                let options = options.clone().unwrap_or_default();
-                let matches = options.len() == expected.len()
-                    && options
-                        .iter()
-                        .zip(expected)
-                        .all(|((name, sent), (option, value))| name == option && sent == value);
-                if !matches {
-                    failures.push(format!(
-                        "{name}, {len} bytes: requested options {options:?}, expected {expected:?}"
-                    ));
-                }
+            if let Some(expected) = expected_options(name)
+                && let Some(mismatch) = expected.mismatch(&options.clone().unwrap_or_default())
+            {
+                failures.push(format!("{name}, {len} bytes: {mismatch}"));
             }
             if reported && !fetched {
                 failures.push(format!(

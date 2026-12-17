@@ -14,7 +14,8 @@
 # uboot (the default) boots U-Boot for QEMU's arm64 virt machine and runs
 # `tftpboot` against the CLI through QEMU's user-mode network.
 # scripts/uboot-tftp-client.py drives the console and writes the file it
-# loaded. Set UBOOT_BIOS or UBOOT_QEMU to use another build.
+# loaded. Set UBOOT_BIOS or UBOOT_QEMU to use another build: a path, which
+# may be relative to the repository root, or for QEMU a name on PATH.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -22,14 +23,23 @@ client=${1:-uboot}
 
 case "$client" in
     uboot)
-        command -v "${UBOOT_QEMU:-qemu-system-aarch64}" >/dev/null || {
-            echo "$0: install qemu-system-arm" >&2
+        # The driver runs in the test's scratch directory, not here, so both
+        # become absolute paths: QEMU as found on PATH or relative to here.
+        qemu=$(command -v "${UBOOT_QEMU:-qemu-system-aarch64}") || {
+            echo "$0: install qemu-system-arm or set UBOOT_QEMU" >&2
             exit 1
         }
-        [[ -r "${UBOOT_BIOS:-/usr/lib/u-boot/qemu_arm64/u-boot.bin}" ]] || {
+        if [[ "$qemu" == */* ]]; then
+            qemu=$(realpath -- "$qemu")
+        fi
+        bios=${UBOOT_BIOS:-/usr/lib/u-boot/qemu_arm64/u-boot.bin}
+        [[ -r "$bios" ]] || {
             echo "$0: install u-boot-qemu or set UBOOT_BIOS" >&2
             exit 1
         }
+        UBOOT_QEMU=$qemu
+        UBOOT_BIOS=$(realpath -- "$bios")
+        export UBOOT_QEMU UBOOT_BIOS
         command -v python3 >/dev/null || {
             echo "$0: install python3, which drives U-Boot's console" >&2
             exit 1
