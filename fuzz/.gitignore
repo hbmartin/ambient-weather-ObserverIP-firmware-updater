@@ -1,0 +1,6 @@
+/target
+/artifacts
+/coverage
+# libFuzzer adds what it finds to the corpus; only the seeds are kept.
+/corpus/*/*
+!/corpus/*/seed-*

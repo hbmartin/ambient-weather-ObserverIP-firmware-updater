@@ -53,3 +53,16 @@ jobs:
         env:
           OBSERVERIP_INTEROP_CLIENTS: curl,curl-no-options,curl-blksize-1024,tftp-hpa,atftp,atftp-blksize-1024,atftp-tsize,busybox,busybox-blksize-1024
         run: scripts/netns-run.sh $CLI_TESTS tftp_clients -- --include-ignored --nocapture
+
+  fuzz:
+    # The packet parsers' properties, 30 s per target (fuzz/src/lib.rs).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +nightly install --locked cargo-fuzz
+      - name: Fuzz each target
+        run: |
+          for target in read_request_filename read_reply search_reply; do
+            cargo +nightly fuzz run "$target" -- -max_total_time=30
+          done

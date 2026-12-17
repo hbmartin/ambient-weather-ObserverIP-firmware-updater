@@ -83,7 +83,7 @@ enum SessionEnd {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-enum Reply {
+pub(crate) enum Reply {
     Acknowledged,
     LaterBlock,
     PeerError { code: u16, message: String },
@@ -312,7 +312,7 @@ fn wait_for_read_request(
 /// Neither vendor app checks the source address, mode, options, or terminators of a read
 /// request (Mac `0x100003d0b`, Windows `0x140007280`). The filename is for diagnostics:
 /// the Mac serves the selected image whatever name the request gives.
-fn read_request_filename(packet: &[u8]) -> Option<String> {
+pub(crate) fn read_request_filename(packet: &[u8]) -> Option<String> {
     let request = packet.strip_prefix(&RRQ)?;
     let name = request.split(|&byte| byte == 0).next().unwrap_or_default();
     Some(String::from_utf8_lossy(name).into_owned())
@@ -382,7 +382,12 @@ fn send_data(socket: &UdpSocket, peer: SocketAddr, packet: &[u8], send_error: &m
 ///
 /// Accept replies from the requester IP, including when the reply port changes.
 /// DATA still goes to the original requester endpoint, as in IP Tools.exe.
-fn read_reply(packet: &[u8], from: SocketAddr, requester: SocketAddr, block: u16) -> Option<Reply> {
+pub(crate) fn read_reply(
+    packet: &[u8],
+    from: SocketAddr,
+    requester: SocketAddr,
+    block: u16,
+) -> Option<Reply> {
     if from.ip() != requester.ip() {
         return None;
     }
