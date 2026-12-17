@@ -25,7 +25,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use observerip_sim::pcap;
-use smoltcp::wire::{EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, UdpPacket};
+use smoltcp::wire::{
+    EthernetAddress, EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, UdpPacket,
+};
 
 #[path = "../../../tests/support/isolation.rs"]
 mod isolation;
@@ -35,6 +37,9 @@ mod stock;
 const ROUTER: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 const MODULE: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 100);
 const MODULE_MAC: &str = "00:0E:C6:00:00:01";
+/// The module's MAC address, which marks its frames in a capture.
+const MODULE_ETHERNET: EthernetAddress = EthernetAddress([0x00, 0x0E, 0xC6, 0x00, 0x00, 0x01]);
+const DISCOVERY_PORT: u16 = 25_120;
 const SEARCH_PORT: u16 = 25_122;
 const REQUEST_PORT: u16 = 25_124;
 const REPLY_PORT: u16 = 25_125;
@@ -43,12 +48,25 @@ const TFTP_PORT: u16 = 69;
 /// image's answer to an Upgrade request.
 const MESSAGE_TYPE: usize = 8;
 const UPGRADE_ANSWER: u8 = 0x06;
+/// The CLI's Search.
+const SEARCH: &[u8] = b"ASIXXISA\0";
+/// The CLI's Upgrade request for this module, 164 bytes of type 0x05 as both
+/// vendor apps send, from a module with no name, with the host 192.168.0.1 and
+/// the file `WH26x2_v4.6.2_0xB064B0E2.bin`.
+const UPGRADE_FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/upgrade-request-4.6.2.bin");
+const HOST_ADDRESS: std::ops::Range<usize> = 0x20..0x24;
+const FILE_NAME: std::ops::Range<usize> = 0x24..0xA4;
+/// What the simulator prints when it can no longer write the capture.
+const CAPTURE_FAILED: &str = "capturing the wire stopped";
 /// The console line the image prints once its services are up.
 const READY: &str = "init_parameter_rf31 OK!";
 /// Wall time the simulator may take to boot the image and lease its address.
 const BOOT_LIMIT: Duration = Duration::from_secs(120);
-/// How long the update test watches the wire after the image comes back up.
+/// How long, on the station's clock, the capture must cover after the image
+/// comes back up.
 const AFTER_REBOOT: Duration = Duration::from_secs(10);
+/// Wall time the update test may take to see that much in the capture.
+const AFTER_REBOOT_LIMIT: Duration = Duration::from_secs(60);
 
 /// One test at a time: they all bind the same host ports.
 fn take_turn() -> MutexGuard<'static, ()> {
@@ -282,8 +300,9 @@ fn the_cli_discovers_the_simulated_module() {
     let _turn = take_turn();
     let mut discover = isolated_cli();
     let (firmware, _) = stock::firmware();
+    let capture = run_directory("discover").join("wire.pcap");
     let forward = format!("127.0.0.1:{SEARCH_PORT}:{SEARCH_PORT}:broadcast");
-    let mut simulator = simulator(&firmware, &[forward], None);
+    let mut simulator = simulator(&firmware, &[forward], Some(&capture));
 
     let mut discover = Process::spawn(
         "observerip discover",
@@ -321,12 +340,90 @@ fn the_cli_discovers_the_simulated_module() {
         relayed.iter().all(|line| format!("{line}\n") == search),
         "only Searches reach the module: {relayed:?}"
     );
+
+    // On the wire: the CLI's three Searches as broadcasts, each exactly
+    // `ASIXXISA\0`, and the module's three replies to its discovery port.
+    let is_search =
+        |datagram: &Datagram| !datagram.from_module && datagram.destination.port() == SEARCH_PORT;
+    let is_reply = |datagram: &Datagram| {
+        datagram.from_module
+            && datagram.source.port() == SEARCH_PORT
+            && datagram.destination.port() == DISCOVERY_PORT
+    };
+    let datagrams = wait_for_capture(&simulator, &capture, |datagrams| {
+        datagrams
+            .iter()
+            .filter(|datagram| is_reply(datagram))
+            .count()
+            >= 3
+    });
+    let searches: Vec<&Datagram> = datagrams.iter().filter(|d| is_search(d)).collect();
+    assert_eq!(searches.len(), 3, "{searches:?}");
+    for search in &searches {
+        assert_eq!(search.payload, SEARCH, "{search:?}");
+        assert_eq!(search.source, SocketAddrV4::new(ROUTER, DISCOVERY_PORT));
+        assert_eq!(*search.destination.ip(), Ipv4Addr::BROADCAST);
+    }
+    let to_asix_ports: Vec<&Datagram> = datagrams
+        .iter()
+        .filter(|d| !d.from_module && [SEARCH_PORT, REQUEST_PORT].contains(&d.destination.port()))
+        .collect();
+    assert_eq!(
+        to_asix_ports.len(),
+        3,
+        "only the Searches: {to_asix_ports:?}"
+    );
+    assert_eq!(datagrams.iter().filter(|d| is_reply(d)).count(), 3);
+}
+
+/// A fresh directory for one test's files.
+fn run_directory(name: &str) -> PathBuf {
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("asix-cli-{name}-{}", std::process::id()));
+    match fs::remove_dir_all(&directory) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            panic!("clearing {}: {error}", directory.display())
+        }
+        _ => {}
+    }
+    fs::create_dir_all(&directory).expect("a run directory");
+    directory
+}
+
+/// Reads the capture at `path` until `done` holds for its datagrams, failing
+/// if the simulator stops capturing or after a few seconds. The simulator
+/// flushes the capture after each poll, so what a test sees there has been
+/// written.
+fn wait_for_capture(
+    simulator: &Process,
+    path: &Path,
+    done: impl Fn(&[Datagram]) -> bool,
+) -> Vec<Datagram> {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            !simulator.stderr().contains(CAPTURE_FAILED),
+            "{}",
+            simulator.report()
+        );
+        let datagrams = captured_datagrams(path);
+        if done(&datagrams) {
+            return datagrams;
+        }
+        assert!(
+            Instant::now() < end,
+            "the capture never held what the test needs: {datagrams:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// A UDP datagram on the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Datagram {
     at: Duration,
+    /// Its frame came from the module's MAC address.
+    from_module: bool,
     source: SocketAddrV4,
     destination: SocketAddrV4,
     payload: Vec<u8>,
@@ -346,6 +443,7 @@ fn captured_datagrams(path: &Path) -> Vec<Datagram> {
             let udp = UdpPacket::new_checked(ip.payload()).ok()?;
             Some(Datagram {
                 at,
+                from_module: ethernet.src_addr() == MODULE_ETHERNET,
                 source: SocketAddrV4::new(ip.src_addr(), udp.src_port()),
                 destination: SocketAddrV4::new(ip.dst_addr(), udp.dst_port()),
                 payload: udp.payload().to_vec(),
@@ -354,16 +452,72 @@ fn captured_datagrams(path: &Path) -> Vec<Datagram> {
         .collect()
 }
 
+/// The Upgrade request the CLI should send for `firmware` to this module:
+/// the fixture, with the host 198.18.0.1 and the firmware's file name.
+fn expected_request(firmware: &Path) -> Vec<u8> {
+    let mut request = UPGRADE_FIXTURE.to_vec();
+    request[HOST_ADDRESS].copy_from_slice(&ROUTER.octets());
+    let name = firmware
+        .file_name()
+        .expect("a firmware file name")
+        .as_encoded_bytes();
+    assert!(name.len() < FILE_NAME.len(), "{}", firmware.display());
+    request[FILE_NAME].fill(0);
+    request[FILE_NAME.start..FILE_NAME.start + name.len()].copy_from_slice(name);
+    request
+}
+
+/// Sends Searches from a socket of the test's own until the capture holds a
+/// reply to one of them `span` or more, on the station's clock, after the
+/// reply to the first. Returns the capture's datagrams and the time of that
+/// last reply.
+fn probe_until(simulator: &Process, capture: &Path, span: Duration) -> (Vec<Datagram>, Duration) {
+    let probe = UdpSocket::bind((ROUTER, 0)).expect("a probe socket");
+    let port = probe.local_addr().expect("the probe's address").port();
+    let end = Instant::now() + AFTER_REBOOT_LIMIT;
+    let mut first = None;
+    loop {
+        assert!(
+            !simulator.stderr().contains(CAPTURE_FAILED),
+            "{}",
+            simulator.report()
+        );
+        assert!(
+            Instant::now() < end,
+            "no reply {span:?} after the first in {AFTER_REBOOT_LIMIT:?} {}",
+            simulator.report()
+        );
+        probe
+            .send_to(SEARCH, (MODULE, SEARCH_PORT))
+            .expect("sending a Search");
+        thread::sleep(Duration::from_secs(1));
+        let datagrams = captured_datagrams(capture);
+        let replies: Vec<Duration> = datagrams
+            .iter()
+            .filter(|datagram| {
+                datagram.from_module
+                    && datagram.source.port() == SEARCH_PORT
+                    && datagram.destination.port() == port
+            })
+            .map(|datagram| datagram.at)
+            .collect();
+        let (Some(&earliest), Some(&latest)) = (replies.first(), replies.last()) else {
+            continue;
+        };
+        let first = *first.get_or_insert(earliest);
+        if latest >= first + span {
+            return (datagrams, latest);
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires OBSERVERIP_FIRMWARE; runs only on Linux under scripts/netns-run.sh"]
 fn the_cli_trigger_reboots_the_simulated_module_without_a_read_request() {
     let _turn = take_turn();
     require_lan_namespace();
     let (firmware, _) = stock::firmware();
-    let directory =
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("asix-cli-{}", std::process::id()));
-    fs::create_dir_all(&directory).expect("a run directory");
-    let capture = directory.join("wire.pcap");
+    let capture = run_directory("update").join("wire.pcap");
     let forwards = [
         format!("{MODULE}:{SEARCH_PORT}:{SEARCH_PORT}:broadcast"),
         format!("{MODULE}:{REQUEST_PORT}:{REQUEST_PORT}"),
@@ -389,7 +543,9 @@ fn the_cli_trigger_reboots_the_simulated_module_without_a_read_request() {
     simulator.wait_for("services after the reboot", BOOT_LIMIT, |console, _| {
         console.matches(READY).count() == 2
     });
-    thread::sleep(AFTER_REBOOT);
+    // The capture must cover AFTER_REBOOT of the station's clock after the
+    // image came back up, flushed to the file.
+    let (datagrams, end) = probe_until(&simulator, &capture, AFTER_REBOOT);
 
     // The CLI is still waiting for a read request.
     assert!(
@@ -403,37 +559,33 @@ fn the_cli_trigger_reboots_the_simulated_module_without_a_read_request() {
         update.report()
     );
 
-    // On the wire, the module answered the CLI's request with the request
-    // itself as type 0x06, and from its boot through the reboot and the time
-    // after, it sent nothing to a TFTP port.
-    let datagrams = captured_datagrams(&capture);
+    // On the wire, the CLI's request was the fixture's, and the module
+    // answered with it as type 0x06. From its boot through the reboot and
+    // the probe's last reply, it sent nothing to a TFTP port.
     let to_module = SocketAddrV4::new(MODULE, REQUEST_PORT);
     let requests: Vec<&Datagram> = datagrams
         .iter()
-        .filter(|datagram| datagram.destination == to_module)
+        .filter(|datagram| !datagram.from_module && datagram.destination == to_module)
         .collect();
     assert_eq!(requests.len(), 1, "{requests:?}");
     let request = requests[0];
     assert_eq!(request.source, SocketAddrV4::new(ROUTER, REPLY_PORT));
+    let expected = expected_request(&firmware);
+    assert_eq!(request.payload, expected, "the CLI's Upgrade request");
     let answers: Vec<&Datagram> = datagrams
         .iter()
-        .filter(|datagram| datagram.source == to_module)
+        .filter(|datagram| datagram.from_module && datagram.source == to_module)
         .collect();
     assert_eq!(answers.len(), 1, "{answers:?}");
-    let mut expected = request.payload.clone();
-    expected[MESSAGE_TYPE] = UPGRADE_ANSWER;
+    let mut answer = expected;
+    answer[MESSAGE_TYPE] = UPGRADE_ANSWER;
     assert_eq!(answers[0].destination, request.source);
-    assert_eq!(answers[0].payload, expected);
+    assert_eq!(answers[0].payload, answer);
     let to_tftp: Vec<&Datagram> = datagrams
         .iter()
         .filter(|datagram| {
-            *datagram.source.ip() == MODULE && datagram.destination.port() == TFTP_PORT
+            datagram.from_module && datagram.at <= end && datagram.destination.port() == TFTP_PORT
         })
         .collect();
     assert!(to_tftp.is_empty(), "{to_tftp:?}");
-    let last = datagrams.last().map(|datagram| datagram.at);
-    assert!(
-        last.is_some_and(|last| last > answers[0].at),
-        "the capture goes on past the answer: {last:?}"
-    );
 }
