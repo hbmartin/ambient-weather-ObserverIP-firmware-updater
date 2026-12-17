@@ -17,18 +17,39 @@ jobs:
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable clippy --all-targets -- -D warnings
       - run: cargo +stable test
+      - name: Binary tests that bind UDP 69, and the macOS TFTP clients, as root
+        if: runner.os == 'macOS'
+        env:
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER: sudo -E
+          CARGO_TARGET_X86_64_APPLE_DARWIN_RUNNER: sudo -E
+          OBSERVERIP_INTEROP_CLIENTS: curl,curl-no-options,curl-blksize-1024,bsd-tftp,bsd-tftp-no-options,bsd-tftp-blksize-1024
+        run: cargo +stable test -p ambient-weather-observerip-firmware-updater --test cli -- --include-ignored --nocapture
 
   network:
     # The CLI's binary tests that bind UDP 69, with the CLI in a network
     # namespace of its own behind a veth link to the test peer.
     runs-on: ubuntu-latest
+    env:
+      CLI_TESTS: cargo +stable test --offline -p ambient-weather-observerip-firmware-updater --test cli
     steps:
       - uses: actions/checkout@v6
       - run: rustup toolchain install stable --profile minimal
-      - name: Allow unprivileged user namespaces and veth links
+      - name: Allow unprivileged user namespaces, veth links and netem
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          sudo modprobe veth
+          sudo modprobe -a veth sch_prio sch_netem cls_u32
+      - name: Install TFTP clients
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes tftp-hpa atftp busybox
       - run: cargo +stable fetch
       - run: cargo +stable test -p ambient-weather-observerip-firmware-updater --test cli --no-run
-      - run: scripts/netns-run.sh cargo +stable test --offline -p ambient-weather-observerip-firmware-updater --test cli -- --include-ignored
+      - run: scripts/netns-run.sh $CLI_TESTS -- --include-ignored --skip tftp_clients
+      - name: Impaired transfer under netem
+        env:
+          OBSERVERIP_NETNS_NETEM: delay 20ms 10ms loss 5% duplicate 5% reorder 25%
+        run: scripts/netns-run.sh $CLI_TESTS impaired_link -- --include-ignored --nocapture
+      - name: TFTP clients
+        env:
+          OBSERVERIP_INTEROP_CLIENTS: curl,curl-no-options,curl-blksize-1024,tftp-hpa,atftp,atftp-blksize-1024,atftp-tsize,busybox,busybox-blksize-1024
+        run: scripts/netns-run.sh $CLI_TESTS tftp_clients -- --include-ignored --nocapture

@@ -1,13 +1,19 @@
 //! A **Loopback test peer** that the real `observerip` binary talks to over UDP:
-//! it answers Searches for scripted modules, checks the Upgrade request, then
+//! it answers Searches for scripted modules, takes the Upgrade request, then
 //! fetches the image over TFTP the way the script says.
 
+use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use crate::impairment::{Impairment, Proxy};
+use crate::strict_client::{self, ClientTiming};
 
 /// The 4.6.2 image's Search reply, which the peer fills in for each module.
 const SEARCH_REPLY: &[u8] = include_bytes!("../fixtures/search-reply-4.6.2.bin");
@@ -41,7 +47,7 @@ impl Module {
 }
 
 /// What the peer does with the image once it has the Upgrade request.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Script {
     /// Fetch the whole image, acknowledging each block once.
     Fetch,
@@ -54,6 +60,42 @@ pub enum Script {
     /// Stop acknowledging at DATA `block`. Once the updater drops the session,
     /// fetch the whole image with a fresh read request from another port.
     Stall { block: u16 },
+    /// Fetch with a strict client through an **Impairment proxy**, starting a
+    /// fresh session through a fresh proxy after each one that fails, up to
+    /// `sessions` in all.
+    Impaired {
+        impairment: Impairment,
+        seed: u64,
+        timing: ClientTiming,
+        sessions: usize,
+    },
+    /// Run a TFTP client with `sh -c`, after replacing `{server}` with the
+    /// updater's address and `{output}` with `output`.
+    Client {
+        command: String,
+        output: PathBuf,
+        limit: Duration,
+    },
+}
+
+/// One read session.
+#[derive(Debug)]
+pub struct Session {
+    /// The requester the updater saw.
+    pub requester: SocketAddr,
+    pub bytes: Vec<u8>,
+    /// The last block arrived and was acknowledged.
+    pub complete: bool,
+}
+
+/// What a [`Script::Client`] command did.
+#[derive(Debug)]
+pub struct ClientRun {
+    /// `None` if the command ran past its limit and was killed.
+    pub status: Option<ExitStatus>,
+    pub output: String,
+    /// The file it wrote, if any.
+    pub bytes: Option<Vec<u8>>,
 }
 
 /// What the peer saw.
@@ -62,8 +104,8 @@ pub struct Report {
     pub searches: usize,
     /// The Upgrade request and its source.
     pub upgrade: Option<(Vec<u8>, SocketAddr)>,
-    /// Each read request's source, and the image bytes that session delivered.
-    pub sessions: Vec<(SocketAddr, Vec<u8>)>,
+    pub sessions: Vec<Session>,
+    pub client: Option<ClientRun>,
     /// DATA packets for the stalled block, resends included.
     pub stalled_copies: usize,
     /// The ERROR the updater sent when it dropped a session.
@@ -103,6 +145,11 @@ impl TestPeer {
             search: Some(search),
             upgrade: Some(upgrade),
         })
+    }
+
+    /// The peer has run its script, or stopped waiting for the Upgrade request.
+    pub fn is_done(&self) -> bool {
+        self.upgrade.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     /// Stops the peer and returns what it saw. An error from the upgrade
@@ -177,37 +224,128 @@ fn take_upgrade(
     };
     report.upgrade = Some((request, from));
     let server = SocketAddr::from((host, TFTP_PORT));
-    let client = bind(address, 0)?;
-    let stall = match script {
-        Script::Stall { block } => Some(block),
-        _ => None,
-    };
-    let abort = match script {
+    match script {
+        Script::Fetch => fetch_once(address, server, None, None, &mut report)?,
         Script::Abort {
             block,
             code,
             message,
-        } => Some((block, code, message)),
-        _ => None,
-    };
-    let session = fetch(&client, server, stall, abort, &mut report)?;
-    report.sessions.push((client.local_addr()?, session));
-    if stall.is_some() {
-        let client = bind(address, 0)?;
-        let session = fetch(&client, server, None, None, &mut report)?;
-        report.sessions.push((client.local_addr()?, session));
+        } => fetch_once(
+            address,
+            server,
+            None,
+            Some((block, code, message)),
+            &mut report,
+        )?,
+        Script::Stall { block } => {
+            fetch_once(address, server, Some(block), None, &mut report)?;
+            fetch_once(address, server, None, None, &mut report)?;
+        }
+        Script::Impaired {
+            impairment,
+            seed,
+            timing,
+            sessions,
+        } => {
+            for session in 0..sessions {
+                let proxy = Proxy::start(address, server, impairment, seed + session as u64)?;
+                let client = bind(address, 0)?;
+                let fetched =
+                    strict_client::fetch(&client, proxy.request, "peer-request.bin", timing)?;
+                let complete = fetched.complete;
+                if fetched.error.is_some() {
+                    report.drop_error = fetched.error;
+                }
+                report.sessions.push(Session {
+                    requester: proxy.upstream,
+                    bytes: fetched.bytes,
+                    complete,
+                });
+                proxy.finish()?;
+                if complete {
+                    break;
+                }
+            }
+        }
+        Script::Client {
+            command,
+            output,
+            limit,
+        } => report.client = Some(run_client(&command, server, &output, limit)?),
     }
     Ok(report)
 }
 
-/// Runs one read session from `client`, returning the bytes it delivered.
+fn fetch_once(
+    address: Ipv4Addr,
+    server: SocketAddr,
+    stall: Option<u16>,
+    abort: Option<(u16, u16, &str)>,
+    report: &mut Report,
+) -> io::Result<()> {
+    let client = bind(address, 0)?;
+    let (bytes, complete) = fetch(&client, server, stall, abort, report)?;
+    report.sessions.push(Session {
+        requester: client.local_addr()?,
+        bytes,
+        complete,
+    });
+    Ok(())
+}
+
+fn run_client(
+    command: &str,
+    server: SocketAddr,
+    output: &PathBuf,
+    limit: Duration,
+) -> io::Result<ClientRun> {
+    match fs::remove_file(output) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let command = command
+        .replace("{server}", &server.ip().to_string())
+        .replace("{output}", &output.display().to_string());
+    let mut child = Command::new("sh")
+        .args(["-c", &command])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + limit;
+    let mut status = None;
+    while Instant::now() < deadline {
+        status = child.try_wait()?;
+        if status.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    if status.is_none() {
+        child.kill()?;
+    }
+    let finished = child.wait_with_output()?;
+    let output_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&finished.stdout),
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    Ok(ClientRun {
+        status,
+        output: output_text,
+        bytes: fs::read(output).ok(),
+    })
+}
+
+/// Runs one read session from `client`, returning the bytes it delivered and
+/// whether the last block arrived.
 fn fetch(
     client: &UdpSocket,
     server: SocketAddr,
     stall: Option<u16>,
     abort: Option<(u16, u16, &str)>,
     report: &mut Report,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<(Vec<u8>, bool)> {
     client.send_to(b"\0\x01peer-request.bin\0octet\0", server)?;
     let mut received = Vec::new();
     let mut next = 1_u16;
@@ -226,7 +364,7 @@ fn fetch(
             Some([0, 3]) if packet.len() >= 4 => {}
             Some([0, 5]) => {
                 report.drop_error = Some(packet);
-                return Ok(received);
+                return Ok((received, false));
             }
             _ => return Err(io::Error::other(format!("not DATA: {packet:02x?}"))),
         }
@@ -243,7 +381,7 @@ fn fetch(
             error.extend_from_slice(message.as_bytes());
             error.push(0);
             client.send_to(&error, from)?;
-            return Ok(received);
+            return Ok((received, false));
         }
         if block == next {
             received.extend_from_slice(&packet[4..]);
@@ -251,7 +389,7 @@ fn fetch(
         }
         client.send_to(&[0, 4, packet[2], packet[3]], from)?;
         if block == next.wrapping_sub(1) && packet.len() < 4 + BLOCK_SIZE {
-            return Ok(received);
+            return Ok((received, true));
         }
     }
 }

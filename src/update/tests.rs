@@ -5,6 +5,14 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::asix;
 
+#[path = "../../tests/support/impairment.rs"]
+mod impairment;
+#[path = "../../tests/support/strict_client.rs"]
+mod strict_client;
+
+use impairment::{Impairment, Proxy, Tally};
+use strict_client::{ClientTiming, Fetched};
+
 const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const DEVICE_MAC: &str = "00:0E:C6:10:20:30";
 const READ_REQUEST: &[u8] = b"\0\x01device-request.bin\0octet\0";
@@ -235,6 +243,120 @@ fn serves_every_byte_of_images_at_block_boundaries_and_the_size_limit() {
         assert_eq!(last_len, len % 512, "{len} bytes: the last block's length");
     }
     assert!(FirmwareImage::new("too-large.bin".into(), vec![0; tftp::MAX_IMAGE_LEN + 1]).is_err());
+}
+
+/// The resend interval for [`reports_completion_only_after_every_byte_through_an_impaired_link`],
+/// scaled down from 2 s.
+const SCALED_RESEND: Duration = Duration::from_millis(25);
+/// Losses, duplicates, and delays from just past the resend interval to a quarter past it,
+/// as 2.05–2.5 s is for the real 2 s.
+const SCALED_IMPAIRMENT: Impairment = Impairment {
+    loss: 150,
+    duplication: 100,
+    delay: 200,
+    shortest_delay: Duration::from_micros(25_625),
+    longest_delay: Duration::from_micros(31_250),
+};
+
+/// One read session through an **Impairment proxy**: what `serve` returned and what the
+/// client wrote.
+struct ImpairedRun {
+    seed: u64,
+    served: io::Result<TransferCompletion>,
+    requester: SocketAddr,
+    fetched: Fetched,
+    tally: Tally,
+}
+
+fn serve_through_impairment(image: &FirmwareImage, seed: u64) -> ImpairedRun {
+    let (listener, transfer) = (loopback_socket(), loopback_socket());
+    let proxy = Proxy::start(
+        HOST,
+        listener.local_addr().unwrap(),
+        SCALED_IMPAIRMENT,
+        seed,
+    )
+    .unwrap();
+    let timing = Timing {
+        request_timeout: Some(Duration::from_millis(400)),
+        retransmit_interval: SCALED_RESEND,
+        ..Timing::STANDARD
+    };
+    let (served, fetched) = thread::scope(|scope| {
+        let server = scope.spawn(|| tftp::serve(&listener, &transfer, image, timing, &mut |_| {}));
+        let client = loopback_socket();
+        let client_timing = ClientTiming {
+            resend: SCALED_RESEND * 3 / 2,
+            give_up: SCALED_RESEND * 12,
+            dally: SCALED_RESEND * 3,
+        };
+        let fetched = strict_client::fetch(&client, proxy.request, "image.bin", client_timing);
+        (server.join().unwrap(), fetched.unwrap())
+    });
+    let requester = proxy.upstream;
+    ImpairedRun {
+        seed,
+        served,
+        requester,
+        fetched,
+        tally: proxy.finish().unwrap(),
+    }
+}
+
+/// "Transfer complete" is printed only when `serve` returns a completion, so a completion
+/// must mean the requester wrote every byte, however the link loses, duplicates, delays, and
+/// reorders datagrams.
+#[test]
+fn reports_completion_only_after_every_byte_through_an_impaired_link() {
+    const WORKERS: u64 = 8;
+    const SEEDS_PER_WORKER: u64 = 12;
+    let image = image(4 * 512 + 100);
+    let runs: Vec<ImpairedRun> = thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|worker| {
+                let image = &image;
+                scope.spawn(move || {
+                    (0..SEEDS_PER_WORKER)
+                        .map(|index| {
+                            serve_through_impairment(image, worker * SEEDS_PER_WORKER + index)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    let mut tally = Tally::default();
+    let mut completed = 0;
+    for run in &runs {
+        tally += run.tally;
+        if let Some(error) = &run.fetched.error {
+            assert_eq!(error, DROP_SESSION, "seed {}", run.seed);
+        }
+        let Ok(completion) = &run.served else {
+            continue;
+        };
+        completed += 1;
+        let seed = run.seed;
+        assert!(
+            run.fetched.complete,
+            "seed {seed}: completed before the last block arrived"
+        );
+        assert!(
+            run.fetched.bytes == image.bytes(),
+            "seed {seed}: completed with changed bytes"
+        );
+        assert_eq!(completion.requester, run.requester, "seed {seed}");
+    }
+    let summary = format!("{completed} of {} runs completed; {tally:?}", runs.len());
+    assert!(completed * 4 >= runs.len(), "{summary}");
+    assert!(
+        tally.lost > 0 && tally.duplicated > 0 && tally.delayed > 0,
+        "{summary}"
+    );
 }
 
 #[test]

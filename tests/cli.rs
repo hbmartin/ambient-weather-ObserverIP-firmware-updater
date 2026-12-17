@@ -7,10 +7,15 @@
 //! turns. Tests that serve an image bind UDP 69, which needs root or that
 //! script, and are ignored otherwise.
 
+#[path = "support/impairment.rs"]
+mod impairment;
+#[path = "support/strict_client.rs"]
+mod strict_client;
 #[path = "support/test_peer.rs"]
 mod test_peer;
 
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
@@ -19,6 +24,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use impairment::Impairment;
+use strict_client::ClientTiming;
 use test_peer::{Module, Report, Script, TestPeer};
 
 const TARGET_MAC: &str = "00:0E:C6:10:20:30";
@@ -30,7 +37,9 @@ const ELSEWHERE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 77);
 const IMAGE_NAME: &str = "test-image.bin";
 /// Three full blocks and a short one.
 const IMAGE_LEN: usize = 3 * 512 + 100;
-const CLI_LIMIT: Duration = Duration::from_secs(60);
+const CLI_LIMIT: Duration = Duration::from_secs(90);
+/// How long the CLI may keep running once the peer is done with it.
+const CLI_GRACE: Duration = Duration::from_secs(5);
 const TFTP_PORT: u16 = 69;
 const GUIDANCE: &str = "Confirm the requester is the module you selected before pressing its reset button. After it restarts, run observerip discover and check the firmware version in its web interface.\n";
 
@@ -98,8 +107,9 @@ fn module(mac: [u8; 6], address: Ipv4Addr, name: &'static str) -> Module {
     Module { mac, address, name }
 }
 
-/// Runs the CLI with `args`, failing if it runs past [`CLI_LIMIT`].
-fn observerip(network: &Network, args: &[&str]) -> Output {
+/// Runs the CLI with `args`, failing if it runs past [`CLI_LIMIT`]. The CLI
+/// is killed if it is still running [`CLI_GRACE`] after `peer` is done.
+fn observerip(network: &Network, args: &[&str], peer: Option<&TestPeer>) -> Output {
     let binary = env!("CARGO_BIN_EXE_observerip");
     let mut command = match network.wrapper.split_first() {
         Some((program, wrapper_args)) => {
@@ -117,8 +127,17 @@ fn observerip(network: &Network, args: &[&str]) -> Output {
         .spawn()
         .expect("starting observerip");
     let deadline = Instant::now() + CLI_LIMIT;
+    let mut peer_done = None;
     while child.try_wait().expect("waiting for observerip").is_none() {
-        if Instant::now() > deadline {
+        let now = Instant::now();
+        if peer.is_some_and(TestPeer::is_done) {
+            let since = *peer_done.get_or_insert(now);
+            if now > since + CLI_GRACE {
+                child.kill().expect("stopping observerip");
+                break;
+            }
+        }
+        if now > deadline {
             let _ = child.kill();
             let output = child.wait_with_output().expect("observerip output");
             panic!("observerip {args:?} ran past {CLI_LIMIT:?}: {output:?}");
@@ -126,6 +145,10 @@ fn observerip(network: &Network, args: &[&str]) -> Output {
         thread::sleep(Duration::from_millis(20));
     }
     child.wait_with_output().expect("observerip output")
+}
+
+fn observerip_alone(network: &Network, args: &[&str]) -> Output {
+    observerip(network, args, None)
 }
 
 fn text(bytes: &[u8]) -> &str {
@@ -151,17 +174,32 @@ fn discover(network: &Network, modules: Vec<Module>) -> (Output, Report) {
     )
     .expect("starting the test peer");
     let broadcast = network.broadcast.to_string();
-    let output = observerip(network, &["discover", "--broadcast", &broadcast]);
+    let output = observerip(network, &["discover", "--broadcast", &broadcast], None);
     (output, peer.finish().expect("the test peer"))
 }
 
 /// Runs `observerip update` for [`TARGET_MAC`] against a peer with `modules`,
-/// serving a generated image.
+/// serving a generated image of [`IMAGE_LEN`] bytes.
 fn update(network: &Network, modules: Vec<Module>, script: Script) -> (Output, Report, Vec<u8>) {
+    update_image(network, modules, script, IMAGE_LEN)
+}
+
+fn scratch_directory() -> PathBuf {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-tests");
-    fs::create_dir_all(&directory).expect("image directory");
-    let image: Vec<u8> = (0..IMAGE_LEN).map(|index| (index % 251) as u8).collect();
-    let path = directory.join(IMAGE_NAME);
+    fs::create_dir_all(&directory).expect("scratch directory");
+    directory
+}
+
+/// Runs `observerip update` for [`TARGET_MAC`] against a peer with `modules`,
+/// serving a generated image of `len` bytes.
+fn update_image(
+    network: &Network,
+    modules: Vec<Module>,
+    script: Script,
+    len: usize,
+) -> (Output, Report, Vec<u8>) {
+    let image: Vec<u8> = (0..len).map(|index| (index % 251) as u8).collect();
+    let path = scratch_directory().join(IMAGE_NAME);
     fs::write(&path, &image).expect("writing the image");
     let peer = TestPeer::start(
         network.search_bind,
@@ -184,6 +222,7 @@ fn update(network: &Network, modules: Vec<Module>, script: Script) -> (Output, R
             &broadcast,
             path.to_str().expect("UTF-8 path"),
         ],
+        Some(&peer),
     );
     (output, peer.finish().expect("the test peer"), image)
 }
@@ -219,7 +258,7 @@ fn completed(requester: SocketAddr) -> String {
 #[test]
 fn prints_help_and_version_and_rejects_bad_arguments() {
     let network = network();
-    let help = observerip(&network, &[]);
+    let help = observerip_alone(&network, &[]);
     assert!(
         text(&help.stdout)
             .starts_with("Update firmware on an original Ambient Weather ObserverIP module.\n"),
@@ -227,19 +266,19 @@ fn prints_help_and_version_and_rejects_bad_arguments() {
     );
     assert_eq!(help.status.code(), Some(0));
     assert_output(
-        &observerip(&network, &["--version"]),
+        &observerip_alone(&network, &["--version"]),
         0,
         &format!("observerip {}\n", env!("CARGO_PKG_VERSION")),
         "",
     );
     assert_output(
-        &observerip(&network, &["flash"]),
+        &observerip_alone(&network, &["flash"]),
         2,
         "",
         "unknown command \"flash\"\nRun observerip --help for usage.\n",
     );
     assert_output(
-        &observerip(&network, &["update", "--mac", TARGET_MAC, "image.bin"]),
+        &observerip_alone(&network, &["update", "--mac", TARGET_MAC, "image.bin"]),
         2,
         "",
         "update requires --host-ip IPV4\nRun observerip --help for usage.\n",
@@ -359,10 +398,14 @@ fn update_serves_every_byte_to_the_module_that_asks() {
     let (request, source) = report.upgrade.clone().expect("an Upgrade request");
     assert_eq!(request, upgrade_request(&network, "Backyard"));
     assert_eq!(source, SocketAddr::from((network.host, 25_125)));
-    let [(requester, ref received)] = report.sessions[..] else {
+    let [ref session] = report.sessions[..] else {
         panic!("one session: {report:?}");
     };
-    assert!(*received == image, "the image arrived changed");
+    let requester = session.requester;
+    assert!(
+        session.complete && session.bytes == image,
+        "the image arrived changed"
+    );
     assert_output(
         &output,
         0,
@@ -386,9 +429,10 @@ fn update_stops_when_the_module_aborts_the_transfer() {
             message: "Disk full",
         },
     );
-    let [(requester, _)] = report.sessions[..] else {
+    let [ref session] = report.sessions[..] else {
         panic!("one session: {report:?}");
     };
+    let requester = session.requester;
     assert_output(
         &output,
         1,
@@ -412,11 +456,15 @@ fn update_drops_a_stalled_session_then_serves_a_fresh_read_request() {
         vec![module(TARGET, network.peer, "Backyard")],
         Script::Stall { block: 2 },
     );
-    let [(stalled, ref partial), (fresh, ref received)] = report.sessions[..] else {
+    let [ref partial, ref fresh] = report.sessions[..] else {
         panic!("two sessions: {report:?}");
     };
-    assert_eq!(partial[..], image[..512]);
-    assert!(*received == image, "the image arrived changed");
+    assert_eq!(partial.bytes[..], image[..512]);
+    assert!(
+        fresh.complete && fresh.bytes == image,
+        "the image arrived changed"
+    );
+    let (stalled, fresh) = (partial.requester, fresh.requester);
     assert_eq!(report.stalled_copies, 5, "block 2 and four resends");
     assert_eq!(
         report.drop_error.as_deref(),
@@ -433,4 +481,191 @@ fn update_drops_a_stalled_session_then_serves_a_fresh_read_request() {
             read_request(fresh)
         ),
     );
+}
+
+/// Losses, duplicates, and delays of 2.05–2.5 s, just past the CLI's 2 s
+/// resend, which reorder datagrams and cost the session timeouts.
+const LATE_LINK: Impairment = Impairment {
+    loss: 50,
+    duplication: 100,
+    delay: 100,
+    shortest_delay: Duration::from_millis(2_050),
+    longest_delay: Duration::from_millis(2_500),
+};
+
+/// The CLI may say "Transfer complete" only when the requester has every byte,
+/// however the link loses, duplicates, delays, and reorders datagrams. The
+/// requester starts a fresh session after one that fails.
+#[test]
+#[ignore = "binds UDP 69: run as root, or on Linux under scripts/netns-run.sh"]
+fn update_reports_completion_only_after_every_byte_through_an_impaired_link() {
+    let network = network();
+    let _turn = take_turn();
+    require_tftp_port(&network);
+    let mut completions = 0;
+    for seed in 1..=3 {
+        let (output, report, image) = update(
+            &network,
+            vec![module(TARGET, network.peer, "Backyard")],
+            Script::Impaired {
+                impairment: LATE_LINK,
+                seed,
+                timing: ClientTiming {
+                    resend: Duration::from_secs(3),
+                    give_up: Duration::from_secs(12),
+                    dally: Duration::from_secs(5),
+                },
+                sessions: 3,
+            },
+        );
+        let stdout = text(&output.stdout);
+        let reported = stdout.starts_with("Transfer complete");
+        assert_eq!(output.status.success(), reported, "seed {seed}: {output:?}");
+        if !reported {
+            continue;
+        }
+        completions += 1;
+        let last = report.sessions.last().expect("a session");
+        assert!(
+            last.complete && last.bytes == image,
+            "seed {seed}: completion reported for a requester without every byte: {report:?}"
+        );
+        assert_eq!(stdout, completed(last.requester), "seed {seed}");
+    }
+    assert!(completions > 0, "no run completed");
+}
+
+/// TFTP clients by name, as `sh -c` commands. `{server}` becomes the CLI's
+/// address and `{output}` the file to write.
+const CLIENTS: &[(&str, &str)] = &[
+    (
+        "curl",
+        "curl --silent --show-error --output '{output}' tftp://{server}/peer-request.bin",
+    ),
+    (
+        "curl-no-options",
+        "curl --silent --show-error --tftp-no-options --output '{output}' tftp://{server}/peer-request.bin",
+    ),
+    (
+        "curl-blksize-1024",
+        "curl --silent --show-error --tftp-blksize 1024 --output '{output}' tftp://{server}/peer-request.bin",
+    ),
+    (
+        "tftp-hpa",
+        "tftp -m binary {server} -c get peer-request.bin '{output}'",
+    ),
+    (
+        "atftp",
+        "atftp --get --remote-file peer-request.bin --local-file '{output}' {server}",
+    ),
+    (
+        "atftp-blksize-1024",
+        "atftp --option 'blksize 1024' --get --remote-file peer-request.bin --local-file '{output}' {server}",
+    ),
+    (
+        "atftp-tsize",
+        "atftp --option tsize --get --remote-file peer-request.bin --local-file '{output}' {server}",
+    ),
+    (
+        "busybox",
+        "busybox tftp -g -r peer-request.bin -l '{output}' {server}",
+    ),
+    (
+        "busybox-blksize-1024",
+        "busybox tftp -b 1024 -g -r peer-request.bin -l '{output}' {server}",
+    ),
+    (
+        "bsd-tftp",
+        "printf 'binary\\nget peer-request.bin {output}\\nquit\\n' | tftp {server}",
+    ),
+    (
+        "bsd-tftp-no-options",
+        "printf 'options off\\nbinary\\nget peer-request.bin {output}\\nquit\\n' | tftp {server}",
+    ),
+    (
+        "bsd-tftp-blksize-1024",
+        "printf 'blocksize 1024\\nbinary\\nget peer-request.bin {output}\\nquit\\n' | tftp {server}",
+    ),
+];
+
+/// Runs each TFTP client named in `OBSERVERIP_INTEROP_CLIENTS`, or the command
+/// in `OBSERVERIP_INTEROP_COMMAND`, against the CLI, for an image that ends
+/// with a short block and one that ends with an empty block. The CLI must
+/// never report completion to a client that did not write every byte.
+#[test]
+#[ignore = "runs external TFTP clients and binds UDP 69: see README"]
+fn tftp_clients_fetch_every_byte() {
+    let network = network();
+    let _turn = take_turn();
+    require_tftp_port(&network);
+    let clients: Vec<(String, String)> = match env::var("OBSERVERIP_INTEROP_COMMAND") {
+        Ok(command) => vec![("custom".into(), command)],
+        Err(_) => env::var("OBSERVERIP_INTEROP_CLIENTS")
+            .unwrap_or_else(|_| {
+                panic!(
+                    "set OBSERVERIP_INTEROP_CLIENTS to a comma-separated list of {:?}, or OBSERVERIP_INTEROP_COMMAND to a command",
+                    CLIENTS.iter().map(|(name, _)| *name).collect::<Vec<_>>()
+                )
+            })
+            .split(',')
+            .map(|name| {
+                let (_, command) = CLIENTS
+                    .iter()
+                    .find(|(known, _)| *known == name)
+                    .unwrap_or_else(|| panic!("unknown TFTP client {name:?}"));
+                (name.to_owned(), (*command).to_owned())
+            })
+            .collect(),
+    };
+    let mut table = String::from("client\tbytes\tclient exit\tclient wrote\tCLI\n");
+    let mut failures = Vec::new();
+    for (name, command) in &clients {
+        for len in [IMAGE_LEN, 2 * 512] {
+            let (output, report, image) = update_image(
+                &network,
+                vec![module(TARGET, network.peer, "Backyard")],
+                Script::Client {
+                    command: command.clone(),
+                    output: scratch_directory().join(format!("{name}-{len}.out")),
+                    limit: Duration::from_secs(30),
+                },
+                len,
+            );
+            let client = report.client.expect("the client ran");
+            let reported = text(&output.stdout).starts_with("Transfer complete");
+            let fetched = client.bytes.as_deref() == Some(&image[..]);
+            let wrote = match &client.bytes {
+                None => "nothing".to_owned(),
+                Some(bytes) if fetched => format!("every byte ({})", bytes.len()),
+                Some(bytes) => format!("{} bytes, not the image", bytes.len()),
+            };
+            let cli = match output.status.code() {
+                Some(0) if reported => "Transfer complete".to_owned(),
+                Some(code) => format!("exit {code}"),
+                None => "still waiting, stopped".to_owned(),
+            };
+            let exit = client
+                .status
+                .map_or("still running, stopped".to_owned(), |status| {
+                    status.to_string()
+                });
+            writeln!(table, "{name}\t{len}\t{exit}\t{wrote}\t{cli}").unwrap();
+            if reported && !fetched {
+                failures.push(format!(
+                    "{name}, {len} bytes: the CLI reported completion but the client wrote {wrote}"
+                ));
+            }
+            if reported != output.status.success() {
+                failures.push(format!("{name}, {len} bytes: {output:?}"));
+            }
+            if !fetched || !reported {
+                failures.push(format!(
+                    "{name}, {len} bytes: {wrote}; {cli}; client said {:?}",
+                    client.output
+                ));
+            }
+        }
+    }
+    println!("{table}");
+    assert!(failures.is_empty(), "{table}\n{failures:#?}");
 }
