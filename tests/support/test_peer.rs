@@ -6,17 +6,18 @@
 //! so that a test sees an Upgrade request sent just before the CLI exited.
 //! Dropping the peer waits for its threads, which closes its sockets.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::impairment::{Impairment, Proxy};
+use crate::impairment::{Impairment, Observed, Proxy};
 use crate::strict_client::{self, ClientTiming};
 
 /// The 4.6.2 image's Search reply, which the peer fills in for each module.
@@ -85,13 +86,26 @@ pub enum Script {
         timing: ClientTiming,
         sessions: usize,
     },
-    /// Run a TFTP client with `sh -c`, after replacing `{server}` with the
-    /// updater's address and `{output}` with `output`.
+    /// Run a TFTP client: `sh -c COMMAND sh HOST PORT OUTPUT` in `directory`,
+    /// where OUTPUT is a file name in it. With `relay`, the client talks to a
+    /// recording relay in front of the updater; otherwise to the updater's
+    /// port 69. The whole process group is killed after `limit`.
     Client {
         command: String,
-        output: PathBuf,
+        directory: PathBuf,
+        relay: bool,
         limit: Duration,
     },
+}
+
+/// Why a session of [`Script::Impaired`] ended without the updater's
+/// completion, as the peer chose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// The strict client heard nothing for its give-up time.
+    GaveUp,
+    /// The updater sent its Drop session ERROR.
+    Dropped,
 }
 
 /// One read session.
@@ -109,6 +123,7 @@ pub struct Session {
 pub struct ClientRun {
     /// `None` if the command ran past its limit and was killed.
     pub status: Option<ExitStatus>,
+    /// What it wrote to stdout and stderr.
     pub output: String,
     /// The file it wrote, if any.
     pub bytes: Option<Vec<u8>>,
@@ -119,6 +134,10 @@ pub struct ClientRun {
 pub struct Report {
     /// Where each Search came from.
     pub searches: Vec<SocketAddr>,
+    /// Why each [`Script::Impaired`] session that did not complete ended.
+    pub stops: Vec<Stop>,
+    /// What crossed each proxy or relay, in session order.
+    pub relayed: Vec<Observed>,
     /// The Upgrade request and its source.
     pub upgrade: Option<(Vec<u8>, SocketAddr)>,
     pub sessions: Vec<Session>,
@@ -335,7 +354,8 @@ fn take_upgrade(
                 let fetched =
                     strict_client::fetch(&client, proxy.request, "peer-request.bin", timing)?;
                 let complete = fetched.complete;
-                if fetched.error.is_some() {
+                let dropped = fetched.error.is_some();
+                if dropped {
                     report.drop_error = fetched.error;
                 }
                 report.sessions.push(Session {
@@ -343,17 +363,34 @@ fn take_upgrade(
                     bytes: fetched.bytes,
                     complete,
                 });
-                proxy.finish()?;
-                if complete {
+                report.relayed.push(proxy.finish()?);
+                // A Drop session that came while the client dallied means
+                // the updater never saw the last ACK: start again.
+                if complete && !dropped {
                     break;
                 }
+                report
+                    .stops
+                    .push(if dropped { Stop::Dropped } else { Stop::GaveUp });
             }
         }
         Script::Client {
             command,
-            output,
+            directory,
+            relay,
             limit,
-        } => report.client = Some(run_client(&command, server, &output, limit, stop)?),
+        } => {
+            let proxy = if relay {
+                Some(Proxy::start(address, server, Impairment::NONE, 0)?)
+            } else {
+                None
+            };
+            let target = proxy.as_ref().map_or(server, |proxy| proxy.request);
+            report.client = Some(run_client(&command, target, &directory, limit, stop)?);
+            if let Some(proxy) = proxy {
+                report.relayed.push(proxy.finish()?);
+            }
+        }
     }
     Ok(report)
 }
@@ -376,25 +413,36 @@ fn fetch_once(
     Ok(())
 }
 
+/// The file a [`Script::Client`] command writes, in its directory.
+pub const CLIENT_OUTPUT: &str = "fetched.bin";
+/// Where a [`Script::Client`] command's stdout and stderr go.
+const CLIENT_LOG: &str = "client.log";
+
 fn run_client(
     command: &str,
     server: SocketAddr,
-    output: &PathBuf,
+    directory: &Path,
     limit: Duration,
     stop: &AtomicBool,
 ) -> io::Result<ClientRun> {
-    match fs::remove_file(output) {
+    let output = directory.join(CLIENT_OUTPUT);
+    match fs::remove_file(&output) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
-    let command = command
-        .replace("{server}", &server.ip().to_string())
-        .replace("{output}", &output.display().to_string());
+    let log = File::create(directory.join(CLIENT_LOG))?;
     let mut child = Command::new("sh")
-        .args(["-c", &command])
+        .args(["-c", command, "sh"])
+        .arg(server.ip().to_string())
+        .arg(server.port().to_string())
+        .arg(CLIENT_OUTPUT)
+        .current_dir(directory)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        // Its own process group, so that a timeout stops every process it
+        // started, such as QEMU under a driver script.
+        .process_group(0)
         .spawn()?;
     let deadline = Instant::now() + limit;
     let mut status = None;
@@ -406,18 +454,18 @@ fn run_client(
         thread::sleep(Duration::from_millis(20));
     }
     if status.is_none() {
-        child.kill()?;
+        // The child is not reaped yet, so its group ID is still its own:
+        // stop the shell and everything it started.
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stderr(Stdio::null())
+            .status();
     }
-    let finished = child.wait_with_output()?;
-    let output_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&finished.stdout),
-        String::from_utf8_lossy(&finished.stderr)
-    );
+    child.wait()?;
     Ok(ClientRun {
         status,
-        output: output_text,
-        bytes: fs::read(output).ok(),
+        output: fs::read_to_string(directory.join(CLIENT_LOG)).unwrap_or_default(),
+        bytes: fs::read(&output).ok(),
     })
 }
 

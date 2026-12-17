@@ -10,7 +10,7 @@ mod impairment;
 #[path = "../../tests/support/strict_client.rs"]
 mod strict_client;
 
-use impairment::{Impairment, Proxy, Tally};
+use impairment::{Impairment, Observed, Proxy, Reorder, Tally};
 use strict_client::{ClientTiming, Fetched};
 
 const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -286,21 +286,32 @@ const SCALED_IMPAIRMENT: Impairment = Impairment {
 
 /// One read session through an **Impairment proxy**: what `serve` returned and what the
 /// client wrote.
+#[derive(Debug)]
 struct ImpairedRun {
     seed: u64,
     served: io::Result<TransferCompletion>,
     requester: SocketAddr,
     fetched: Fetched,
-    tally: Tally,
+    observed: Observed,
 }
 
 fn serve_through_impairment(image: &FirmwareImage, seed: u64) -> ImpairedRun {
+    serve_through_proxy(image, SCALED_IMPAIRMENT, seed, None)
+}
+
+fn serve_through_proxy(
+    image: &FirmwareImage,
+    impairment: Impairment,
+    seed: u64,
+    reorder: Option<Reorder>,
+) -> ImpairedRun {
     let (listener, transfer) = (loopback_socket(), loopback_socket());
-    let proxy = Proxy::start(
+    let proxy = Proxy::start_reordering(
         HOST,
         listener.local_addr().unwrap(),
-        SCALED_IMPAIRMENT,
+        impairment,
         seed,
+        reorder,
     )
     .unwrap();
     let timing = Timing {
@@ -325,8 +336,29 @@ fn serve_through_impairment(image: &FirmwareImage, seed: u64) -> ImpairedRun {
         served,
         requester,
         fetched,
-        tally: proxy.finish().unwrap(),
+        observed: proxy.finish().unwrap(),
     }
+}
+
+/// How a run through the proxy may end without a completion: the client
+/// gave up, or the updater dropped the session, and then no read request came
+/// before the request timeout.
+fn assert_expected_failure(run: &ImpairedRun) {
+    let seed = run.seed;
+    if let Some(error) = &run.fetched.error {
+        assert_eq!(error, DROP_SESSION, "seed {seed}");
+    }
+    if let Err(error) = &run.served {
+        assert!(
+            error.kind() == io::ErrorKind::TimedOut
+                && error.to_string() == "timed out waiting for a TFTP read request",
+            "seed {seed}: the updater stopped with {error:?}"
+        );
+    }
+    assert_eq!(
+        run.observed.transfer_id_changes, 0,
+        "seed {seed}: the updater changed its transfer ID"
+    );
 }
 
 /// "Transfer complete" is printed only when `serve` returns a completion, so a completion
@@ -358,10 +390,8 @@ fn reports_completion_only_after_every_byte_through_an_impaired_link() {
     let mut tally = Tally::default();
     let mut completed = 0;
     for run in &runs {
-        tally += run.tally;
-        if let Some(error) = &run.fetched.error {
-            assert_eq!(error, DROP_SESSION, "seed {}", run.seed);
-        }
+        tally += run.observed.tally;
+        assert_expected_failure(run);
         let Ok(completion) = &run.served else {
             continue;
         };
@@ -383,6 +413,64 @@ fn reports_completion_only_after_every_byte_through_an_impaired_link() {
         tally.lost > 0 && tally.duplicated > 0 && tally.delayed > 0,
         "{summary}"
     );
+}
+
+/// A copy of a DATA block that arrives after the next block, and a stale ACK
+/// that reaches the updater after a newer one, on every run.
+#[test]
+fn completes_with_every_byte_when_a_block_or_an_ack_arrives_out_of_order() {
+    let image = image(4 * 512 + 100);
+    for reorder in [Reorder::Data(2), Reorder::Ack(2)] {
+        let run = serve_through_proxy(&image, Impairment::NONE, 0, Some(reorder));
+        assert_eq!(run.observed.tally.reordered, 1, "{reorder:?}: {run:?}");
+        assert_eq!(run.observed.transfer_id_changes, 0, "{reorder:?}");
+        let completion = run.served.as_ref().expect("a completion");
+        assert_eq!(completion.requester, run.requester, "{reorder:?}");
+        assert!(run.fetched.complete, "{reorder:?}");
+        assert!(run.fetched.bytes == image.bytes(), "{reorder:?}");
+        assert_eq!(run.fetched.error, None, "{reorder:?}");
+    }
+}
+
+/// The updater has finished only when the requester acknowledges the last
+/// block: while that ACK is missing, it keeps resending the block.
+#[test]
+fn completes_only_when_the_last_block_is_acknowledged() {
+    let (listener, transfer) = (loopback_socket(), loopback_socket());
+    let listener_address = listener.local_addr().unwrap();
+    let image = image(2 * 512 + 7);
+    let resend = Duration::from_millis(200);
+    thread::scope(|scope| {
+        let server =
+            scope.spawn(|| tftp::serve(&listener, &transfer, &image, timing(resend), &mut |_| {}));
+        let client = loopback_socket();
+        client.send_to(READ_REQUEST, listener_address).unwrap();
+        let mut received = Vec::new();
+        let (last, from) = loop {
+            let (packet, from) = receive(&client);
+            assert_eq!(packet[..2], [0, 3]);
+            received.extend_from_slice(&packet[4..]);
+            if packet.len() < 4 + 512 {
+                break (packet, from);
+            }
+            acknowledge(&client, from, u16::from_be_bytes([packet[2], packet[3]]));
+        };
+        assert_eq!(u16::from_be_bytes([last[2], last[3]]), 3);
+        assert!(received == image.bytes(), "the image arrived changed");
+
+        // The client holds every byte, but has not acknowledged the last block.
+        thread::sleep(resend / 2);
+        assert!(!server.is_finished(), "completed before the last ACK");
+        let (resent, resent_from) = receive(&client);
+        assert_eq!(resent, last, "the last block, resent");
+        assert_eq!(resent_from, from);
+        assert!(!server.is_finished(), "completed before the last ACK");
+
+        acknowledge(&client, from, 3);
+        let completion = server.join().unwrap().expect("a completion");
+        assert_eq!(completion.requester, client.local_addr().unwrap());
+        assert_eq!(completion.acknowledged_by, client.local_addr().unwrap());
+    });
 }
 
 #[test]

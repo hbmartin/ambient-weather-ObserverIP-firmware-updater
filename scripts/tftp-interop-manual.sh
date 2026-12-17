@@ -30,7 +30,16 @@ case "$client" in
             echo "$0: install u-boot-qemu or set UBOOT_BIOS" >&2
             exit 1
         }
-        export OBSERVERIP_INTEROP_COMMAND="python3 -I scripts/uboot-tftp-client.py {server} '{output}'"
+        command -v python3 >/dev/null || {
+            echo "$0: install python3, which drives U-Boot's console" >&2
+            exit 1
+        }
+        # The test runs the command in a directory of its own with the CLI's
+        # address, its port (69, which U-Boot always uses) and the file to
+        # write as $1, $2 and $3.
+        export UBOOT_DRIVER="$PWD/scripts/uboot-tftp-client.py"
+        # shellcheck disable=SC2016 # sh -c expands these, not this script.
+        export OBSERVERIP_INTEROP_COMMAND='python3 -I "$UBOOT_DRIVER" "$1" "$3"'
         ;;
     *)
         echo "usage: $0 [uboot]" >&2
@@ -38,6 +47,7 @@ case "$client" in
         ;;
 esac
 
+cargo fetch --locked
 cargo test -p ambient-weather-observerip-firmware-updater --test cli --no-run
 scripts/netns-run.sh cargo test --offline -p ambient-weather-observerip-firmware-updater \
     --test cli tftp_clients -- --include-ignored --nocapture
