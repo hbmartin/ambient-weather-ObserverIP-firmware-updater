@@ -590,10 +590,14 @@ fn ctrl_c_saves_the_flash_state_and_prints_the_summary() {
         }
     }
     let status = loop {
-        if let Some(status) = run.0.try_wait().expect("wait for the run") {
+        let exited = run.0.try_wait().expect("wait for the run");
+        // An exit seen after the deadline came too late, even if it is there now.
+        let Ok(left) = time_left(deadline) else {
+            panic!("the run closed stderr but did not exit in time after Ctrl-C; stderr:\n{rest}");
+        };
+        if let Some(status) = exited {
             break status;
         }
-        let left = time_left(deadline).expect("the run closed stderr but did not exit");
         thread::sleep(left.min(Duration::from_millis(10)));
     };
     assert!(status.success(), "{status}: {rest}");
