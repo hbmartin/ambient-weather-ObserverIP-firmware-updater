@@ -1,0 +1,146 @@
+//! Classic pcap files of Ethernet frames, which Wireshark and tcpdump read.
+//!
+//! Each record's time is the station's clock, so a capture starts at the Unix
+//! epoch. See [pcap-savefile(5)](https://www.tcpdump.org/manpages/pcap-savefile.5.html).
+
+use std::io::{self, Read, Write};
+use std::time::Duration;
+
+/// The file's magic number for microsecond times, written little-endian.
+const MAGIC: u32 = 0xA1B2_C3D4;
+/// `LINKTYPE_ETHERNET`.
+const ETHERNET: u32 = 1;
+/// The longest frame a record holds whole.
+const SNAPSHOT_LENGTH: u32 = 65_535;
+
+/// Writes frames to a pcap file.
+#[derive(Debug)]
+pub struct Writer<W: Write> {
+    out: W,
+}
+
+impl<W: Write> Writer<W> {
+    /// Writes the file header to `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from writing.
+    pub fn new(mut out: W) -> io::Result<Self> {
+        let mut header = Vec::with_capacity(24);
+        header.extend(MAGIC.to_le_bytes());
+        header.extend(2_u16.to_le_bytes());
+        header.extend(4_u16.to_le_bytes());
+        // The time zone offset and the time accuracy, both 0.
+        header.extend([0; 8]);
+        header.extend(SNAPSHOT_LENGTH.to_le_bytes());
+        header.extend(ETHERNET.to_le_bytes());
+        out.write_all(&header)?;
+        Ok(Self { out })
+    }
+
+    /// Writes `frame`, seen at `at` on the station's clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from writing, or [`io::ErrorKind::InvalidInput`] for a
+    /// time past 2106 or a frame longer than the snapshot length.
+    pub fn write(&mut self, at: Duration, frame: &[u8]) -> io::Result<()> {
+        let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidInput, what.to_owned());
+        let seconds = u32::try_from(at.as_secs()).map_err(|_| invalid("a time past 2106"))?;
+        let length = u32::try_from(frame.len())
+            .ok()
+            .filter(|&length| length <= SNAPSHOT_LENGTH)
+            .ok_or_else(|| invalid("a frame longer than the snapshot length"))?;
+        let mut record = Vec::with_capacity(16 + frame.len());
+        record.extend(seconds.to_le_bytes());
+        record.extend(at.subsec_micros().to_le_bytes());
+        record.extend(length.to_le_bytes());
+        record.extend(length.to_le_bytes());
+        record.extend(frame);
+        self.out.write_all(&record)
+    }
+
+    /// Flushes what was written.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from flushing.
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// Reads every record of a pcap file that [`Writer`] wrote: each frame and
+/// its time. A record cut short at the end, as by a writer that is still
+/// running, is left out.
+///
+/// # Errors
+///
+/// Returns the error from reading, or [`io::ErrorKind::InvalidData`] for a
+/// file that is not a little-endian Ethernet capture with microsecond times.
+pub fn read(mut input: impl Read) -> io::Result<Vec<(Duration, Vec<u8>)>> {
+    let mut bytes = Vec::new();
+    input.read_to_end(&mut bytes)?;
+    let word = |at: usize| {
+        bytes
+            .get(at..at + 4)
+            .map(|word| u32::from_le_bytes(word.try_into().expect("four bytes")))
+    };
+    if word(0) != Some(MAGIC) || word(20) != Some(ETHERNET) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a little-endian Ethernet pcap file with microsecond times",
+        ));
+    }
+    let mut records = Vec::new();
+    let mut at = 24;
+    while let (Some(seconds), Some(micros), Some(length)) = (word(at), word(at + 4), word(at + 8)) {
+        let start = at + 16;
+        let Some(frame) = usize::try_from(length)
+            .ok()
+            .and_then(|length| bytes.get(start..start + length))
+        else {
+            break;
+        };
+        let time =
+            Duration::from_secs(u64::from(seconds)) + Duration::from_micros(u64::from(micros));
+        records.push((time, frame.to_vec()));
+        at = start + frame.len();
+    }
+    Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_read_back_with_their_times() {
+        let mut writer = Writer::new(Vec::new()).expect("header");
+        let first = Duration::from_millis(1_500);
+        let second = Duration::new(3, 250_000);
+        writer.write(first, &[1; 60]).expect("write");
+        writer.write(second, &[2; 1514]).expect("write");
+        let bytes = writer.out;
+        assert_eq!(bytes.len(), 24 + 16 + 60 + 16 + 1514);
+        assert_eq!(bytes[..4], [0xD4, 0xC3, 0xB2, 0xA1]);
+        assert_eq!(
+            read(&bytes[..]).expect("read"),
+            [(first, vec![1; 60]), (second, vec![2; 1514])]
+        );
+        // A record cut short is left out.
+        assert_eq!(read(&bytes[..bytes.len() - 1]).expect("read").len(), 1);
+        assert_eq!(
+            read(&bytes[1..]).expect_err("no header").kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn a_frame_past_the_snapshot_length_is_refused() {
+        let mut writer = Writer::new(Vec::new()).expect("header");
+        let frame = vec![0; 65_536];
+        let error = writer.write(Duration::ZERO, &frame).expect_err("refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+}

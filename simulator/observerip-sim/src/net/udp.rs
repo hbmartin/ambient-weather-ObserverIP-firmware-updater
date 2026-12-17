@@ -6,14 +6,20 @@
 //! program's datagrams from a router port of its own, the program's own port
 //! when no other program holds it, and remembers the pairing. Datagrams the
 //! module sends to that router port, unicast or broadcast, go back to the host
-//! program. They leave the host from the forward for the module port they came
-//! from, as a port forward answers, or else from a host socket the relay opens
-//! for that module port. A host program can answer to the address it heard
-//! from, and the router passes that on to the same module port.
+//! program. They leave the host from the forward the program sent to, when
+//! they come from that forward's module port, as a port forward answers.
+//! Otherwise they leave from another forward at that host address for the
+//! module port they came from, or else from a host socket the relay opens for
+//! that module port and closes once it goes unused. A host program can answer
+//! to the address it heard from, and the router passes that on to the same
+//! module port.
+//!
+//! A forward needs a specific host address, not a wildcard one, because the
+//! module's answers leave from the address the program reached.
 
 use std::collections::BTreeSet;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
 use smoltcp::iface::{SocketHandle, SocketSet};
@@ -32,8 +38,8 @@ const RECEIVE_BUDGET: usize = 32;
 /// Datagrams and bytes each router port queues in each direction.
 const QUEUED_DATAGRAMS: usize = 32;
 const QUEUED_BYTES: usize = 32 * 1024;
-/// How long a host program's router port lasts without a datagram either way,
-/// on the station's clock.
+/// How long a host program's router port, or a host socket the relay opened,
+/// lasts without a datagram either way, on the station's clock.
 const MAPPING_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Where a forward delivers host datagrams on the virtual LAN.
@@ -54,8 +60,11 @@ struct HostSocket {
     module_port: u16,
     destination: UdpDestination,
     /// Whether the user asked for it, rather than the relay opening it to carry
-    /// the module's datagrams from a port with no forward.
+    /// the module's datagrams from a port with no forward. The relay closes a
+    /// socket it opened after [`MAPPING_TIMEOUT`] unused.
     forward: bool,
+    /// The last datagram either way, on the station's clock.
+    last_used: Duration,
 }
 
 /// A host program and the router port its datagrams leave from.
@@ -63,8 +72,8 @@ struct HostSocket {
 struct Mapping {
     /// Where the host program sends from.
     peer: SocketAddr,
-    /// The host address it sent to, where the module's answers come from.
-    via: IpAddr,
+    /// The forward it sent to, where the module's answers leave the host.
+    via: SocketAddr,
     router_port: u16,
     socket: SocketHandle,
     /// The last datagram either way, on the station's clock.
@@ -95,23 +104,45 @@ impl UdpRelay {
     }
 
     /// Relays datagrams that arrive at `socket` to `module_port`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] when `socket` is bound to a
+    /// wildcard address or `module_port` is 0, and otherwise the error from
+    /// setting up the socket.
     pub(super) fn forward(
         &mut self,
         socket: UdpSocket,
         module_port: u16,
         destination: UdpDestination,
     ) -> io::Result<()> {
+        let address = socket.local_addr()?;
+        if address.ip().is_unspecified() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "a UDP forward needs a specific host address, not {address}: \
+                     the module's answers leave from the address a program reached"
+                ),
+            ));
+        }
+        if module_port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a UDP forward needs a module port other than 0",
+            ));
+        }
         socket.set_nonblocking(true)?;
         if destination == UdpDestination::Broadcast {
             socket.set_broadcast(true)?;
         }
-        let address = socket.local_addr()?;
         self.sockets.push(HostSocket {
             socket,
             address,
             module_port,
             destination,
             forward: true,
+            last_used: Duration::ZERO,
         });
         Ok(())
     }
@@ -132,7 +163,7 @@ impl UdpRelay {
     ) {
         for index in 0..self.sockets.len() {
             for _ in 0..RECEIVE_BUDGET {
-                let host = &self.sockets[index];
+                let host = &mut self.sockets[index];
                 let (len, peer) = match host.socket.recv_from(&mut self.buffer) {
                     Ok(received) => received,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
@@ -156,6 +187,7 @@ impl UdpRelay {
                         break;
                     }
                 };
+                host.last_used = now;
                 let dropped = |reason| Event::DatagramDropped { peer, reason };
                 let Some(module) = module else {
                     events.push(dropped("the module has no address yet"));
@@ -166,7 +198,7 @@ impl UdpRelay {
                     continue;
                 }
                 let (module_port, destination, via) =
-                    (host.module_port, host.destination, host.address.ip());
+                    (host.module_port, host.destination, host.address);
                 let Some(mapping) = self.mapping(sockets, peer, via) else {
                     events.push(dropped("the router has no free local port"));
                     continue;
@@ -193,7 +225,8 @@ impl UdpRelay {
     }
 
     /// Sends the host programs what the module sent to their router ports,
-    /// and frees router ports that went unused for [`MAPPING_TIMEOUT`].
+    /// and frees router ports and the host sockets the relay opened that went
+    /// unused for [`MAPPING_TIMEOUT`].
     pub(super) fn relay_to_host(
         &mut self,
         sockets: &mut SocketSet<'static>,
@@ -213,10 +246,11 @@ impl UdpRelay {
                 let broadcast = meta.local_address.is_some_and(|local| match local {
                     IpAddress::Ipv4(local) => local != self.router,
                 });
-                let Some(host) = self.host_socket(via, port, events) else {
+                let Some(host) = self.host_socket(via, port, now, events) else {
                     continue;
                 };
-                let host = &self.sockets[host];
+                let host = &mut self.sockets[host];
+                host.last_used = now;
                 match host.socket.send_to(&self.buffer[..len], peer) {
                     Ok(_) => events.push(Event::DatagramToHost {
                         port,
@@ -238,27 +272,37 @@ impl UdpRelay {
             }
             live
         });
+        self.sockets
+            .retain(|host| host.forward || now.saturating_sub(host.last_used) < MAPPING_TIMEOUT);
     }
 
-    /// The index of the host socket that carries the module's datagrams from `module_port`
-    /// to programs that reached the host address `via`: the forward to that
-    /// port, or a socket the relay opens at `via`, on the module's port when it
-    /// is free.
+    /// The index of the host socket that carries the module's datagrams from
+    /// `module_port` to programs that sent to the host socket `via`: `via`
+    /// itself when it relays to that port, then the first other socket at its
+    /// address that does, or else a socket the relay opens at its address, on
+    /// the module's port when that is free.
     fn host_socket(
         &mut self,
-        via: IpAddr,
+        via: SocketAddr,
         module_port: u16,
+        now: Duration,
         events: &mut Vec<Event>,
     ) -> Option<usize> {
+        let serves = |host: &HostSocket| host.module_port == module_port;
         let found = self
             .sockets
             .iter()
-            .position(|host| host.address.ip() == via && host.module_port == module_port);
+            .position(|host| host.address == via && serves(host))
+            .or_else(|| {
+                self.sockets
+                    .iter()
+                    .position(|host| host.address.ip() == via.ip() && serves(host))
+            });
         if found.is_some() {
             return found;
         }
-        let opened = UdpSocket::bind((via, module_port))
-            .or_else(|_| UdpSocket::bind((via, 0)))
+        let opened = UdpSocket::bind((via.ip(), module_port))
+            .or_else(|_| UdpSocket::bind((via.ip(), 0)))
             .and_then(|socket| {
                 socket.set_nonblocking(true)?;
                 let address = socket.local_addr()?;
@@ -268,6 +312,7 @@ impl UdpRelay {
                     module_port,
                     destination: UdpDestination::Module,
                     forward: false,
+                    last_used: now,
                 })
             });
         match opened {
@@ -277,7 +322,7 @@ impl UdpRelay {
             }
             Err(error) => {
                 events.push(Event::UdpFailed {
-                    address: SocketAddr::new(via, module_port),
+                    address: SocketAddr::new(via.ip(), module_port),
                     error: error.to_string(),
                 });
                 None
@@ -285,13 +330,13 @@ impl UdpRelay {
         }
     }
 
-    /// The router port for `peer` reaching the host address `via`, opening
+    /// The router port for `peer` reaching the host socket `via`, opening
     /// one if it has none.
     fn mapping(
         &mut self,
         sockets: &mut SocketSet<'static>,
         peer: SocketAddr,
-        via: IpAddr,
+        via: SocketAddr,
     ) -> Option<&mut Mapping> {
         if let Some(index) = self
             .mappings
@@ -340,7 +385,7 @@ mod tests {
     fn a_program_keeps_its_own_port_unless_another_holds_it() {
         let mut relay = UdpRelay::new(Ipv4Addr::new(192, 0, 2, 254));
         let mut sockets = SocketSet::new(Vec::new());
-        let via = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let via = peer("127.0.0.1:5000");
         let mut port_for = |text: &str| {
             relay
                 .mapping(&mut sockets, peer(text), via)
@@ -354,10 +399,65 @@ mod tests {
     }
 
     #[test]
+    fn a_program_gets_a_router_port_for_each_forward_it_sends_to() {
+        let mut relay = UdpRelay::new(Ipv4Addr::new(192, 0, 2, 254));
+        let mut sockets = SocketSet::new(Vec::new());
+        let program = peer("192.0.2.1:25120");
+        let first = relay
+            .mapping(&mut sockets, program, peer("127.0.0.1:5000"))
+            .expect("a free port")
+            .router_port;
+        let second = relay
+            .mapping(&mut sockets, program, peer("127.0.0.1:5001"))
+            .expect("a free port")
+            .router_port;
+        assert_eq!(first, 25_120);
+        assert_eq!(second, *LOCAL_PORTS.start());
+    }
+
+    #[test]
+    fn a_wildcard_address_or_module_port_0_cannot_be_forwarded() {
+        let mut relay = UdpRelay::new(Ipv4Addr::new(192, 0, 2, 254));
+        for (address, module_port) in [("0.0.0.0:0", 25_122), ("127.0.0.1:0", 0)] {
+            let socket = UdpSocket::bind(address).expect("bind");
+            let error = relay
+                .forward(socket, module_port, UdpDestination::Module)
+                .expect_err("refused");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{address}");
+        }
+        assert_eq!(relay.forwards(), 0);
+    }
+
+    #[test]
+    fn a_socket_the_relay_opened_closes_after_the_timeout_but_a_forward_stays() {
+        let mut relay = UdpRelay::new(Ipv4Addr::new(192, 0, 2, 254));
+        let mut sockets = SocketSet::new(Vec::new());
+        let forward = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let via = forward.local_addr().expect("address");
+        relay
+            .forward(forward, 25_122, UdpDestination::Module)
+            .expect("forward");
+        let mut events = Vec::new();
+        let start = Duration::from_secs(5);
+        let opened = relay
+            .host_socket(via, 25_124, start, &mut events)
+            .expect("opened");
+        assert!(!relay.sockets[opened].forward);
+        assert_eq!(relay.sockets.len(), 2);
+
+        relay.relay_to_host(&mut sockets, start + MAPPING_TIMEOUT / 2, &mut events);
+        assert_eq!(relay.sockets.len(), 2);
+        relay.relay_to_host(&mut sockets, start + MAPPING_TIMEOUT, &mut events);
+        assert_eq!(relay.sockets.len(), 1);
+        assert_eq!(relay.forwards(), 1, "the forward stays");
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
     fn a_router_port_unused_for_the_timeout_is_freed() {
         let mut relay = UdpRelay::new(Ipv4Addr::new(192, 0, 2, 254));
         let mut sockets = SocketSet::new(Vec::new());
-        let via = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let via = peer("127.0.0.1:5000");
         let mapping = relay
             .mapping(&mut sockets, peer("192.0.2.1:25120"), via)
             .expect("a free port");

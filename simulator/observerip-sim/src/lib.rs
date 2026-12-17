@@ -16,4 +16,5 @@ pub mod flash;
 pub mod image;
 pub mod machine;
 pub mod net;
+pub mod pcap;
 pub mod periph;

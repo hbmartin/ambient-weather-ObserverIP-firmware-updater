@@ -14,7 +14,7 @@ pub use udp::UdpDestination;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::ops::RangeInclusive;
 use std::time::Duration;
@@ -28,6 +28,7 @@ use smoltcp::time::{Duration as NetDuration, Instant};
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
 
 use crate::board::Board;
+use crate::pcap;
 use crate::periph::mac::{Delivery, MAX_FRAME, MIN_FRAME};
 use dhcp::{DhcpServer, Lease, LeaseChange};
 use udp::UdpRelay;
@@ -65,6 +66,12 @@ const CONNECTION_TIMEOUT: NetDuration = NetDuration::from_secs(30);
 const RESET_GRACE: Duration = Duration::from_secs(1);
 /// Seed for the router's TCP initial sequence numbers.
 const RANDOM_SEED: u64 = 0x4F42_5345_5256_4552;
+/// Frames the wire holds for a station that has paused it. Past this the
+/// router's sockets keep what they have to send, so a UDP forward drops
+/// datagrams once its router port's queue fills. A frame the router makes in
+/// passing, such as an ARP or DHCP reply, is lost instead, as on a congested
+/// link.
+const WIRE_FRAMES: usize = 64;
 
 /// The side of the LAN where the simulated module is.
 pub trait Station {
@@ -178,6 +185,11 @@ pub enum Event {
         reason: &'static str,
     },
     /// Receiving or sending on a host UDP address failed.
+    /// Writing the capture failed, so the LAN stopped capturing.
+    CaptureFailed {
+        /// The error from writing.
+        error: String,
+    },
     UdpFailed {
         /// The host address.
         address: SocketAddr,
@@ -255,6 +267,7 @@ impl fmt::Display for Event {
                 write!(f, "dropped a datagram from {peer}: {reason}")
             }
             Self::UdpFailed { address, error } => write!(f, "UDP on {address}: {error}"),
+            Self::CaptureFailed { error } => write!(f, "capturing the wire stopped: {error}"),
         }
     }
 }
@@ -288,7 +301,10 @@ impl phy::TxToken for TxToken<'_> {
     {
         let mut frame = vec![0; len];
         let result = f(&mut frame);
-        self.0.push_back(frame);
+        // Only an answer made while receiving gets here with the wire full.
+        if self.0.len() < WIRE_FRAMES {
+            self.0.push_back(frame);
+        }
         result
     }
 }
@@ -303,7 +319,7 @@ impl phy::Device for Wire {
     }
 
     fn transmit(&mut self, _: Instant) -> Option<TxToken<'_>> {
-        Some(TxToken(&mut self.outbound))
+        (self.outbound.len() < WIRE_FRAMES).then_some(TxToken(&mut self.outbound))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -381,6 +397,8 @@ pub struct VirtualLan {
     events: Vec<Event>,
     /// The station's clock at the last poll.
     now: Duration,
+    /// Where every frame on the wire goes, both ways.
+    capture: Option<pcap::Writer<Box<dyn Write + Send>>>,
 }
 
 impl fmt::Debug for VirtualLan {
@@ -390,6 +408,7 @@ impl fmt::Debug for VirtualLan {
             .field("forwards", &self.forwards.len())
             .field("connections", &self.connections.len())
             .field("udp_forwards", &self.udp.forwards())
+            .field("capturing", &self.capture.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -431,6 +450,7 @@ impl VirtualLan {
             next_port: *LOCAL_PORTS.start(),
             events: Vec::new(),
             now: Duration::ZERO,
+            capture: None,
         }
     }
 
@@ -453,12 +473,15 @@ impl VirtualLan {
 
     /// Relays datagrams that arrive at `socket` to `module_port` on the
     /// virtual LAN, at the module's leased address or as a broadcast. The
-    /// module's datagrams back to the sender's router port return to the sender.
+    /// module's datagrams back to the sender's router port return to the
+    /// sender, from `socket` when they come from `module_port`.
     ///
     /// # Errors
     ///
-    /// Returns the error from making the socket non-blocking or, for a
-    /// broadcast forward, from allowing broadcasts.
+    /// Returns [`io::ErrorKind::InvalidInput`] when `socket` is bound to a
+    /// wildcard address or `module_port` is 0. Otherwise returns the error from
+    /// making the socket non-blocking or, for a broadcast forward, from
+    /// allowing broadcasts.
     pub fn forward_udp(
         &mut self,
         socket: UdpSocket,
@@ -466,6 +489,32 @@ impl VirtualLan {
         destination: UdpDestination,
     ) -> io::Result<()> {
         self.udp.forward(socket, module_port, destination)
+    }
+
+    /// Writes every frame on the wire from now on to `out` as a pcap file,
+    /// timed by the station's clock: the station's frames as the router takes
+    /// them, and the router's as the station takes them. A write that fails
+    /// stops the capture with [`Event::CaptureFailed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from writing the file header.
+    pub fn capture(&mut self, out: Box<dyn Write + Send>) -> io::Result<()> {
+        self.capture = Some(pcap::Writer::new(out)?);
+        Ok(())
+    }
+
+    /// Writes `frame` to the capture, if there is one.
+    fn record(&mut self, frame: &[u8]) {
+        let Some(capture) = &mut self.capture else {
+            return;
+        };
+        if let Err(error) = capture.write(self.now, frame) {
+            self.capture = None;
+            self.events.push(Event::CaptureFailed {
+                error: error.to_string(),
+            });
+        }
     }
 
     /// The address the module holds a lease on, if any.
@@ -488,11 +537,16 @@ impl VirtualLan {
         // A lease that ran out by now is free for the requests below.
         let mut changes: Vec<LeaseChange> = self.dhcp.expire(now).into_iter().collect();
         for frame in station.take_transmitted_frames() {
+            self.record(&frame);
             let Some(handled) = self.dhcp.handle(&frame, now) else {
                 self.wire.inbound.push_back(frame);
                 continue;
             };
-            self.wire.outbound.extend(handled.reply);
+            if let Some(reply) = handled.reply
+                && self.wire.outbound.len() < WIRE_FRAMES
+            {
+                self.wire.outbound.push_back(reply);
+            }
             changes.extend(handled.change);
         }
         self.events
@@ -520,6 +574,15 @@ impl VirtualLan {
         // A queued ARP reply can let a pending reset go out on its final poll.
         self.reap_closed_sockets();
         self.deliver(station);
+        // So that a reader sees each poll's frames while the run goes on.
+        if let Some(capture) = &mut self.capture
+            && let Err(error) = capture.flush()
+        {
+            self.capture = None;
+            self.events.push(Event::CaptureFailed {
+                error: error.to_string(),
+            });
+        }
     }
 
     /// Offers queued frames to `station` until it pauses the wire.
@@ -531,7 +594,9 @@ impl VirtualLan {
             if station.receive_frame(frame) == Delivery::Paused {
                 break;
             }
-            self.wire.outbound.pop_front();
+            if let Some(frame) = self.wire.outbound.pop_front() {
+                self.record(&frame);
+            }
         }
     }
 
@@ -1754,6 +1819,88 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_leaves_from_the_forward_the_program_sent_to() {
+        let mut setup = Setup::leased(Behavior::Silent);
+        let (_, first) = udp_forward(&mut setup, ECHO_PORT, UdpDestination::Module);
+        let (client, second) = udp_forward(&mut setup, ECHO_PORT, UdpDestination::Module);
+        // A connected socket hears only the address it is connected to.
+        client.connect(second).expect("connect");
+        client.send(b"second").expect("send");
+        let mut answer = None;
+        assert!(
+            setup.run(5_000, |_, _| {
+                let mut buffer = [0; 64];
+                if let Ok(len) = client.recv(&mut buffer) {
+                    answer = Some(buffer[..len].to_vec());
+                }
+                answer.is_some()
+            }),
+            "no answer from {second}; the first forward is {first}"
+        );
+        assert_eq!(answer.as_deref(), Some(&b"second"[..]));
+    }
+
+    /// A writer whose bytes a test can read while the LAN holds it.
+    #[derive(Clone, Default)]
+    struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The UDP source and destination ports and payload of an Ethernet frame.
+    fn udp_of(frame: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
+        let ethernet = EthernetFrame::new_checked(frame).ok()?;
+        let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
+        (ip.next_header() == IpProtocol::Udp).then_some(())?;
+        let udp = UdpPacket::new_checked(ip.payload()).ok()?;
+        Some((udp.src_port(), udp.dst_port(), udp.payload().to_vec()))
+    }
+
+    #[test]
+    fn a_capture_holds_the_frames_both_ways_with_the_station_clock() {
+        let mut setup = Setup::leased(Behavior::Silent);
+        let capture = Shared::default();
+        setup
+            .lan
+            .capture(Box::new(capture.clone()))
+            .expect("capture");
+        let started = setup.clock;
+        let (client, forward) = udp_forward(&mut setup, ECHO_PORT, UdpDestination::Module);
+        client.send_to(b"hello", forward).expect("send");
+        receive_datagram(&mut setup, &client);
+        let ended = setup.clock;
+
+        let bytes = capture.0.lock().expect("lock").clone();
+        let records = crate::pcap::read(&bytes[..]).expect("a capture");
+        let client_port = client.local_addr().expect("address").port();
+        let request = records
+            .iter()
+            .position(|(_, frame)| {
+                udp_of(frame) == Some((client_port, ECHO_PORT, b"hello".to_vec()))
+            })
+            .expect("the request to the module");
+        let answer = records
+            .iter()
+            .position(|(_, frame)| {
+                udp_of(frame) == Some((ECHO_PORT, client_port, b"hello".to_vec()))
+            })
+            .expect("the module's answer");
+        assert!(request < answer);
+        assert!(
+            records.iter().all(|(at, _)| (started..=ended).contains(at)),
+            "{started:?}..={ended:?}"
+        );
+    }
+
+    #[test]
     fn a_broadcast_forward_reaches_the_module_and_its_broadcast_answer_comes_back() {
         let mut setup = Setup::leased(Behavior::Silent);
         let (client, forward) = udp_forward(&mut setup, ANNOUNCE_PORT, UdpDestination::Broadcast);
@@ -1838,6 +1985,75 @@ mod tests {
             .expect("send");
         assert!(setup.run(1_000, |lan, _| dropped(lan, "one Ethernet frame")));
         assert!(setup.module.datagrams.is_empty());
+    }
+
+    /// The UDP frames to `port` among `frames`.
+    fn udp_frames_to(frames: &[Vec<u8>], port: u16) -> usize {
+        frames
+            .iter()
+            .filter(|frame| {
+                EthernetFrame::new_checked(&frame[..])
+                    .ok()
+                    .and_then(|ethernet| {
+                        let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
+                        (ip.next_header() == IpProtocol::Udp).then_some(())?;
+                        Some(UdpPacket::new_checked(ip.payload()).ok()?.dst_port())
+                    })
+                    == Some(port)
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_paused_station_holds_the_wire_to_its_limit_and_a_forward_then_drops() {
+        let mut setup = Setup::leased(Behavior::Silent);
+        // One round trip first, so the router knows the module's MAC address.
+        let (client, echo) = udp_forward(&mut setup, ECHO_PORT, UdpDestination::Module);
+        client.send_to(b"hello", echo).expect("send");
+        receive_datagram(&mut setup, &client);
+        let (client, forward) = udp_forward(&mut setup, OTHER_PORT, UdpDestination::Module);
+        setup.lan.take_events();
+        let heard = setup.module.heard.len();
+
+        setup.module.paused = true;
+        // Batches small enough that the host's own socket buffer drops none.
+        // Each datagram is either accepted toward the module or dropped with
+        // an event.
+        let is_accepted = |event: &Event| matches!(event, Event::DatagramToModule { .. });
+        let is_dropped = |event: &Event| {
+            matches!(event, Event::DatagramDropped { reason, .. }
+                if reason.contains("queue toward the module is full"))
+        };
+        let mut events = Vec::new();
+        let mut sent = 0;
+        for batch in 0..5_u8 {
+            for index in 0..32_u8 {
+                client.send_to(&[batch, index], forward).expect("send");
+                sent += 1;
+            }
+            assert!(
+                setup.run(1_000, |lan, _| {
+                    events.extend(lan.take_events());
+                    events
+                        .iter()
+                        .filter(|event| is_accepted(event) || is_dropped(event))
+                        .count()
+                        == sent
+                }),
+                "{events:?}"
+            );
+        }
+        assert_eq!(setup.lan.wire.outbound.len(), WIRE_FRAMES);
+        let accepted = events.iter().filter(|event| is_accepted(event)).count();
+        assert!(events.iter().any(is_dropped), "{events:?}");
+
+        // Once the station takes frames again, every datagram the forward
+        // accepted reaches it.
+        setup.module.paused = false;
+        assert!(setup.run(5_000, |_, module| {
+            udp_frames_to(&module.heard[heard..], OTHER_PORT) == accepted
+        }));
+        assert!(setup.lan.wire.outbound.is_empty());
     }
 
     #[test]

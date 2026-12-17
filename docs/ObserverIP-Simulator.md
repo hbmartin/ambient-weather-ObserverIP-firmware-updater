@@ -52,8 +52,9 @@ The upgrade checks the entire 16 KiB boot sector against the two known earlier s
 | `--boot-image PATH` | Use a real boot loader below `0x6000` instead of the built-in shim |
 | `--break ADDR`, `--trace N` | Stop before ADDR and print the last N executed instructions or interrupt entries with registers |
 | `--forward [HOST:]PORT:MODULE_PORT` | Attach the module to the virtual LAN and forward TCP connections to HOST:PORT (HOST defaults to `127.0.0.1`; brackets for IPv6) to MODULE_PORT on the module. Repeatable. Port 0 picks a free port, which the first stderr line reports. Keeps the run to real time. |
-| `--forward-udp [HOST:]PORT:MODULE_PORT[:broadcast]` | Attach the module to the virtual LAN and relay datagrams sent to HOST:PORT to MODULE_PORT on the module, at its leased address or, with `:broadcast`, at `255.255.255.255`. The module's answers come back to the sender. Repeatable. See [UDP forwards](#udp-forwards). Keeps the run to real time. |
-| `--lan ROUTER/PREFIX` | The virtual router's address and prefix (default `192.168.0.1/24`). The module's lease is host 100 of that network. Only private (RFC 1918) and benchmarking (`198.18.0.0/15`) networks are accepted. |
+| `--forward-udp [HOST:]PORT:MODULE_PORT[:broadcast]` | Attach the module to the virtual LAN and relay datagrams sent to HOST:PORT to MODULE_PORT on the module, at its leased address or, with `:broadcast`, at `255.255.255.255`. HOST must be a specific address, not a wildcard such as `0.0.0.0`. The module's answers come back to the sender from the forward it sent to. Repeatable. See [UDP forwards](#udp-forwards). Keeps the run to real time. |
+| `--lan ROUTER/PREFIX` | The virtual router's address and prefix (default `192.168.0.1/24`). The module's lease is host 100 of that network. The whole network must lie inside a private range (RFC 1918: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) or the benchmarking range (RFC 2544: `198.18.0.0/15`), so `192.168.0.1/16` is accepted and `192.168.0.1/15` is not. Needs `--forward` or `--forward-udp`. |
+| `--capture PATH` | Write every frame on the virtual LAN's wire, both ways, to PATH as a pcap file, which Wireshark and tcpdump read. Each frame's time is the simulated clock, from 0. Needs `--forward` or `--forward-udp`. |
 | `--mac XX-XX-XX-XX-XX-XX` | The MAC address the module finds in MACAR, written in the order its octets go on the wire (default all zero). See [The MAC address](#the-mac-address). |
 | `--receive-ring-end skip\|fault\|drop\|halt` | What the TOE does with a received packet that does not fit before the end of its receive ring (default `skip`). See [The receive ring end](#the-receive-ring-end). |
 
@@ -173,19 +174,19 @@ The LAN polls once per millisecond of simulated time and uses the simulated cloc
 
 `--forward-udp` binds a host UDP socket and relays each datagram that arrives there into the LAN, from the router to the module port: at the module's leased address, or at `255.255.255.255` in a frame to every station with `:broadcast`. Before the module has its lease, the router drops host datagrams and says so on stderr. It also drops one too long for a single Ethernet frame, because it doesn't fragment.
 
-The router sends each host program's datagrams from a router port of its own: the program's own source port, unless another host program already has it, and otherwise a free port from 49152 up. A datagram the module sends to that router port, unicast or broadcast, goes back to that program. It leaves the host from the forward for the module port it came from, so the program sees the module's own port, as it would on a LAN. If the module answers from a port with no forward, the relay opens a host socket on that port at the same host address, or on a free port if that one is taken, and the program's datagrams to it go to that module port. A program's router port is freed after 120 s of simulated time with no datagram either way. Each host socket hands the router at most 32 datagrams per poll.
+The router sends each host program's datagrams from a router port of its own: the program's own source port, unless another host program already has it, and otherwise a free port from 49152 up. A datagram the module sends to that router port, unicast or broadcast, goes back to that program. When it comes from the module port of the forward the program sent to, it leaves the host from that forward, so the program hears the answer from the address and port it sent to, as through a port forward. A forward such as `127.0.0.1:5000:25122` therefore answers from `127.0.0.1:5000`. When it comes from another module port, it leaves from the first other forward at that host address for that port. If there is none, the relay opens a host socket at the same host address, on the module's port or on a free port if that one is taken, and the program's datagrams to it go to that module port. That is why a forward needs a specific host address: a wildcard bind would not say which address to answer from. A program's router port, and a host socket the relay opened, close after 120 s of simulated time with no datagram either way. The forwards themselves stay open. Each host socket hands the router at most 32 datagrams per poll.
 
-The image answers a Search with a broadcast to the request's source port (see the [UDP reference](ObserverIP-UDP-Reference.md#asix-discovery)), so the CLI's discovery works through `--forward-udp` alone. The CLI also sends its Upgrade request to the address inside that reply, and gives its own address to the module as the TFTP server. To run it against the simulator, the virtual LAN has to be reachable at its own addresses from the host. On macOS, mirror it on `198.18.0.0/24` with two loopback aliases, which last until the next restart:
+The wire holds at most 64 frames for a module that has stopped taking them. Past that, the router keeps what it has to send in its sockets, and a forward drops datagrams, saying so on stderr, once its router port's queue of 32 is full. A frame the router makes in passing, such as an ARP or DHCP reply, is lost while the wire is full.
+
+The image answers a Search with a broadcast to the request's source port (see the [UDP reference](ObserverIP-UDP-Reference.md#asix-discovery)), so the CLI's discovery works through one `--forward-udp` alone, on loopback:
 
 ```sh
-sudo ifconfig lo0 alias 198.18.0.1/32
-sudo ifconfig lo0 alias 198.18.0.100/32
 target/release/observerip-sim run WH26x2_v4.6.2_0xB064B0E2.bin --mac 00-0E-C6-00-00-01 \
-    --lan 198.18.0.1/24 \
-    --forward-udp 198.18.0.100:25122:25122:broadcast \
-    --forward-udp 198.18.0.100:25124:25124
-observerip discover --broadcast 198.18.0.100
+    --lan 198.18.0.1/24 --forward-udp 127.0.0.1:25122:25122:broadcast
+observerip discover --broadcast 127.0.0.1
 ```
+
+An update is different. The CLI sends its Upgrade request to the address inside the Search reply, and gives its own address to the module as the TFTP server, so the virtual LAN has to be reachable at its own addresses from the host. The `asix_cli` update test gets them only on Linux, in the network namespace of `scripts/netns-run.sh`, which has `198.18.0.1` and `198.18.0.100` on its loopback and nothing that reaches a real LAN (see [Verification](#verification)).
 
 Never point the CLI at the default `192.168.0.100` from the host: that address may belong to a device on a real LAN.
 
@@ -283,9 +284,23 @@ Times differ between the two columns for reasons other than the CPU. The module'
 
 ## Verification
 
+The firmware suite runs the image in process and needs no network:
+
 ```sh
 OBSERVERIP_FIRMWARE=/path/to/WH26x2_v4.6.2_0xB064B0E2.bin \
-    cargo test --release -p observerip-sim -- --include-ignored
+    cargo test --release -p observerip-sim -- --include-ignored --skip the_cli
+```
+
+`asix_cli` runs the workspace's CLI against the simulator, and only where the CLI cannot reach a real LAN. On macOS its discovery test runs the CLI in the sandbox from `scripts/localhost-only.sb`, and its update test refuses to run. On Linux both run in the namespaces of `scripts/netns-run.sh`, which have no internet route, so fetch and build first:
+
+```sh
+cargo fetch --locked
+cargo build --release --locked --bin observerip
+cargo test --release -p observerip-sim --test asix_cli --no-run
+OBSERVERIP_FIRMWARE=/path/to/WH26x2_v4.6.2_0xB064B0E2.bin \
+    OBSERVERIP_CLI="$PWD/target/release/observerip" \
+    scripts/netns-run.sh cargo test --offline --release -p observerip-sim \
+    --test asix_cli -- --include-ignored
 ```
 
 | Test | Checks |
@@ -295,7 +310,7 @@ OBSERVERIP_FIRMWARE=/path/to/WH26x2_v4.6.2_0xB064B0E2.bin \
 | `ucsim_differential` | 40 seeds of random instruction sequences match µCsim step by step |
 | `asix_udp` | An in-process boot with `--mac 00-0E-C6-00-00-01` answers each Search, unicast or broadcast and from source port 25120 or 40000, with one broadcast from port 25122 to the request's source port. Its payload equals `tests/fixtures/search-reply-4.6.2.bin`, which the CLI's own tests also read. |
 | `asix_upgrade` | In-process boots send the CLI's **Upgrade request** (`tests/fixtures/upgrade-request-4.6.2.bin`) and damaged copies of it. The image answers with the request as type `0x06`, saves the host address and at most 63 bytes of the file name in a valid configuration block, changes no other field, marks internal RAM `0x31` with `asix`, reboots by software, and reads the block back from flash after the reboot: the test clears the RAM copy first. It ignores a request for another MAC address, with another signature, of 32, 9 or 194 bytes, or to UDP 25122, and every other request type on both ports: no ASIX datagram to any port, reboot or flash write, then or in the 300 ms after. It takes a request with another name, a broadcast one, and one of 33 bytes. A Set request changes the TFTP server and file name in its answer, RAM and flash, and reboots only with bit 0 of byte 9 set. A Reset request restores both, and reboots only with that bit set. Reboot and the version request get their answers. The web server's forms do not take a TFTP server or file name, and a POST of them to the Live Data page gets a connection reset. See [What the 4.6.2 image does with ASIX requests](ObserverIP-UDP-Reference.md#what-the-462-image-does-with-asix-requests). |
-| `asix_cli` | The workspace's `observerip` CLI against an `observerip-sim run` on the `198.18.0.0/24` mirror (needs the two host addresses above; on Linux, add them to `lo` in a network namespace of your own, such as `unshare -rn`). `discover` prints `00:0E:C6:00:00:01`, `198.18.0.100` and an empty name. `update` sends its 164-byte request, the image answers it with identifier 0x06 to port 25125, reboots by software and comes back up, and the CLI hears no TFTP read request, because the built-in shim has no loader. The `update` case binds UDP 69 on `198.18.0.1`, which macOS allows only to root, and fails with instructions otherwise. To run it there, build the CLI and the test binary as yourself, then run only the test binary as root with `OBSERVERIP_CLI` naming the CLI, so that no Cargo runs as root. |
+| `asix_cli` | The workspace's `observerip` CLI against an `observerip-sim run` on `198.18.0.0/24`, both as real processes. `discover --broadcast 127.0.0.1`, through one broadcast forward on loopback, prints `00:0E:C6:00:00:01`, `198.18.0.100` and an empty name, and only its 9-byte Searches reach the module. `update` runs only in the Linux namespace, with `--capture`. On the wire, the image answers the CLI's 164-byte request with the same bytes as type `0x06`, to port 25125. It reboots by software and comes back up, and from boot until 10 s after it is up again it sends nothing to a TFTP port, because the built-in shim has no loader. The CLI is still waiting for a read request. |
 | `livedata` | A cold boot with `--forward 127.0.0.1:0:80` and `--mac` takes the DHCP lease under that address and serves the whole of `/livedata.htm`, ending in `</html>`, with the `CurrTime` field. `img/1.jpg`, `axcss0.css` and `axjs0.js` match the image's own bytes, and ten 1200-byte requests are each served whole. An in-process run stores frames that the image ignores until a 1200-byte request cannot fit before the end of the receive ring. With `skip`, the TOE writes a skip record and the page is served whole. With `fault`, the run stops at that request. Two more in-process runs filter the TCP segments the router sends the image, so each shows one trigger of the stop after a watchdog reset (see [Open questions](#open-questions)). In the first, the reset comes while three clients keep requesting the page. After it, only segments of connections the image has not seen reach it. The image reboots once. Right after the reboot, before the run goes on, the test opens one more connection, so the router always has a connection the image has not seen to forward while the image waits for DHCP. The rebooted image takes only those connections' SYNs and stops at a TCP transmit record of length 0 before its DHCP request completes. No page is served from a connection accepted after the reset. In the second, the test holds the router's FIN on a page's connection back from the image, then resets it while that FIN awaits acknowledgment. Only the FIN's retransmissions reach the rebooted image, and the run stops the same way. A synthetic program, which needs no image, checks that the in-process harness keeps the console output and the reset of a step that faults between LAN polls. |
 
 The lockstep tests need `ucsim_51` from SDCC. The [µCsim probe](ObserverIP-uCsim-POC.md) reports 169,358 instructions because µCsim counts the breakpoint hit as an instruction.
