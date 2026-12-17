@@ -1,15 +1,15 @@
 //! Boots the stock 4.6.2 image on the virtual LAN and fetches its live data page
-//! and the files it loads through a forwarded port, serves a large request that
-//! does not fit before the end of the TOE's receive ring, and recovers from a
-//! watchdog reset with requests in flight. Requires OBSERVERIP_FIRMWARE naming the
-//! vendor image.
+//! and the files it loads through a forwarded port, and serves a large request
+//! that does not fit before the end of the TOE's receive ring. Two runs pin an
+//! open question: after a watchdog reset, with requests in flight or with a
+//! connection still closing, the rebooted image answers TCP before it has its
+//! lease with a transmit record of length 0, and the run stops there. Requires
+//! OBSERVERIP_FIRMWARE naming the vendor image.
 
-use std::collections::BTreeSet;
-use std::env;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,17 +17,20 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use observerip_sim::board::{Board, Reset, SystemClock};
+use observerip_sim::board::{Board, Fault, Reset, SystemClock};
 use observerip_sim::boot::BootRegion;
 use observerip_sim::image::FirmwareImage;
 use observerip_sim::machine::{Machine, StepError};
-use observerip_sim::net::{DEFAULT_LEASE, Event, VirtualLan};
+use observerip_sim::net::{self, DEFAULT_LEASE, Event, VirtualLan};
 use observerip_sim::periph::mac::Delivery;
 use observerip_sim::periph::toe::RingEnd;
 
 #[path = "support/scratch.rs"]
 mod scratch;
 use scratch::ScratchDir;
+#[path = "support/stock.rs"]
+mod stock;
+use stock::firmware;
 
 /// Real time the boot may take: the run keeps to real time, and the image asks
 /// for its lease about 6 s after reset.
@@ -61,12 +64,6 @@ const ASSETS: [(&str, usize, usize); 3] = [
 
 /// The console line the image prints once its web server is ready.
 const READY: &str = "init_parameter_rf31 OK!";
-
-fn firmware_path() -> PathBuf {
-    env::var_os("OBSERVERIP_FIRMWARE")
-        .map(PathBuf::from)
-        .expect("set OBSERVERIP_FIRMWARE to the stock 4.6.2 image")
-}
 
 /// Kills the simulator when the test ends, however it ends.
 struct Simulator(Child);
@@ -122,13 +119,18 @@ fn get(address: SocketAddr, path: &str) -> std::io::Result<Vec<u8>> {
 /// Sends an HTTP/1.0 request padded with a header to at least `len` bytes and
 /// reads the response to the close.
 fn get_padded(address: SocketAddr, path: &str, len: usize) -> std::io::Result<Vec<u8>> {
+    exchange(&mut TcpStream::connect(address)?, path, len)
+}
+
+/// Sends the request [`get_padded`] sends on `stream`, and reads the response to
+/// the close. The host's side of `stream` stays open.
+fn exchange(stream: &mut TcpStream, path: &str, len: usize) -> std::io::Result<Vec<u8>> {
     let mut request = format!("GET {path} HTTP/1.0\r\n");
     let pad = len.saturating_sub(request.len() + "X-Pad: \r\n\r\n".len());
     if pad > 0 {
         request.push_str(&format!("X-Pad: {}\r\n", "x".repeat(pad)));
     }
     request.push_str("\r\n");
-    let mut stream = TcpStream::connect(address)?;
     stream.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
     stream.write_all(request.as_bytes())?;
     let mut response = Vec::new();
@@ -167,7 +169,7 @@ fn live_data(response: &[u8]) -> Result<String, String> {
 fn start(directory: &ScratchDir) -> (Simulator, Receiver<String>, Receiver<String>, SocketAddr) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_observerip-sim"))
         .arg("run")
-        .arg(firmware_path())
+        .arg(firmware().0)
         .arg("--flash-state")
         .arg(directory.path().join("module.flash"))
         .args(["--forward", "127.0.0.1:0:80", "--mac", STATION])
@@ -218,7 +220,7 @@ fn first_page(address: SocketAddr) -> String {
 #[test]
 #[ignore = "requires OBSERVERIP_FIRMWARE"]
 fn serves_the_live_data_page_through_a_forwarded_port() {
-    let firmware = fs::read(firmware_path()).expect("read the firmware");
+    let firmware = fs::read(firmware().0).expect("read the firmware");
     let directory = ScratchDir::new("livedata");
     let (_simulator, _console, _diagnostics, address) = start(&directory);
     first_page(address);
@@ -250,6 +252,11 @@ struct Station {
     resets: Vec<Reset>,
     /// Host connections the router has accepted and not yet ended.
     open: BTreeSet<SocketAddr>,
+    /// For each host connection the router accepted, how many resets the
+    /// machine had applied by then.
+    accepted: BTreeMap<SocketAddr, usize>,
+    /// The last TCP segment the module's MAC took from the router.
+    last_tcp: Option<Vec<u8>>,
     /// RTPR after the last step.
     receive_tail: u16,
     /// Skip records the TOE has written.
@@ -280,6 +287,8 @@ impl Station {
             console: String::new(),
             resets: Vec::new(),
             open: BTreeSet::new(),
+            accepted: BTreeMap::new(),
+            last_tcp: None,
             receive_tail: 0,
             skip_records: 0,
         };
@@ -336,12 +345,17 @@ impl Station {
         }
         self.next_poll = clocks + Self::POLL_CLOCKS;
         let simulated = self.simulated();
-        self.lan.poll(simulated, self.machine.board_mut());
+        let mut tap = Tap {
+            board: self.machine.board_mut(),
+            last_tcp: &mut self.last_tcp,
+        };
+        self.lan.poll(simulated, &mut tap);
         for event in self.lan.take_events() {
             eprintln!("{event}");
             match event {
                 Event::Connected { peer, .. } => {
                     self.open.insert(peer);
+                    self.accepted.insert(peer, self.resets.len());
                 }
                 Event::Closed { peer, .. } | Event::Reset { peer, .. } => {
                     self.open.remove(&peer);
@@ -371,8 +385,12 @@ impl Station {
     }
 
     /// Runs until `done`, failing after [`BOOT_TIMEOUT`] of real time.
-    fn run_until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) {
-        let deadline = Instant::now() + BOOT_TIMEOUT;
+    fn run_until(&mut self, what: &str, done: impl FnMut(&Self) -> bool) {
+        self.run_until_by(Instant::now() + BOOT_TIMEOUT, what, done);
+    }
+
+    /// Runs until `done`, failing at `deadline`.
+    fn run_until_by(&mut self, deadline: Instant, what: &str, mut done: impl FnMut(&Self) -> bool) {
         while !done(self) {
             assert!(Instant::now() < deadline, "no {what} {}", self.report());
             if let Err(error) = self.step() {
@@ -437,23 +455,69 @@ impl Station {
         filler.resize(60, 0);
         let deadline = Instant::now() + BOOT_TIMEOUT;
         loop {
-            self.run_until("an empty receive ring", |station| {
+            self.run_until_by(deadline, "empty receive ring", |station| {
                 station.bdp_pointer(BDP_RTPR) == station.bdp_pointer(BDP_RHPR)
             });
             let tail = self.bdp_pointer(BDP_RTPR);
             if self.bdp_pointer(BDP_REPP) + 1 - tail == pages_left {
                 return;
             }
-            assert!(Instant::now() < deadline, "not parked {}", self.report());
-            while self.machine.board_mut().receive_frame(&filler) == Delivery::Paused {
-                self.step()
-                    .unwrap_or_else(|error| panic!("{error} {}", self.report()));
+            loop {
+                match self.machine.board_mut().receive_frame(&filler) {
+                    Delivery::Accepted => break,
+                    Delivery::Paused => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "the MAC kept pausing the filler frame {}",
+                            self.report()
+                        );
+                        self.step()
+                            .unwrap_or_else(|error| panic!("{error} {}", self.report()));
+                    }
+                    Delivery::Dropped => panic!(
+                        "the MAC dropped the filler frame with RTPR {tail:#06x}, RHPR {:#06x} \
+                         and REPP {:#06x} {}",
+                        self.bdp_pointer(BDP_RHPR),
+                        self.bdp_pointer(BDP_REPP),
+                        self.report()
+                    ),
+                }
             }
-            self.run_until("the filler frame stored", |station| {
+            self.run_until_by(deadline, "filler frame stored", |station| {
                 station.bdp_pointer(BDP_RTPR) != tail
             });
         }
     }
+}
+
+/// The module's side of the wire, which notes the last TCP segment it took.
+struct Tap<'a> {
+    board: &'a mut Board,
+    last_tcp: &'a mut Option<Vec<u8>>,
+}
+
+impl net::Station for Tap<'_> {
+    fn take_transmitted_frames(&mut self) -> Vec<Vec<u8>> {
+        self.board.take_transmitted_frames()
+    }
+
+    fn receive_frame(&mut self, frame: &[u8]) -> Delivery {
+        let delivery = self.board.receive_frame(frame);
+        if delivery == Delivery::Accepted && tcp_flags(frame).is_some() {
+            *self.last_tcp = Some(frame.to_vec());
+        }
+        delivery
+    }
+}
+
+/// The TCP flags of an IPv4 TCP frame, and its destination port.
+fn tcp_flags(frame: &[u8]) -> Option<(u8, u16)> {
+    if frame.get(12..14)? != [0x08, 0x00] || *frame.get(23)? != 6 {
+        return None;
+    }
+    let tcp = 14 + usize::from(frame.get(14)? & 0x0F) * 4;
+    let port = u16::from_be_bytes([*frame.get(tcp + 2)?, *frame.get(tcp + 3)?]);
+    Some((*frame.get(tcp + 13)?, port))
 }
 
 /// A large request that does not fit before the end of the receive ring. With
@@ -467,7 +531,7 @@ fn a_large_request_at_the_end_of_the_receive_ring() {
     /// Pages left for the connection's first packet, its one-page SYN. The 5-page
     /// request follows it, and up to three other frames, so it does not fit.
     const PAGES_LEFT: u16 = 5;
-    let image = FirmwareImage::load(&firmware_path()).expect("firmware image loads");
+    let (_, image) = firmware();
     let (mut station, address) = Station::boot(&image);
     station.first_page(address);
 
@@ -500,6 +564,39 @@ fn a_large_request_at_the_end_of_the_receive_ring() {
     );
 }
 
+/// Checks that the run stopped at the open question's transmit record of length
+/// 0, one reboot after a watchdog reset, while the image waited for its lease.
+fn assert_empty_transmit(station: &Station, error: &StepError) {
+    let StepError::Fault {
+        fault: Fault::Unmodeled { what, address },
+        ..
+    } = error
+    else {
+        panic!("{error} {}", station.report());
+    };
+    assert_eq!(
+        *what,
+        "TPBR packet record shorter than an Ethernet header",
+        "{}",
+        station.report()
+    );
+    let record = usize::try_from(*address).expect("an xDATA address");
+    let xram = station.machine.board().xram();
+    let length = u16::from_be_bytes([xram[record + 2], xram[record + 3]]);
+    assert_eq!(length, 0, "the record's length {}", station.report());
+    assert_eq!(xram[record + 4], 6, "a record for TCP {}", station.report());
+    assert_eq!(station.resets, [Reset::Watchdog, Reset::Reboot]);
+    let (_, second_boot) = station
+        .console
+        .rsplit_once("WH2600 Firmware-Version")
+        .expect("a boot banner");
+    assert!(
+        second_boot.contains("DHCP request...") && !second_boot.contains("HTTP init ok."),
+        "the stop comes while the rebooted image waits for DHCP {}",
+        station.report()
+    );
+}
+
 /// A watchdog reset in the middle of page requests leads to one software reboot.
 /// The router still holds the lease, so it forwards new connections while the
 /// rebooted image waits for DHCP. The image answers one with a transmit record of
@@ -510,29 +607,32 @@ fn a_large_request_at_the_end_of_the_receive_ring() {
 fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
     const CLIENTS: usize = 3;
     const SERVED_BEFORE_RESET: usize = 6;
-    let image = FirmwareImage::load(&firmware_path()).expect("firmware image loads");
+    let (_, image) = firmware();
     let (mut station, address) = Station::boot(&image);
 
     let stop = Arc::new(AtomicBool::new(false));
-    // Set before the reset. A request that saw it set began after the image
-    // that served the earlier pages had gone.
-    let reset_applied = Arc::new(AtomicBool::new(false));
     let (served, results) = mpsc::channel();
-    for _ in 0..CLIENTS {
-        let stop = Arc::clone(&stop);
-        let reset_applied = Arc::clone(&reset_applied);
-        let served = served.clone();
-        thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                let after_reset = reset_applied.load(Ordering::Acquire);
-                let result = get(address, "/livedata.htm");
-                let whole = result.as_deref().is_ok_and(|page| live_data(page).is_ok());
-                if served.send((after_reset, whole)).is_err() {
-                    break;
+    let workers: Vec<_> = (0..CLIENTS)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            let served = served.clone();
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    // The router knows the request by its address once it accepts it.
+                    let Ok(mut stream) = TcpStream::connect(address) else {
+                        break;
+                    };
+                    let Ok(peer) = stream.local_addr() else { break };
+                    let whole = exchange(&mut stream, "/livedata.htm", 0)
+                        .is_ok_and(|page| live_data(&page).is_ok());
+                    if served.send((peer, whole)).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
-    }
+            })
+        })
+        .collect();
+    drop(served);
     let mut whole = 0;
     station.run_until("pages served under load", |station| {
         whole += results.try_iter().filter(|&(_, page)| page).count();
@@ -542,12 +642,15 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
         "watchdog reset with {} connections open after {whole} pages",
         station.open.len()
     );
-    // No LAN poll runs between the store and the reset.
-    reset_applied.store(true, Ordering::Release);
     station.machine.reset(Reset::Watchdog);
     station.run_until("reboot", |station| station.resets.len() == 2);
     assert_eq!(station.resets, [Reset::Watchdog, Reset::Reboot]);
 
+    // A page from a connection the router accepted after the reset came from
+    // the rebooted image.
+    let served_again = |accepted: &BTreeMap<SocketAddr, usize>, (peer, whole)| {
+        whole && accepted.get(&peer).is_some_and(|&resets| resets > 0)
+    };
     let deadline = Instant::now() + BOOT_TIMEOUT;
     let error = loop {
         assert!(
@@ -561,27 +664,82 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
         assert!(
             !results
                 .try_iter()
-                .any(|(after_reset, page)| after_reset && page),
+                .any(|result| served_again(&station.accepted, result)),
             "the image served the page again: update the open question in the guide {}",
             station.report()
         );
     };
+    assert_empty_transmit(&station, &error);
+
+    // A client may still hold a page the image sent before it stopped. Closing
+    // the LAN ends every read, so each client reports what it got.
     stop.store(true, Ordering::Relaxed);
+    let accepted = std::mem::take(&mut station.accepted);
+    drop(station);
+    for worker in workers {
+        worker.join().expect("a client");
+    }
     assert!(
-        error
-            .to_string()
-            .contains("TPBR packet record shorter than an Ethernet header"),
-        "{error} {}",
-        station.report()
+        !results
+            .try_iter()
+            .any(|result| served_again(&accepted, result)),
+        "the image served the page again: update the open question in the guide"
     );
-    assert_eq!(station.resets, [Reset::Watchdog, Reset::Reboot]);
-    let (_, second_boot) = station
-        .console
-        .rsplit_once("WH2600 Firmware-Version")
-        .expect("a boot banner");
+}
+
+/// A watchdog reset while the router is still closing a page's connection. The
+/// router retransmits its FIN to the rebooted image, which answers it before it
+/// has its lease with a transmit record of length 0, as under load, though no
+/// new connection arrives.
+#[test]
+#[ignore = "requires OBSERVERIP_FIRMWARE"]
+fn a_reboot_with_a_connection_still_closing_stops_at_an_empty_transmit() {
+    let (_, image) = firmware();
+    let (mut station, address) = Station::boot(&image);
+    station.first_page(address);
+
+    // A host that has the whole page but keeps its side of the connection open.
+    let (sender, receiver) = mpsc::channel();
+    let client = thread::spawn(move || -> io::Result<TcpStream> {
+        let mut stream = TcpStream::connect(address)?;
+        let page = exchange(&mut stream, "/livedata.htm", 0)?;
+        let _ = sender.send(page);
+        Ok(stream)
+    });
+    let deadline = Instant::now() + RESPONSE_TIMEOUT;
+    let page = loop {
+        if let Ok(page) = receiver.try_recv() {
+            break page;
+        }
+        assert!(Instant::now() < deadline, "no page {}", station.report());
+        station
+            .step()
+            .unwrap_or_else(|error| panic!("{error} {}", station.report()));
+    };
+    live_data(&page).unwrap_or_else(|error| panic!("{error}"));
+    station.machine.reset(Reset::Watchdog);
+    // The host's FIN reaches the router only after the reset.
+    drop(client.join().expect("the client").expect("the connection"));
+
+    let deadline = Instant::now() + BOOT_TIMEOUT;
+    let error = loop {
+        assert!(
+            Instant::now() < deadline,
+            "no stop: update the open question in the guide {}",
+            station.report()
+        );
+        if let Err(error) = station.step() {
+            break error;
+        }
+    };
+    assert_empty_transmit(&station, &error);
+    let (flags, port) = station
+        .last_tcp
+        .as_deref()
+        .and_then(tcp_flags)
+        .expect("a TCP segment from the router");
     assert!(
-        second_boot.contains("DHCP request...") && !second_boot.contains("HTTP init ok."),
-        "the stop comes while the rebooted image waits for DHCP {}",
-        station.report()
+        flags & 0x01 != 0 && port == 80,
+        "the image's last TCP segment was not the router's FIN: flags {flags:#04x}, port {port}"
     );
 }
