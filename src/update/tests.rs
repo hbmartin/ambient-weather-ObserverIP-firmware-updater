@@ -11,7 +11,7 @@ mod impairment;
 mod strict_client;
 
 use impairment::{Impairment, Observed, Proxy, Reorder, Tally};
-use strict_client::{ClientTiming, Fetched};
+use strict_client::{ClientTiming, Fetched, ServerState};
 
 const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const DEVICE_MAC: &str = "00:0E:C6:10:20:30";
@@ -329,7 +329,7 @@ fn serve_through_proxy(
         };
         let fetched =
             strict_client::fetch(&client, proxy.request, "image.bin", client_timing, &|| {
-                false
+                ServerState::Running
             });
         (server.join().unwrap(), fetched.unwrap())
     });

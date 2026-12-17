@@ -6,8 +6,9 @@
 //! and when: a duplicate gets its ACK once, and the resend still repeats the
 //! newest ACK on the newest schedule.
 //!
-//! A caller that can see the server's outcome may end the dally early: the
-//! client then leaves as soon as the server has settled.
+//! The caller tells the client on every pass what it can see of the server
+//! ([`ServerState`]): an exit ends a dally early, and ends a transfer that has
+//! not finished, and a cancel ends the client at once.
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -26,6 +27,20 @@ pub struct ClientTiming {
     pub dally: Duration,
 }
 
+/// What the caller can see of the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerState {
+    /// It may still send.
+    Running,
+    /// It has exited: nothing more will come from it.
+    // The in-process tests' server never exits under the client.
+    #[allow(dead_code)]
+    Exited,
+    /// The caller wants the client to stop at once.
+    #[allow(dead_code)]
+    Cancelled,
+}
+
 /// What one read session delivered.
 #[derive(Debug)]
 pub struct Fetched {
@@ -35,20 +50,28 @@ pub struct Fetched {
     /// The ERROR that ended the session, also when it came while the client
     /// dallied with every byte: the server had not seen the last ACK.
     pub error: Option<Vec<u8>>,
-    /// The dally ended because the server settled, not because it ran out.
+    /// The dally ended because the server exited, not because it ran out.
     // The in-process tests never end a dally early.
     #[allow(dead_code)]
     pub settled: bool,
+    /// The server exited before the last block arrived.
+    #[allow(dead_code)]
+    pub server_exited: bool,
 }
 
-/// Reads `filename` from the server listening at `server`. The dally ends
-/// early once `settled` returns true.
+/// Reads `filename` from the server listening at `server`, asking `state` on
+/// every pass what the caller sees of it.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::Interrupted`] once `state` says [`ServerState::Cancelled`],
+/// and errors from the socket or a server that breaks the protocol.
 pub fn fetch(
     socket: &UdpSocket,
     server: SocketAddr,
     filename: &str,
     timing: ClientTiming,
-    settled: &dyn Fn() -> bool,
+    state: &dyn Fn() -> ServerState,
 ) -> io::Result<Fetched> {
     socket.set_read_timeout(Some(Duration::from_millis(5)))?;
     let mut last = (read_request(filename), server);
@@ -61,22 +84,31 @@ pub fn fetch(
     let mut buffer = [0; 1500];
     loop {
         let now = Instant::now();
+        let server_state = state();
+        if server_state == ServerState::Cancelled {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the caller cancelled the client",
+            ));
+        }
+        let exited = server_state == ServerState::Exited;
         if let Some(at) = finished {
-            let settled = settled();
-            if settled || now >= at + timing.dally {
+            if exited || now >= at + timing.dally {
                 return Ok(Fetched {
                     bytes,
                     complete: true,
                     error: None,
-                    settled,
+                    settled: exited,
+                    server_exited: false,
                 });
             }
-        } else if now >= heard + timing.give_up {
+        } else if exited || now >= heard + timing.give_up {
             return Ok(Fetched {
                 bytes,
                 complete: false,
                 error: None,
                 settled: false,
+                server_exited: exited,
             });
         } else if now >= sent + timing.resend {
             socket.send_to(&last.0, last.1)?;
@@ -142,6 +174,7 @@ pub fn fetch(
                     complete: finished.is_some(),
                     error: Some(packet.to_vec()),
                     settled: false,
+                    server_exited: false,
                 });
             }
             _ => {}
@@ -154,4 +187,70 @@ fn read_request(filename: &str) -> Vec<u8> {
     request.extend_from_slice(filename.as_bytes());
     request.extend_from_slice(b"\0octet\0");
     request
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    const TIMING: ClientTiming = ClientTiming {
+        resend: Duration::from_secs(3),
+        give_up: Duration::from_secs(12),
+        dally: Duration::from_secs(13),
+    };
+
+    fn socket() -> UdpSocket {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        socket
+    }
+
+    #[test]
+    fn a_cancel_stops_the_client_at_once() {
+        let (client, server) = (socket(), socket());
+        let started = Instant::now();
+        let error = fetch(&client, server.local_addr().unwrap(), "f", TIMING, &|| {
+            ServerState::Cancelled
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A server that exits in the middle of a transfer ends the fetch at
+    /// once, not after the give-up time, and the fetch says so.
+    #[test]
+    fn a_server_exit_before_the_last_block_ends_the_fetch() {
+        let (client, server) = (socket(), socket());
+        let exited = AtomicBool::new(false);
+        let started = Instant::now();
+        let fetched = thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut buffer = [0; 600];
+                let (_, requester) = server.recv_from(&mut buffer).unwrap();
+                let mut data = vec![0, 3, 0, 1];
+                data.resize(4 + BLOCK_SIZE, b'x');
+                server.send_to(&data, requester).unwrap();
+                let (len, _) = server.recv_from(&mut buffer).unwrap();
+                assert_eq!(&buffer[..len], b"\0\x04\0\x01");
+                exited.store(true, Ordering::Relaxed);
+            });
+            fetch(&client, server.local_addr().unwrap(), "f", TIMING, &|| {
+                if exited.load(Ordering::Relaxed) {
+                    ServerState::Exited
+                } else {
+                    ServerState::Running
+                }
+            })
+            .unwrap()
+        });
+        assert!(started.elapsed() < Duration::from_secs(2), "{fetched:?}");
+        assert!(fetched.server_exited && !fetched.complete, "{fetched:?}");
+        assert_eq!(fetched.bytes.len(), BLOCK_SIZE);
+    }
 }
