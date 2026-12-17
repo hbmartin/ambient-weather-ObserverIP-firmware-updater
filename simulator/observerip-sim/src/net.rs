@@ -50,6 +50,14 @@ const LOCAL_PORTS: RangeInclusive<u16> = 49_152..=65_535;
 const ACCEPT_BUDGET: usize = 8;
 /// How long a connection may go without acknowledgment before it is aborted.
 const CONNECTION_TIMEOUT: NetDuration = NetDuration::from_secs(30);
+/// How long a closed router socket may wait to send its reset before the router
+/// frees it anyway. smoltcp sends the reset only once it knows the module's
+/// hardware address, which it forgets 60 s after the module last sent it a
+/// packet. A host that connects while the module is not answering, hung or
+/// rebooting, leaves a socket whose reset may never go out. The 4.6.2 image
+/// answers ARP in about 2 ms while it runs. After a reboot it doesn't answer
+/// until it has its new lease, and by then it has forgotten the connection.
+const RESET_GRACE: Duration = Duration::from_secs(1);
 /// Seed for the router's TCP initial sequence numbers.
 const RANDOM_SEED: u64 = 0x4F42_5345_5256_4552;
 
@@ -98,7 +106,11 @@ pub enum Event {
         /// The module port it was forwarded to.
         port: u16,
     },
-    /// A forwarded connection ended normally: both sides finished sending.
+    /// A forwarded connection ended normally: both sides finished sending. The
+    /// router has passed each side's FIN on, but the module may not have
+    /// acknowledged the host's last bytes and FIN yet. If it never does, the
+    /// router's socket times out and resets the module, and no further event
+    /// follows.
     Closed {
         /// The host program's address.
         peer: SocketAddr,
@@ -243,11 +255,13 @@ struct Connection {
     socket: SocketHandle,
     /// Bytes from the host that the router socket has not taken yet.
     upstream: Vec<u8>,
-    /// Bytes from the module that the host has not taken yet. While the module
-    /// is still sending, the relay takes about [`SOCKET_BUFFER`] bytes and leaves
-    /// the rest in the router socket, whose closing window holds the module back.
-    /// After the module's FIN it takes everything: smoltcp discards a socket's
-    /// unread bytes when TIME-WAIT ends, however long the host takes to read.
+    /// Bytes from the module that the host has not taken yet. The relay takes
+    /// about [`SOCKET_BUFFER`] bytes and leaves the rest in the router socket,
+    /// whose closing window holds the module back. In TIME-WAIT it takes
+    /// everything: smoltcp discards a socket's unread bytes when TIME-WAIT ends,
+    /// however long the host takes to read. In TIME-WAIT smoltcp takes no more
+    /// bytes. Before then, even after the module's FIN, it still takes bytes
+    /// inside its window.
     downstream: Vec<u8>,
     /// The host stopped sending.
     host_finished: bool,
@@ -261,6 +275,9 @@ struct Connection {
     established: bool,
     /// When the router opened it, on the station's clock.
     opened: Duration,
+    /// When the router first found its socket closed with the host stream let
+    /// go, on the station's clock.
+    closed_at: Option<Duration>,
 }
 
 /// How a relayed connection ended.
@@ -479,6 +496,7 @@ impl VirtualLan {
             host_told: false,
             established: false,
             opened: self.now,
+            closed_at: None,
         });
         self.events.push(Event::Connected {
             peer,
@@ -509,7 +527,9 @@ impl VirtualLan {
 
     /// Moves bytes between each host connection and its router socket, reports
     /// connections that ended, and reclaims a router socket once smoltcp has
-    /// finished with it: after TIME-WAIT, and after sending a reset.
+    /// finished with it: after TIME-WAIT, and after sending a reset. A socket
+    /// whose reset cannot go out, because the module stopped answering ARP, is
+    /// reclaimed [`RESET_GRACE`] after it closed.
     fn relay(&mut self) {
         let mut index = 0;
         while index < self.connections.len() {
@@ -530,9 +550,12 @@ impl VirtualLan {
                     },
                 });
             }
-            let retired = connection.stream.is_none()
-                && socket.state() == tcp::State::Closed
-                && socket.remote_endpoint().is_none();
+            let closed = connection.stream.is_none() && socket.state() == tcp::State::Closed;
+            let retired = closed && {
+                let closed_at = *connection.closed_at.get_or_insert(self.now);
+                socket.remote_endpoint().is_none()
+                    || self.now.saturating_sub(closed_at) >= RESET_GRACE
+            };
             if retired {
                 let connection = self.connections.swap_remove(index);
                 self.sockets.remove(connection.socket);
@@ -610,9 +633,10 @@ impl Connection {
             socket.close();
             self.module_told = true;
         }
-        // After its FIN the module sends nothing more, so nothing needs holding
-        // back, and bytes left in the socket would not outlast TIME-WAIT.
-        while socket.can_recv() && (self.module_finished || self.downstream.len() < SOCKET_BUFFER) {
+        // In TIME-WAIT the socket takes no more bytes, so nothing needs holding
+        // back, and bytes left in it would not outlast TIME-WAIT.
+        let time_wait = socket.state() == tcp::State::TimeWait;
+        while socket.can_recv() && (time_wait || self.downstream.len() < SOCKET_BUFFER) {
             let mut chunk = [0; 4096];
             match socket.recv_slice(&mut chunk) {
                 Ok(0) | Err(_) => break,
@@ -663,8 +687,12 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smoltcp::phy::ChecksumCapabilities;
     use smoltcp::socket::dhcpv4;
-    use smoltcp::wire::DhcpMessageType;
+    use smoltcp::wire::{
+        DhcpMessageType, EthernetFrame, EthernetProtocol, EthernetRepr, IpProtocol, Ipv4Packet,
+        Ipv4Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
+    };
     use socket2::{Domain, Socket, Type};
 
     const MODULE_MAC: [u8; 6] = [0; 6];
@@ -709,6 +737,8 @@ mod tests {
         /// Bytes of a [`Behavior::Bulk`] answer queued so far.
         sent: usize,
         paused: bool,
+        /// Every frame the router delivered.
+        heard: Vec<Vec<u8>>,
     }
 
     impl Module {
@@ -735,6 +765,7 @@ mod tests {
                 received: Vec::new(),
                 sent: 0,
                 paused: false,
+                heard: Vec::new(),
             }
         }
 
@@ -816,6 +847,7 @@ mod tests {
             if self.paused {
                 return Delivery::Paused;
             }
+            self.heard.push(frame.to_vec());
             self.wire.inbound.push_back(frame.to_vec());
             Delivery::Accepted
         }
@@ -868,6 +900,23 @@ mod tests {
                 std::thread::sleep(Duration::from_micros(100));
             }
             false
+        }
+
+        /// Runs the LAN and module through `by` of station time in 100 ms steps,
+        /// without waiting in real time.
+        fn advance(&mut self, by: Duration) {
+            let end = self.clock + by;
+            while self.clock < end {
+                self.clock += Duration::from_millis(100);
+                self.module.poll(self.clock);
+                self.lan.poll(self.clock, &mut self.module);
+            }
+        }
+
+        /// The state of the router socket of the first connection.
+        fn router_state(&self) -> tcp::State {
+            let socket = self.lan.connections[0].socket;
+            self.lan.sockets.get::<tcp::Socket>(socket).state()
         }
 
         /// Reads `client` until the end of the stream or an error, running the
@@ -972,14 +1021,11 @@ mod tests {
         client.shutdown(Shutdown::Write).expect("half-close");
         client.set_nonblocking(true).expect("non-blocking");
 
-        let router_state = |lan: &VirtualLan| {
-            let socket = lan.connections[0].socket;
-            lan.sockets.get::<tcp::Socket>(socket).state()
-        };
         // Read more slowly than the module sends, until its FIN arrives.
         let mut response = Vec::new();
         let in_time_wait = setup.run(20_000, |lan, _| {
-            if router_state(lan) == tcp::State::TimeWait {
+            let socket = lan.connections[0].socket;
+            if lan.sockets.get::<tcp::Socket>(socket).state() == tcp::State::TimeWait {
                 return true;
             }
             let mut chunk = [0; 1024];
@@ -992,13 +1038,17 @@ mod tests {
             false
         });
         assert!(in_time_wait, "the module finished after {}", response.len());
+        // In TIME-WAIT the relay takes everything the socket holds.
+        setup.lan.poll(setup.clock, &mut setup.module);
+        assert_eq!(setup.router_state(), tcp::State::TimeWait);
         let connection = &setup.lan.connections[0];
         let unread = setup
             .lan
             .sockets
             .get::<tcp::Socket>(connection.socket)
             .recv_queue();
-        let held = connection.downstream.len() + unread;
+        assert_eq!(unread, 0, "bytes left in the router socket");
+        let held = connection.downstream.len();
         // More than the relay takes while the module is still sending, which is
         // under SOCKET_BUFFER plus one 4 KiB read.
         assert!(
@@ -1007,13 +1057,8 @@ mod tests {
         );
 
         // The host reads nothing until TIME-WAIT is over.
-        let stalled = setup.clock;
-        while setup.clock < stalled + TIME_WAIT + Duration::from_secs(1) {
-            setup.clock += Duration::from_millis(100);
-            setup.module.poll(setup.clock);
-            setup.lan.poll(setup.clock, &mut setup.module);
-        }
-        assert_eq!(router_state(&setup.lan), tcp::State::Closed, "expired");
+        setup.advance(TIME_WAIT + Duration::from_secs(1));
+        assert_eq!(setup.router_state(), tcp::State::Closed, "expired");
         let connection = &setup.lan.connections[0];
         assert!(connection.stream.is_some() && !connection.downstream.is_empty());
 
@@ -1033,10 +1078,214 @@ mod tests {
         ));
     }
 
-    /// A station that sends the frames it is given.
+    /// A TCP segment from the module's port 80 to the router's `router_port`.
+    fn module_segment(
+        router_port: u16,
+        control: TcpControl,
+        seq_number: TcpSeqNumber,
+        ack_number: TcpSeqNumber,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let tcp = TcpRepr {
+            src_port: 80,
+            dst_port: router_port,
+            control,
+            seq_number,
+            ack_number: Some(ack_number),
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload,
+        };
+        let ip = Ipv4Repr {
+            src_addr: DEFAULT_LEASE.address,
+            dst_addr: DEFAULT_LEASE.router,
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp.buffer_len(),
+            hop_limit: 64,
+        };
+        let ethernet = EthernetRepr {
+            src_addr: EthernetAddress(MODULE_MAC),
+            dst_addr: EthernetAddress(ROUTER_MAC),
+            ethertype: EthernetProtocol::Ipv4,
+        };
+        let checksums = ChecksumCapabilities::default();
+        let mut frame = vec![0; ethernet.buffer_len() + ip.buffer_len() + tcp.buffer_len()];
+        let mut ethernet_frame = EthernetFrame::new_unchecked(&mut frame[..]);
+        ethernet.emit(&mut ethernet_frame);
+        let mut ip_packet = Ipv4Packet::new_unchecked(ethernet_frame.payload_mut());
+        ip.emit(&mut ip_packet, &checksums);
+        tcp.emit(
+            &mut TcpPacket::new_unchecked(ip_packet.payload_mut()),
+            &IpAddress::Ipv4(ip.src_addr),
+            &IpAddress::Ipv4(ip.dst_addr),
+            &checksums,
+        );
+        frame
+    }
+
+    /// The last TCP segment among `frames`: its source port, the sequence number
+    /// that follows it, and its acknowledgment number.
+    fn last_segment(frames: &[Vec<u8>]) -> Option<(u16, TcpSeqNumber, TcpSeqNumber)> {
+        frames.iter().rev().find_map(|frame| {
+            let ethernet = EthernetFrame::new_checked(&frame[..]).ok()?;
+            (ethernet.ethertype() == EthernetProtocol::Ipv4).then_some(())?;
+            let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
+            (ip.next_header() == IpProtocol::Tcp).then_some(())?;
+            let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+            let length = tcp.payload().len() + usize::from(tcp.syn()) + usize::from(tcp.fin());
+            Some((tcp.src_port(), tcp.seq_number() + length, tcp.ack_number()))
+        })
+    }
+
+    /// Whether the router's socket of the first connection is established and
+    /// the module acknowledged everything it was sent.
+    fn all_acknowledged(lan: &VirtualLan) -> bool {
+        lan.connections.first().is_some_and(|connection| {
+            let socket = lan.sockets.get::<tcp::Socket>(connection.socket);
+            socket.state() == tcp::State::Established && socket.send_queue() == 0
+        })
+    }
+
+    /// The test speaking for the module, which it sends no further frames to:
+    /// the router's frames go to a script, and the stand-in is not polled again.
+    struct Takeover {
+        wire: Script,
+        router_port: u16,
+        /// The next sequence number from the router, which the module acknowledges.
+        router_next: TcpSeqNumber,
+        /// The next sequence number from the module, as the router acknowledged it.
+        module_next: TcpSeqNumber,
+    }
+
+    impl Takeover {
+        fn new(setup: &mut Setup) -> Self {
+            let (router_port, router_next, module_next) =
+                last_segment(&setup.module.heard).expect("a segment from the router");
+            // The router acknowledges each segment at once, so the test knows
+            // which of its bytes it took.
+            let socket = setup.lan.connections[0].socket;
+            setup
+                .lan
+                .sockets
+                .get_mut::<tcp::Socket>(socket)
+                .set_ack_delay(None);
+            Self {
+                wire: Script::default(),
+                router_port,
+                router_next,
+                module_next,
+            }
+        }
+
+        /// Sends one segment at the module's next sequence number, then runs the
+        /// LAN for 1 ms.
+        fn send(&mut self, setup: &mut Setup, control: TcpControl, payload: &[u8]) {
+            let segment = module_segment(
+                self.router_port,
+                control,
+                self.module_next,
+                self.router_next,
+                payload,
+            );
+            setup.lan.wire.inbound.push_back(segment);
+            self.wait(setup, Duration::from_millis(1));
+        }
+
+        /// Runs the LAN for `by` of station time and notes what the router
+        /// acknowledged.
+        fn wait(&mut self, setup: &mut Setup, by: Duration) {
+            self.wire.wait(setup, by);
+            if let Some((_, router_next, module_next)) = last_segment(&self.wire.heard) {
+                (self.router_next, self.module_next) = (router_next, module_next);
+            }
+            self.wire.heard.clear();
+        }
+    }
+
+    #[test]
+    fn bytes_the_module_sends_after_its_fin_are_still_held_back() {
+        let mut setup = Setup::leased(Behavior::Silent);
+        let mut client = TcpStream::connect(setup.address).expect("connect");
+        client.write_all(REQUEST).expect("request");
+        assert!(setup.run(5_000, |lan, _| all_acknowledged(lan)));
+        let mut module = Takeover::new(&mut setup);
+        let chunk = [0x5A; 1024];
+        // The host reads nothing, so the relay comes to hold bytes back.
+        let mut sent = 0;
+        while setup.lan.connections[0].downstream.len() < SOCKET_BUFFER {
+            assert!(sent < 64 << 20, "the host took {sent} bytes");
+            module.send(&mut setup, TcpControl::None, &chunk);
+            sent += chunk.len();
+        }
+        module.send(&mut setup, TcpControl::Fin, &[]);
+        assert_eq!(setup.router_state(), tcp::State::CloseWait);
+        assert!(!setup.lan.connections[0].host_told);
+
+        // A module that keeps sending after its FIN.
+        for _ in 0..128 {
+            module.send(&mut setup, TcpControl::None, &chunk);
+        }
+        assert_eq!(setup.router_state(), tcp::State::CloseWait);
+        let held = setup.lan.connections[0].downstream.len();
+        assert!(
+            held < SOCKET_BUFFER + 4096,
+            "the relay holds {held} bytes for a host that reads nothing"
+        );
+    }
+
+    #[test]
+    fn a_socket_whose_reset_cannot_go_out_is_freed_after_a_grace_period() {
+        let mut setup = Setup::leased(Behavior::Answer);
+        // The module stops answering, ARP included, so the router never learns
+        // its hardware address and cannot send it a reset.
+        let mut silent = Script::default();
+        let _client = TcpStream::connect(setup.address).expect("connect");
+        let mut events = Vec::new();
+        let gave_up = (0..400).any(|_| {
+            silent.wait(&mut setup, Duration::from_millis(100));
+            events.extend(setup.lan.take_events());
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Refused { .. }))
+        });
+        assert!(gave_up, "{events:?}");
+        let socket = setup
+            .lan
+            .sockets
+            .get::<tcp::Socket>(setup.lan.connections[0].socket);
+        assert!(
+            socket.state() == tcp::State::Closed && socket.remote_endpoint().is_some(),
+            "the router is still waiting to send its reset"
+        );
+
+        silent.wait(&mut setup, RESET_GRACE - Duration::from_millis(200));
+        assert_eq!(setup.lan.connections.len(), 1, "kept for the grace period");
+        silent.wait(&mut setup, Duration::from_millis(300));
+        assert!(setup.lan.connections.is_empty(), "freed after it");
+        assert_eq!(setup.lan.sockets.iter().count(), 0);
+    }
+
+    /// A station that sends the frames it is given and keeps what it hears.
     #[derive(Debug, Default)]
     struct Script {
         outgoing: Vec<Vec<u8>>,
+        heard: Vec<Vec<u8>>,
+    }
+
+    impl Script {
+        /// Runs `setup`'s LAN, with this script as its station, through `by` of
+        /// station time in steps of at most 100 ms.
+        fn wait(&mut self, setup: &mut Setup, by: Duration) {
+            let end = setup.clock + by;
+            while setup.clock < end {
+                setup.clock = end.min(setup.clock + Duration::from_millis(100));
+                setup.lan.poll(setup.clock, self);
+            }
+        }
     }
 
     impl Station for Script {
@@ -1044,7 +1293,8 @@ mod tests {
             std::mem::take(&mut self.outgoing)
         }
 
-        fn receive_frame(&mut self, _: &[u8]) -> Delivery {
+        fn receive_frame(&mut self, frame: &[u8]) -> Delivery {
+            self.heard.push(frame.to_vec());
             Delivery::Accepted
         }
     }
@@ -1065,6 +1315,7 @@ mod tests {
         let taken = Duration::from_secs(1);
         let mut station = Script {
             outgoing: vec![request(first)],
+            ..Script::default()
         };
         lan.poll(taken, &mut station);
         assert_eq!(
