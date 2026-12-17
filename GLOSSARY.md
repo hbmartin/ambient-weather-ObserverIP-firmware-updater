@@ -57,7 +57,7 @@ _Avoid_: Simulator, fake module
 
 **Impairment proxy**
 
-A relay in automated tests between the updater and a TFTP requester that loses, duplicates, delays, and so reorders their datagrams, as a seeded generator decides.
+A relay in automated tests between the updater and a TFTP requester that loses, duplicates, delays, and so reorders their datagrams, as a seeded generator decides, or holds back one chosen datagram so that it arrives out of order. With no impairment it only records what crossed it.
 _Avoid_: Lossy link, chaos proxy
 
 ## Simulation

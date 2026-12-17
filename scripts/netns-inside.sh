@@ -73,12 +73,27 @@ export OBSERVERIP_NETNS_PEER=198.18.1.1
 export OBSERVERIP_NETNS_HOST_IP=198.18.1.2
 export OBSERVERIP_NETNS_BROADCAST=198.18.1.255
 export OBSERVERIP_NETNS_WRAPPER="nsenter --target $cli_namespace --net --"
+# netem_packets: the packets netem sent, from `tc -statistics`
+# output on stdin, or nothing.
+netem_packets() {
+    awk '/^qdisc netem/ { netem = 1; next } netem && /Sent/ { print $4; exit }'
+}
+
 status=0
 "$@" || status=$?
 if [[ -n "${OBSERVERIP_NETNS_NETEM:-}" ]]; then
-    echo "netem toward the CLI:" >&2
-    tc -statistics qdisc show dev peer0 >&2
-    echo "netem toward the test peer:" >&2
-    in_cli_namespace tc -statistics qdisc show dev cli0 >&2
+    # The statistics are a report: a failure to read them is not the run's.
+    toward_cli=$(tc -statistics qdisc show dev peer0 || true)
+    toward_peer=$(in_cli_namespace tc -statistics qdisc show dev cli0 || true)
+    printf 'netem toward the CLI:\n%s\nnetem toward the test peer:\n%s\n' \
+        "$toward_cli" "$toward_peer" >&2
+    # Impairment is checked only if netem carried traffic both ways.
+    for direction in "$toward_cli" "$toward_peer"; do
+        packets=$(netem_packets <<<"$direction")
+        if [[ -z "$packets" || "$packets" -eq 0 ]]; then
+            echo "$0: a netem queue carried no packets" >&2
+            [[ "$status" -ne 0 ]] || status=1
+        fi
+    done
 fi
 exit "$status"

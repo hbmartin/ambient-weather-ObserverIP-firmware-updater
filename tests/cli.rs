@@ -28,6 +28,7 @@ use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -140,6 +141,16 @@ fn module(mac: [u8; 6], address: Ipv4Addr, name: &'static str) -> Module {
 /// past [`CLI_LIMIT`]. The CLI is killed if it is still running
 /// [`CLI_GRACE`] after `peer` is done.
 fn observerip(network: &Network, args: &[&str], peer: Option<&TestPeer>) -> Output {
+    observerip_within(network, CLI_LIMIT, args, peer)
+}
+
+/// [`observerip`], failing past `limit`.
+fn observerip_within(
+    network: &Network,
+    limit: Duration,
+    args: &[&str],
+    peer: Option<&TestPeer>,
+) -> Output {
     let binary = env!("CARGO_BIN_EXE_observerip");
     let mut command = match network.wrapper.split_first() {
         Some((program, wrapper_args)) => {
@@ -149,23 +160,29 @@ fn observerip(network: &Network, args: &[&str], peer: Option<&TestPeer>) -> Outp
         }
         None => Command::new(binary),
     };
-    run_cli(command.args(args), args, peer)
+    run_cli(command.args(args), limit, args, peer)
 }
 
 /// Runs the CLI with `args` that make it send nothing, such as `--help`.
 fn observerip_offline(args: &[&str]) -> Output {
     run_cli(
         Command::new(env!("CARGO_BIN_EXE_observerip")).args(args),
+        CLI_LIMIT,
         args,
         None,
     )
 }
 
-/// Runs `command` until it exits, failing past [`CLI_LIMIT`], or until
+/// Runs `command` until it exits, failing past `limit`, or until
 /// [`CLI_GRACE`] after `peer` is done.
-fn run_cli(command: &mut Command, args: &[&str], peer: Option<&TestPeer>) -> Output {
+fn run_cli(
+    command: &mut Command,
+    limit: Duration,
+    args: &[&str],
+    peer: Option<&TestPeer>,
+) -> Output {
     let mut child = Running::spawn(command);
-    let deadline = Instant::now() + CLI_LIMIT;
+    let deadline = Instant::now() + limit;
     let mut peer_done = None;
     while child.running() {
         let now = Instant::now();
@@ -177,7 +194,7 @@ fn run_cli(command: &mut Command, args: &[&str], peer: Option<&TestPeer>) -> Out
         }
         assert!(
             now <= deadline,
-            "observerip {args:?} ran past {CLI_LIMIT:?}: {:?}",
+            "observerip {args:?} ran past {limit:?}: {:?}",
             child.finish()
         );
         thread::sleep(Duration::from_millis(20));
@@ -283,9 +300,21 @@ fn update(network: &Network, modules: Vec<Module>, script: Script) -> (Output, R
     update_image(network, modules, script, IMAGE_LEN)
 }
 
-fn scratch_directory() -> PathBuf {
-    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-tests");
-    fs::create_dir_all(&directory).expect("scratch directory");
+/// A fresh directory for one CLI run, so that runs in other processes, which
+/// the port lock does not cover, never share a file.
+fn run_directory() -> PathBuf {
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("cli-tests")
+        .join(format!("{}-{run}", std::process::id()));
+    match fs::remove_dir_all(&directory) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            panic!("clearing {}: {error}", directory.display())
+        }
+        _ => {}
+    }
+    fs::create_dir_all(&directory).expect("run directory");
     directory
 }
 
@@ -298,8 +327,13 @@ fn update_image(
     len: usize,
 ) -> (Output, Report, Vec<u8>) {
     let image: Vec<u8> = (0..len).map(|index| (index % 251) as u8).collect();
-    let path = scratch_directory().join(IMAGE_NAME);
+    let path = run_directory().join(IMAGE_NAME);
     fs::write(&path, &image).expect("writing the image");
+    // The CLI waits as long as a slow client may take, and a little more.
+    let limit = match &script {
+        Script::Client { limit, .. } => CLI_LIMIT.max(*limit + CLI_GRACE * 6),
+        _ => CLI_LIMIT,
+    };
     let peer = TestPeer::start(
         network.search_bind,
         network.peer,
@@ -309,8 +343,9 @@ fn update_image(
     )
     .expect("starting the test peer");
     let (host, broadcast) = (network.host.to_string(), network.broadcast.to_string());
-    let output = observerip(
+    let output = observerip_within(
         network,
+        limit,
         &[
             "update",
             "--host-ip",
@@ -686,10 +721,25 @@ fn update_reports_completion_only_after_every_byte_through_an_impaired_link() {
         );
         let stdout = text(&output.stdout);
         let reported = stdout.starts_with("Transfer complete");
-        assert_eq!(output.status.success(), reported, "seed {seed}: {output:?}");
+        assert!(
+            report
+                .relayed
+                .iter()
+                .all(|relayed| relayed.transfer_id_changes == 0),
+            "seed {seed}: the CLI changed its transfer ID: {report:?}"
+        );
+        assert!(
+            report.relayed.iter().any(|relayed| relayed.data > 0),
+            "seed {seed}: no DATA reached the peer: {report:?}"
+        );
         if !reported {
+            // The peer gave up or was dropped in every session, and the CLI
+            // was still waiting for a read request when the test stopped it.
+            assert_eq!(output.status.code(), None, "seed {seed}: {output:?}");
+            assert_eq!(report.stops.len(), report.sessions.len(), "seed {seed}");
             continue;
         }
+        assert!(output.status.success(), "seed {seed}: {output:?}");
         completions += 1;
         let last = report.sessions.last().expect("a session");
         assert!(
@@ -701,63 +751,107 @@ fn update_reports_completion_only_after_every_byte_through_an_impaired_link() {
     assert!(completions > 0, "no run completed");
 }
 
-/// TFTP clients by name, as `sh -c` commands. `{server}` becomes the CLI's
-/// address and `{output}` the file to write.
+/// TFTP clients by name, as `sh -c` commands run in a directory of their
+/// own: `$1` is the server's address, `$2` its port and `$3` the file to
+/// write, a plain name in that directory.
 const CLIENTS: &[(&str, &str)] = &[
     (
         "curl",
-        "curl --silent --show-error --output '{output}' tftp://{server}/peer-request.bin",
+        r#"curl --silent --show-error --output "$3" "tftp://$1:$2/peer-request.bin""#,
     ),
     (
         "curl-no-options",
-        "curl --silent --show-error --tftp-no-options --output '{output}' tftp://{server}/peer-request.bin",
+        r#"curl --silent --show-error --tftp-no-options --output "$3" "tftp://$1:$2/peer-request.bin""#,
     ),
     (
         "curl-blksize-1024",
-        "curl --silent --show-error --tftp-blksize 1024 --output '{output}' tftp://{server}/peer-request.bin",
+        r#"curl --silent --show-error --tftp-blksize 1024 --output "$3" "tftp://$1:$2/peer-request.bin""#,
     ),
     (
         "tftp-hpa",
-        "tftp -m binary {server} -c get peer-request.bin '{output}'",
+        r#"tftp -m binary "$1" "$2" -c get peer-request.bin "$3""#,
     ),
     (
         "atftp",
-        "atftp --get --remote-file peer-request.bin --local-file '{output}' {server}",
+        r#"atftp --get --remote-file peer-request.bin --local-file "$3" "$1" "$2""#,
     ),
     (
         "atftp-blksize-1024",
-        "atftp --option 'blksize 1024' --get --remote-file peer-request.bin --local-file '{output}' {server}",
+        r#"atftp --option "blksize 1024" --get --remote-file peer-request.bin --local-file "$3" "$1" "$2""#,
     ),
     (
         "atftp-tsize",
-        "atftp --option tsize --get --remote-file peer-request.bin --local-file '{output}' {server}",
+        r#"atftp --option tsize --get --remote-file peer-request.bin --local-file "$3" "$1" "$2""#,
     ),
     (
         "busybox",
-        "busybox tftp -g -r peer-request.bin -l '{output}' {server}",
+        r#"busybox tftp -g -r peer-request.bin -l "$3" "$1" "$2""#,
     ),
     (
         "busybox-blksize-1024",
-        "busybox tftp -b 1024 -g -r peer-request.bin -l '{output}' {server}",
+        r#"busybox tftp -b 1024 -g -r peer-request.bin -l "$3" "$1" "$2""#,
     ),
+    // BSD tftp splits its commands at spaces, so it gets the bare name.
     (
         "bsd-tftp",
-        "printf 'binary\\nget peer-request.bin {output}\\nquit\\n' | tftp {server}",
+        r#"printf 'binary\nget peer-request.bin %s\nquit\n' "$3" | tftp "$1" "$2""#,
     ),
     (
         "bsd-tftp-no-options",
-        "printf 'options off\\nbinary\\nget peer-request.bin {output}\\nquit\\n' | tftp {server}",
+        r#"printf 'options off\nbinary\nget peer-request.bin %s\nquit\n' "$3" | tftp "$1" "$2""#,
     ),
     (
         "bsd-tftp-blksize-1024",
-        "printf 'blocksize 1024\\nbinary\\nget peer-request.bin {output}\\nquit\\n' | tftp {server}",
+        r#"printf 'blocksize 1024\nbinary\nget peer-request.bin %s\nquit\n' "$3" | tftp "$1" "$2""#,
     ),
 ];
+
+/// The TFTP options (RFC 2347), in order, that a client's first read request
+/// must carry, as the Ubuntu packages in the `network` job send them. The
+/// requests of other clients are only printed.
+fn expected_options(client: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    match client {
+        "curl-no-options" | "tftp-hpa" | "atftp" => Some(&[]),
+        "curl" => Some(&[("tsize", "0"), ("blksize", "512"), ("timeout", "6")]),
+        "curl-blksize-1024" => Some(&[("tsize", "0"), ("blksize", "1024"), ("timeout", "6")]),
+        "atftp-blksize-1024" => Some(&[("blksize", "1024")]),
+        "atftp-tsize" | "busybox" => Some(&[("tsize", "0")]),
+        "busybox-blksize-1024" => Some(&[("blksize", "1024"), ("tsize", "0")]),
+        _ => None,
+    }
+}
+
+/// The options in a read request, as name and value pairs.
+fn request_options(request: &[u8]) -> Vec<(String, String)> {
+    let fields: Vec<String> = request
+        .get(2..)
+        .unwrap_or_default()
+        .split(|&byte| byte == 0)
+        .map(|field| String::from_utf8_lossy(field).into_owned())
+        .collect();
+    // Filename, mode, then name and value pairs, before the final NUL.
+    fields
+        .get(2..fields.len().saturating_sub(1))
+        .unwrap_or_default()
+        .chunks(2)
+        .map(|pair| {
+            (
+                pair[0].to_ascii_lowercase(),
+                pair.get(1).cloned().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
 
 /// Runs each TFTP client named in `OBSERVERIP_INTEROP_CLIENTS`, or the command
 /// in `OBSERVERIP_INTEROP_COMMAND`, against the CLI, for an image that ends
 /// with a short block and one that ends with an empty block. The CLI must
 /// never report completion to a client that did not write every byte.
+///
+/// A named client talks to the CLI through a recording relay, so that its
+/// read request and its ACK of the last block are seen on the wire: some
+/// clients exit 0 even when a transfer fails. The command, such as U-Boot in
+/// QEMU, reaches the CLI's port 69 directly, and its exit status counts.
 #[test]
 #[ignore = "runs external TFTP clients and binds UDP 69: see README"]
 fn tftp_clients_fetch_every_byte() {
@@ -783,22 +877,30 @@ fn tftp_clients_fetch_every_byte() {
             })
             .collect(),
     };
-    let mut table = String::from("client\tbytes\tclient exit\tclient wrote\tCLI\n");
+    let mut table =
+        String::from("client\tbytes\tclient exit\tclient wrote\tlast ACK\tCLI\toptions\n");
     let mut failures = Vec::new();
     for (name, command) in &clients {
+        let custom = name == "custom";
         for len in [IMAGE_LEN, 2 * 512] {
             let (output, report, image) = update_image(
                 &network,
                 vec![module(TARGET, network.peer, "Backyard")],
                 Script::Client {
                     command: command.clone(),
-                    output: scratch_directory().join(format!("{name}-{len}.out")),
+                    directory: run_directory(),
+                    relay: !custom,
                     // A command of the user's, such as U-Boot booting in QEMU, may be slow.
-                    limit: Duration::from_secs(if name == "custom" { 300 } else { 30 }),
+                    limit: Duration::from_secs(if custom { 300 } else { 30 }),
                 },
                 len,
             );
-            let client = report.client.expect("the client ran");
+            let client = report.client.as_ref().expect("the client ran");
+            let relayed = report.relayed.first();
+            let final_acknowledged = relayed.map(|relayed| relayed.final_acknowledged);
+            let options = relayed
+                .and_then(|relayed| relayed.request.as_deref())
+                .map(request_options);
             let reported = text(&output.stdout).starts_with("Transfer complete");
             let fetched = client.bytes.as_deref() == Some(&image[..]);
             let wrote = match &client.bytes {
@@ -816,7 +918,45 @@ fn tftp_clients_fetch_every_byte() {
                 .map_or("still running, stopped".to_owned(), |status| {
                     status.to_string()
                 });
-            writeln!(table, "{name}\t{len}\t{exit}\t{wrote}\t{cli}").unwrap();
+            let succeeded = client.status.is_some_and(|status| status.success());
+            let last_ack = match final_acknowledged {
+                None => "not relayed",
+                Some(true) => "seen",
+                Some(false) => "missing",
+            };
+            writeln!(
+                table,
+                "{name}\t{len}\t{exit}\t{wrote}\t{last_ack}\t{cli}\t{options:?}"
+            )
+            .unwrap();
+            if !succeeded {
+                failures.push(format!(
+                    "{name}, {len} bytes: the client did not finish: {exit}"
+                ));
+            }
+            if final_acknowledged == Some(false) {
+                failures.push(format!(
+                    "{name}, {len} bytes: the relay saw no ACK of the last block"
+                ));
+            }
+            if relayed.is_some_and(|relayed| relayed.transfer_id_changes > 0) {
+                failures.push(format!(
+                    "{name}, {len} bytes: the CLI changed its transfer ID"
+                ));
+            }
+            if let Some(expected) = expected_options(name) {
+                let options = options.clone().unwrap_or_default();
+                let matches = options.len() == expected.len()
+                    && options
+                        .iter()
+                        .zip(expected)
+                        .all(|((name, sent), (option, value))| name == option && sent == value);
+                if !matches {
+                    failures.push(format!(
+                        "{name}, {len} bytes: requested options {options:?}, expected {expected:?}"
+                    ));
+                }
+            }
             if reported && !fetched {
                 failures.push(format!(
                     "{name}, {len} bytes: the CLI reported completion but the client wrote {wrote}"

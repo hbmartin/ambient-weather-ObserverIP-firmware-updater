@@ -64,7 +64,7 @@ scripts/netns-run.sh cargo test --offline -p ambient-weather-observerip-firmware
     --test cli -- --include-ignored --skip tftp_clients
 ```
 
-Set `OBSERVERIP_NETNS_NETEM` to netem parameters to impair the link between the namespaces. `tftp_clients` runs real TFTP clients against the CLI: name them in `OBSERVERIP_INTEROP_CLIENTS`, for example `curl,tftp-hpa,atftp,busybox`, or give a command in `OBSERVERIP_INTEROP_COMMAND`. `scripts/tftp-interop-manual.sh` runs U-Boot's `tftpboot` in QEMU that way. The CI workflow shows each client's name and the packages it needs.
+Set `OBSERVERIP_NETNS_NETEM` to netem parameters to impair the link between the namespaces. The run then fails if either netem queue carried no packets. `tftp_clients` runs real TFTP clients against the CLI. Name them in `OBSERVERIP_INTEROP_CLIENTS`, for example `curl,tftp-hpa,atftp,busybox`. A named client reaches the CLI through a relay that records its read request and checks that it acknowledged the last block, and the client must exit successfully. Or give a command in `OBSERVERIP_INTEROP_COMMAND`. It runs with `sh -c` in a directory of its own, with the CLI's address as `$1`, port 69 as `$2` and the file name to write as `$3`. `scripts/tftp-interop-manual.sh` runs U-Boot's `tftpboot` in QEMU that way. The CI workflow shows each client's name and the packages it needs.
 
 `fuzz/` holds cargo-fuzz targets for the packet parsers. The targets check the parsers' properties against the CLI's own source. The crate sits outside the workspace, so the CLI keeps no dependencies, and it needs nightly. CI runs each target for 30 s.
 

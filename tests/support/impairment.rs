@@ -6,6 +6,13 @@
 //! wherever DATA came from. The updater sees one requester, [`Proxy::upstream`].
 //! The generator's draws follow arrival order, so a seed picks the same
 //! impairments only while datagrams arrive in the same order.
+//!
+//! The proxy also records what crossed it ([`Observed`]): the first read
+//! request, whether the client acknowledged the short last block, and any
+//! datagram from the updater that came from another port than its first
+//! DATA, which the client could not see because the proxy relays them all from
+//! one socket. A [`Reorder`] holds one datagram back until the next block's
+//! has passed, so that it arrives out of order on every run.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -27,12 +34,38 @@ pub struct Impairment {
     pub longest_delay: Duration,
 }
 
+impl Impairment {
+    /// Relays every datagram as it comes.
+    pub const NONE: Self = Self {
+        loss: 0,
+        duplication: 0,
+        delay: 0,
+        shortest_delay: Duration::ZERO,
+        longest_delay: Duration::ZERO,
+    };
+}
+
+/// One datagram the proxy holds back until the datagram after it has passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// The binary tests use none.
+#[allow(dead_code)]
+pub enum Reorder {
+    /// The first copy of DATA `block`, until DATA `block + 1` reaches the
+    /// client.
+    Data(u16),
+    /// The client's first ACK for `block`, until its ACK for `block + 1`
+    /// reaches the updater.
+    Ack(u16),
+}
+
 /// What the proxy did.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Tally {
     pub lost: usize,
     pub duplicated: usize,
     pub delayed: usize,
+    /// Datagrams a [`Reorder`] delivered after the one that followed them.
+    pub reordered: usize,
 }
 
 impl std::ops::AddAssign for Tally {
@@ -40,7 +73,23 @@ impl std::ops::AddAssign for Tally {
         self.lost += other.lost;
         self.duplicated += other.duplicated;
         self.delayed += other.delayed;
+        self.reordered += other.reordered;
     }
+}
+
+/// What crossed the proxy.
+#[derive(Debug, Default)]
+pub struct Observed {
+    pub tally: Tally,
+    /// The client's first read request, as sent.
+    pub request: Option<Vec<u8>>,
+    /// DATA packets the updater sent.
+    pub data: usize,
+    /// The client acknowledged the first DATA shorter than 512 bytes.
+    pub final_acknowledged: bool,
+    /// Datagrams from the updater whose source was not that of its first
+    /// DATA: a change of transfer ID.
+    pub transfer_id_changes: usize,
 }
 
 pub struct Proxy {
@@ -49,17 +98,30 @@ pub struct Proxy {
     /// The requester the updater sees.
     pub upstream: SocketAddr,
     stop: Arc<AtomicBool>,
-    relay: Option<JoinHandle<io::Result<Tally>>>,
+    relay: Option<JoinHandle<io::Result<Observed>>>,
 }
 
 impl Proxy {
     /// Relays between a client and the updater listening at `server`, with
     /// every socket on `address`.
+    // The unit tests start every proxy with start_reordering.
+    #[allow(dead_code)]
     pub fn start(
         address: Ipv4Addr,
         server: SocketAddr,
         impairment: Impairment,
         seed: u64,
+    ) -> io::Result<Self> {
+        Self::start_reordering(address, server, impairment, seed, None)
+    }
+
+    /// [`Proxy::start`], also holding back one datagram as `reorder` says.
+    pub fn start_reordering(
+        address: Ipv4Addr,
+        server: SocketAddr,
+        impairment: Impairment,
+        seed: u64,
+        reorder: Option<Reorder>,
     ) -> io::Result<Self> {
         let bind = || {
             let socket = UdpSocket::bind((address, 0))?;
@@ -79,7 +141,11 @@ impl Proxy {
                 generator: Generator(seed),
                 queue: BinaryHeap::new(),
                 sequence: 0,
-                tally: Tally::default(),
+                reorder,
+                held_back: None,
+                server_transfer: None,
+                final_block: None,
+                observed: Observed::default(),
             };
             thread::spawn(move || relay.run(&stop))
         };
@@ -92,8 +158,8 @@ impl Proxy {
     }
 
     /// Stops relaying, discards datagrams still held back, and returns what
-    /// the proxy did.
-    pub fn finish(mut self) -> io::Result<Tally> {
+    /// the proxy saw and did.
+    pub fn finish(mut self) -> io::Result<Observed> {
         self.stop.store(true, Ordering::Relaxed);
         self.relay
             .take()
@@ -106,6 +172,9 @@ impl Proxy {
 impl Drop for Proxy {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(relay) = self.relay.take() {
+            let _ = relay.join();
+        }
     }
 }
 
@@ -133,11 +202,18 @@ struct Relay {
     generator: Generator,
     queue: BinaryHeap<Reverse<Held>>,
     sequence: u64,
-    tally: Tally,
+    reorder: Option<Reorder>,
+    /// The datagram a [`Reorder`] holds back: its socket, destination and bytes.
+    held_back: Option<(usize, SocketAddr, Vec<u8>)>,
+    /// The updater's transfer ID: the source of its first DATA.
+    server_transfer: Option<SocketAddr>,
+    /// The block number of the first short DATA.
+    final_block: Option<[u8; 2]>,
+    observed: Observed,
 }
 
 impl Relay {
-    fn run(mut self, stop: &AtomicBool) -> io::Result<Tally> {
+    fn run(mut self, stop: &AtomicBool) -> io::Result<Observed> {
         let mut client = None;
         let mut server_transfer = None;
         let mut buffer = [0; 1500];
@@ -154,16 +230,25 @@ impl Relay {
                 match socket {
                     REQUEST => {
                         client = Some(from);
+                        if self.observed.request.is_none() && bytes.starts_with(&[0, 1]) {
+                            self.observed.request = Some(bytes.clone());
+                        }
                         self.hold(UPSTREAM, self.server, bytes);
                     }
                     TRANSFER => {
                         client = Some(from);
+                        if let ([0, 4, high, low, ..], Some(last)) = (&bytes[..], self.final_block)
+                            && [*high, *low] == last
+                        {
+                            self.observed.final_acknowledged = true;
+                        }
                         if let Some(to) = server_transfer {
                             self.hold(UPSTREAM, to, bytes);
                         }
                     }
                     _ => {
                         server_transfer = Some(from);
+                        self.note_from_server(from, &bytes);
                         if let Some(to) = client {
                             self.hold(TRANSFER, to, bytes);
                         }
@@ -177,31 +262,84 @@ impl Relay {
                 .is_some_and(|Reverse(held)| held.at <= now)
             {
                 let Reverse(held) = self.queue.pop().expect("peeked");
-                // A lost send is one more impairment, not a failure of the proxy.
-                let _ = self.sockets[held.via].send_to(&held.bytes, held.to);
+                self.send(held.via, held.to, &held.bytes);
             }
             if idle {
                 thread::sleep(Duration::from_millis(1));
             }
         }
-        Ok(self.tally)
+        Ok(self.observed)
+    }
+
+    /// Notes the transfer ID and the last block from a datagram the updater sent.
+    fn note_from_server(&mut self, from: SocketAddr, bytes: &[u8]) {
+        if let Some(id) = self.server_transfer {
+            if id != from {
+                self.observed.transfer_id_changes += 1;
+            }
+        } else if bytes.starts_with(&[0, 3]) {
+            self.server_transfer = Some(from);
+        }
+        if let [0, 3, high, low, payload @ ..] = bytes {
+            self.observed.data += 1;
+            if payload.len() < 512 && self.final_block.is_none() {
+                self.final_block = Some([*high, *low]);
+            }
+        }
+    }
+
+    /// Sends a datagram, unless a [`Reorder`] holds it back, and after the
+    /// datagram that follows a held one, sends the held one too.
+    fn send(&mut self, via: usize, to: SocketAddr, bytes: &[u8]) {
+        let block = match bytes {
+            [0, opcode @ (3 | 4), high, low, ..] => {
+                Some((*opcode, u16::from_be_bytes([*high, *low])))
+            }
+            _ => None,
+        };
+        let (opcode, held) = match self.reorder {
+            Some(Reorder::Data(held)) => (3, held),
+            Some(Reorder::Ack(held)) => (4, held),
+            None => (0, 0),
+        };
+        if block == Some((opcode, held)) {
+            // The first copy only: the resends that follow pass.
+            self.reorder = None;
+            self.held_back = Some((via, to, bytes.to_vec()));
+            return;
+        }
+        // A lost send is one more impairment, not a failure of the proxy.
+        let _ = self.sockets[via].send_to(bytes, to);
+        if let Some((held_opcode, held_block)) =
+            self.held_back
+                .as_ref()
+                .and_then(|(_, _, held)| match held[..] {
+                    [0, opcode, high, low, ..] => Some((opcode, u16::from_be_bytes([high, low]))),
+                    _ => None,
+                })
+            && block == Some((held_opcode, held_block.wrapping_add(1)))
+        {
+            let (via, to, held) = self.held_back.take().expect("held");
+            let _ = self.sockets[via].send_to(&held, to);
+            self.observed.tally.reordered += 1;
+        }
     }
 
     fn hold(&mut self, via: usize, to: SocketAddr, bytes: Vec<u8>) {
         let impairment = self.impairment;
         if self.generator.chance(impairment.loss) {
-            self.tally.lost += 1;
+            self.observed.tally.lost += 1;
             return;
         }
         let copies = if self.generator.chance(impairment.duplication) {
-            self.tally.duplicated += 1;
+            self.observed.tally.duplicated += 1;
             2
         } else {
             1
         };
         for _ in 0..copies {
             let delay = if self.generator.chance(impairment.delay) {
-                self.tally.delayed += 1;
+                self.observed.tally.delayed += 1;
                 self.generator
                     .between(impairment.shortest_delay, impairment.longest_delay)
             } else {

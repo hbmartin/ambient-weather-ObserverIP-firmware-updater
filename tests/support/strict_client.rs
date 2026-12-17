@@ -1,7 +1,10 @@
 //! A strict RFC 1350 read client. It keeps the first DATA's source as the
-//! transfer ID, writes each block once and in order, acknowledges a
-//! duplicate block again, resends its last packet when nothing arrives, and
-//! dallies after the last block to acknowledge it again if it comes back.
+//! transfer ID, writes each block once and in order, refuses a block longer
+//! than 512 bytes, acknowledges a duplicate block again, resends its last
+//! packet when nothing new arrives, and dallies after the last block to
+//! acknowledge it again if it comes back. Only progress moves what it resends
+//! and when: a duplicate gets its ACK once, and the resend still repeats the
+//! newest ACK on the newest schedule.
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -25,7 +28,8 @@ pub struct Fetched {
     pub bytes: Vec<u8>,
     /// The last block arrived and was acknowledged.
     pub complete: bool,
-    /// The ERROR that ended the session.
+    /// The ERROR that ended the session, also when it came while the client
+    /// dallied with every byte: the server had not seen the last ACK.
     pub error: Option<Vec<u8>>,
 }
 
@@ -94,26 +98,35 @@ pub fn fetch(
                     }
                     transfer_id = Some(from);
                 }
+                if payload.len() > BLOCK_SIZE {
+                    return Err(io::Error::other(format!(
+                        "DATA block {block} carries {} bytes",
+                        payload.len()
+                    )));
+                }
                 heard = now;
+                let acknowledgment = vec![0, 4, *high, *low];
                 if block == next && finished.is_none() {
                     bytes.extend_from_slice(payload);
                     next += 1;
                     if payload.len() < BLOCK_SIZE {
                         finished = Some(now);
                     }
+                    last = (acknowledgment, from);
+                    socket.send_to(&last.0, last.1)?;
+                    sent = now;
                 } else if block >= next {
                     return Err(io::Error::other(format!(
                         "DATA block {block} arrived before block {next}"
                     )));
+                } else {
+                    socket.send_to(&acknowledgment, from)?;
                 }
-                last = (vec![0, 4, *high, *low], from);
-                socket.send_to(&last.0, last.1)?;
-                sent = now;
             }
-            [0, 5, ..] if finished.is_none() => {
+            [0, 5, ..] => {
                 return Ok(Fetched {
                     bytes,
-                    complete: false,
+                    complete: finished.is_some(),
                     error: Some(packet.to_vec()),
                 });
             }
