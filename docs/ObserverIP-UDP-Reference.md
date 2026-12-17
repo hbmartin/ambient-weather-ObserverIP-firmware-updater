@@ -51,6 +51,7 @@ The fields below match values the image prints in its configuration dump at boot
 | Offset | Bytes in the fixture | Matches |
 | --- | --- | --- |
 | `0x08` | `01` | The Search reply identifier (the request has `00`) |
+| `0x09` | `00` | Configuration byte `0x88`, which the reply builder copies here (static analysis: `0x03163E`). A Set request's byte `0x09` replaces it whole. |
 | `0x0a` | 16 zero bytes | `Device Name`, empty in the defaults. The CLI prints an empty name. The Mac app would show a `DSM`-style name. |
 | `0x1a` | `00 0E C6 00 00 01` | MACAR |
 | `0x20` | `C5` | `SC:Cli DHCP:On`: bits `0x80` and `0x40` set, as the Mac parser reads them |
@@ -68,13 +69,13 @@ The fields below match values the image prints in its configuration dump at boot
 
 With a receiver selected, IP Tools sends a **164-byte ASIX control payload** to that receiver's UDP port **25124**. It carries the selected receiver's identity, the computer's HostIP as binary IPv4, and the firmware filename. On Mac the **Update** handler `Tableviewd::bn4:` calls `Tftpsocket`, which issues one `sendto()` and then calls `NetRexDataTftp` to start the TFTP listener. If the source-port bind fails, the Mac code logs the failure and still attempts the send. A capture can therefore show a different source port. The Windows selected-device sender uses the same intended UDP port pair and payload length.
 
-Both apps start the message with `ASIXXISA` and the Upgrade identifier `0x05` at offset `0x08`. The 16-byte receiver name begins at `0x0a`, the six-byte MAC at `0x1a`, the host IPv4 at `0x20`, and the 128-byte filename field at `0x24`. Unused bytes are zero-filled. The Rust CLI binds TFTP before sending the Upgrade request. The CLI's tests pin its bytes for the simulated module to `tests/fixtures/upgrade-request-4.6.2.bin`. [Porting notes](../PORTING.md)
+Both apps start the message with `ASIXXISA` and the Upgrade identifier `0x05` at offset `0x08`. The 16-byte receiver name begins at `0x0a`, the six-byte MAC at `0x1a`, the host IPv4 at `0x20`, and the 128-byte filename field at `0x24`. Unused bytes are zero-filled: the Mac `Tftpsocket` clears its 164-byte buffer on the stack, and the Windows sender calls `memset(…, 0, 0xa4)`. Both send exactly 164 bytes, the Mac with `sendto(…, 0xa4, …)` and Windows with `CAsyncSocket::SendTo(…, 0xa4, 0x6224, …)`. How each fills the filename field is under **File-name limits** below. The Rust CLI binds TFTP before sending the Upgrade request. The CLI's tests pin its bytes for the simulated module to `tests/fixtures/upgrade-request-4.6.2.bin`. [Porting notes](../PORTING.md)
 
 The supplied apps send only Search and Upgrade requests. The Mac app's **Dhcp** button starts the same BOOTP/DHCP and TFTP listeners used for startup recovery. The **Open** button starts a browser session. [IP Tools controls and device list](https://ambientweather.com/mwdownloads/download/link/id/477#page=6)
 
 ### What the 4.6.2 image does with ASIX requests
 
-The dispatcher and handler addresses, and the lengths each port takes, come from static analysis of the image. The last column of the second table, and the Upgrade request's details below, are what the tests `asix_upgrade` and `asix_udp` measure when they send each request to the image in [observerip-sim](ObserverIP-Simulator.md). They measure UDP 25124 only, apart from the sweep of unhandled types, which covers both ports. A request counts as ignored when the image sends no datagram starting with `ASIXXISA` to any address or port, does not reboot, and writes no flash. The simulator's boot loader is a stand-in, so what happens after the reboot on a real module, and whether it fetches the file, is not covered here.
+The dispatcher and handler addresses, and the lengths each port takes, come from static analysis of the image. The last column of the second table, and the Upgrade request's details below, are what the tests `asix_upgrade` and `asix_udp` measure when they send each request to the image in [observerip-sim](ObserverIP-Simulator.md), and each entry names the port it was measured on. A request counts as ignored when the image sends nothing to the requester's port and no datagram starting with `ASIXXISA` to any address or port, does not reboot, and writes no flash. For each answer the tests check its source, the module's address and the listener's port, and its destination, the request's source address and port. The simulator's boot loader is a stand-in, so what happens after the reboot on a real module, and whether it fetches the file, is not covered here.
 
 Each listener copies a request to xDATA `0x373C`, compares the first eight bytes with `ASIXXISA` (`CODE 0x31B0`), and switches on byte `0x08` with `?C?CCASE`. Every type except Search, and on UDP 25124 the version request and type `0x12`, also needs the module's own MAC address at `0x1a`.
 
@@ -84,16 +85,16 @@ Each listener copies a request to xDATA `0x373C`, compares the first eight bytes
 | Lengths taken | 9 or 193 bytes | 9 to 193 bytes |
 | Further check for types that need the MAC | 193 bytes | At least 33 bytes |
 
-| Byte `0x08` | Request | UDP 25122 handler | UDP 25124 handler | What the tests measure on UDP 25124 |
+| Byte `0x08` | Request | UDP 25122 handler | UDP 25124 handler | What the tests measure, and on which port |
 | --- | --- | --- | --- | --- |
-| `0x00` | Search | `0x02C0C0` | `0x04BCC4` | Sends the [Search reply](#the-462-images-search-reply) |
-| `0x02` | Set | `0x045CAC` | `0x0463BB`, 193 bytes only | A request in the Search reply's layout with a new TFTP server (`0x7b`) and file name (`0x7f`) changes both in RAM and flash, and gets an answer of type `0x03` that shows them. The module reboots, without the loader marker, only when bit 0 of byte `0x09` is set. Static analysis of the parser at `0x0383D9` shows that it reads bytes `0x09`, `0x20` and `0xbf` and the fields from `0x26` through the file name, but not the name at `0x0a` or the address at `0x22`. |
-| `0x05` | Upgrade | `0x047175` | `0x0417D3` | See below |
-| `0x08` | Reset | `0x048CDE` | `0x0497C8` | After an Upgrade request changed them, the TFTP server and file name in flash are the defaults again (static analysis: `0x035D9E` restores, `0x04FDAF` saves). The answer has type `0x09`, in the Search reply's layout. The module reboots only when bit 0 of byte `0x09` is set. |
-| `0x0B` | Reboot | `0x047B9B` | `0x04816E` | Answers with the request as type `0x0C`, then reboots |
-| `0x10` | Version | none | `0x0402D4` | Answers with 30 bytes: `ASIXXISA`, `11 00`, `4.6.2`, zero padding |
-| `0x12` | Not named | none | `0x047647` | Nothing the simulator shows: no answer, reboot or flash write |
-| Any other | | none | none | Ignored, with no console line, during the sweep and for 300 ms after it. The sweep sends every other value to both ports. |
+| `0x00` | Search | `0x02C0C0` | `0x04BCC4` | UDP 25122 (`asix_udp`): sends the [Search reply](#the-462-images-search-reply). UDP 25124 is not measured. Static analysis shows that `0x04BCC4` builds the reply with the same `0x031606` and sends it with `0x04A021`, the routine the other UDP 25124 handlers answer the sender with, not by broadcast. |
+| `0x02` | Set | `0x045CAC` | `0x0463BB`, 193 bytes only | UDP 25124: a request in the Search reply's layout with a new TFTP server (`0x7b`) and file name (`0x7f`) changes both in RAM and flash, and gets an answer of type `0x03` that shows them. The module reboots, without the loader marker, only when bit 0 of byte `0x09` is set: it reboots for `0xFF` and not for `0xFE`. The handler keeps only that bit (`ANL A,#0x01` at `0x0463DA`) and reboots when it is 1 (`CJNE A,#0x01` at `0x046476`, then `0x04C951`). Set also saves the whole of byte `0x09` as configuration byte `0x88` (the parser stores it at xDATA `0x3047`, `0x0383FE`), and the answer, RAM and flash all show it. Static analysis of the parser at `0x0383D9` shows that it reads bytes `0x09`, `0x20` and `0xbf` and the fields from `0x26` through the file name, but not the name at `0x0a` or the address at `0x22`. |
+| `0x05` | Upgrade | `0x047175` | `0x0417D3` | UDP 25124: see below. A 164-byte Upgrade request to UDP 25122 is ignored, in a test of its own. |
+| `0x08` | Reset | `0x048CDE` | `0x0497C8` | UDP 25124: an Upgrade request changes the TFTP server and file name in flash, flash still holds them right before the Reset, and after it they are the defaults again (static analysis: `0x035D9E` restores, `0x04FDAF` saves). The answer has type `0x09`, in the Search reply's layout. The module reboots only when bit 0 of byte `0x09` is set: for `0xFF` and not for `0xFE` (`ANL A,#0x01` at `0x0497D5`, `CJNE A,#0x01` at `0x04984D`). |
+| `0x0B` | Reboot | `0x047B9B` | `0x04816E` | UDP 25124: answers with the request as type `0x0C`, then reboots |
+| `0x10` | Version | none | `0x0402D4` | UDP 25124: answers with 30 bytes: `ASIXXISA`, `11 00`, `4.6.2`, zero padding |
+| `0x12` | Not named | none | `0x047647` | UDP 25124: nothing the simulator shows, no answer, reboot or flash write |
+| Any other | | none | none | Both ports: ignored. The sweep changes byte `0x08` of one template per port to every value without a handler: the 164-byte Upgrade request on UDP 25124 and the 193-byte Search reply on UDP 25122. In the 40 ms after each request the module sends nothing to the requester's port and no ASIX datagram anywhere, does not reboot, writes no flash, and prints no console line with `gudpbc_Handle`. The same holds for 300 ms after the last one. |
 
 Every answer but the Search reply goes from the listener's port to the request's source address and port. Set, Reset and Reboot are each three bits from Upgrade's `0x05`, so a single flipped bit cannot turn an Upgrade request into one of them. A request for another MAC address, with another signature, of 32, 9 or 194 bytes, or a 164-byte Upgrade request to UDP 25122, gets no answer and changes nothing. A broadcast Upgrade request is taken by the module whose MAC address it carries.
 
@@ -109,7 +110,7 @@ The multicast listener, off in the defaults (`MC:Off`), has a third dispatcher a
 | `0x0a` | The name from the Search reply | Not read. A request with any name is taken. |
 | `0x1a` | The module's MAC address | Ignores the request unless it is the module's own |
 | `0x20` | The computer's IPv4 address | Saves it as the TFTP server, configuration block offset `0x10` (`0x04F365`) |
-| `0x24` | The file name, NUL-padded to 128 bytes | Saves at most 63 bytes, up to the first NUL, as the file name at configuration offset `0x14`, and ends it with a NUL (`0x04AD56`). Bytes outside ASCII are saved as sent. |
+| `0x24` | The 128-byte file-name field. How each sender fills it is under **File-name limits** below. | Saves at most 63 bytes, up to the first NUL, as the file name at configuration offset `0x14`, and ends it with a NUL (`0x04AD56`). Bytes outside ASCII are saved as sent. |
 | Length | 164 | Takes 33 to 193 bytes |
 
 Then the handler:
@@ -124,8 +125,8 @@ After the reboot the image accepts the saved block: no `Invalid configuration da
 **File-name limits.** Each part of the path to the module has its own:
 
 - **The request.** The file-name field at `0x24` is 128 bytes.
-- **The Mac app.** `bn2:` keeps the chosen file's display name (`displayNameAtPath:`), which can leave out a hidden extension. `Tftpsocket` copies `[name length]` bytes of its UTF-8 form. `length` counts UTF-16 units, so a name outside ASCII loses its last bytes. `__memcpy_chk` stops the app when the count is over 128, and a name of exactly 128 leaves no NUL.
-- **The Windows app.** The sender at `0x14000a430` converts `CFileDialog::GetFileName()` with `WideCharToMultiByte(CP_THREAD_ACP)`, then copies `GetLength()` bytes, also a count of UTF-16 units. It checks no bound. The request carries the first 128 bytes, and the stack buffer it copies into holds 140.
+- **The Mac app.** `bn2:` keeps the chosen file's display name (`displayNameAtPath:`), which can leave out a hidden extension. `Tftpsocket` copies `[name length]` bytes of its UTF-8 form into its zeroed buffer. `length` counts UTF-16 units, so a name outside ASCII loses its last bytes. A shorter name than 128 ends in NUL padding, a name of exactly 128 leaves no NUL, and `__memcpy_chk` stops the app when the count is over 128.
+- **The Windows app.** The sender at `0x14000a430` converts `CFileDialog::GetFileName()` with `WideCharToMultiByte(CP_THREAD_ACP)`, then copies `GetLength()` bytes, also a count of UTF-16 units, into its zeroed buffer. It checks no bound. A shorter name than 128 ends in NUL padding, a name of exactly 128 leaves no NUL, and a longer one runs past the field: the request carries its first 128 bytes, and the stack buffer it copies into holds 140.
 - **The CLI.** It takes printable ASCII names of at most 127 bytes, without path separators. That is its own rule, so that the field always ends with a NUL.
 - **The 4.6.2 image.** It keeps the first 63 bytes, as above.
 - **The boot loader.** Whether it reads the saved name, and which name its TFTP read request carries, is unverified. The CLI serves its image whatever name the request asks for, so the 63-byte limit is no reason to lower the CLI's.
