@@ -1939,6 +1939,26 @@ mod tests {
         );
     }
 
+    /// The router port from which `data` reached the module's `port`.
+    fn router_port(module: &Module, port: u16, data: &[u8]) -> Option<u16> {
+        module
+            .datagrams
+            .iter()
+            .find(|(to, _, sent)| *to == port && sent == data)
+            .map(|(_, sender, _)| sender.port)
+    }
+
+    /// Runs the LAN until `data` reaches the module's `port`, and returns the
+    /// router port it came from.
+    fn run_until_heard(setup: &mut Setup, port: u16, data: &[u8]) -> u16 {
+        assert!(
+            setup.run(5_000, |_, module| router_port(module, port, data).is_some()),
+            "{:?} never reached port {port}",
+            String::from_utf8_lossy(data)
+        );
+        router_port(&setup.module, port, data).expect("heard")
+    }
+
     #[test]
     fn an_answer_from_a_port_without_a_forward_comes_from_a_socket_the_host_can_answer() {
         let mut setup = Setup::leased(Behavior::Silent);
@@ -1951,14 +1971,63 @@ mod tests {
             "a separate socket for module port {OTHER_PORT}"
         );
         assert_eq!(from.ip(), forward.ip());
+        let router = router_port(&setup.module, ECHO_PORT, b"other port").expect("heard");
 
         client.send_to(b"answer", from).expect("send");
-        assert!(setup.run(5_000, |_, module| {
-            module
-                .datagrams
-                .iter()
-                .any(|(port, _, data)| *port == OTHER_PORT && data == b"answer")
-        }));
+        assert_eq!(
+            run_until_heard(&mut setup, OTHER_PORT, b"answer"),
+            router,
+            "the reply leaves the router from the same port"
+        );
+    }
+
+    #[test]
+    fn a_reply_through_the_forward_for_the_answering_port_keeps_its_router_port() {
+        let mut setup = Setup::leased(Behavior::Silent);
+        let (client, forward) = udp_forward(&mut setup, ECHO_PORT, UdpDestination::Module);
+        let (_, other) = udp_forward(&mut setup, OTHER_PORT, UdpDestination::Module);
+        client
+            .send_to(b"other, by a forward", forward)
+            .expect("send");
+        let (_, from) = receive_datagram(&mut setup, &client);
+        assert_eq!(from, other, "the forward for module port {OTHER_PORT}");
+        let router = router_port(&setup.module, ECHO_PORT, b"other, by a forward").expect("heard");
+
+        client.send_to(b"reply", from).expect("send");
+        assert_eq!(run_until_heard(&mut setup, OTHER_PORT, b"reply"), router);
+    }
+
+    #[test]
+    fn two_exchanges_of_one_program_answered_from_one_port_keep_their_router_ports() {
+        let mut setup = Setup::leased(Behavior::Silent);
+        let (client, first) = udp_forward(&mut setup, ECHO_PORT, UdpDestination::Module);
+        let (_, second) = udp_forward(&mut setup, ECHO_PORT, UdpDestination::Module);
+        client.send_to(b"other 1", first).expect("send");
+        client.send_to(b"other 2", second).expect("send");
+        let mut answered = std::collections::BTreeMap::new();
+        for _ in 0..2 {
+            let (data, from) = receive_datagram(&mut setup, &client);
+            answered.insert(data, from);
+        }
+        let (one, two) = (
+            answered[&b"other 1".to_vec()],
+            answered[&b"other 2".to_vec()],
+        );
+        assert_ne!(one, two, "each exchange gets a socket of its own");
+        let routers = [b"other 1", b"other 2"]
+            .map(|data| router_port(&setup.module, ECHO_PORT, data).expect("heard"));
+        assert_ne!(routers[0], routers[1]);
+
+        client.send_to(b"reply 1", one).expect("send");
+        client.send_to(b"reply 2", two).expect("send");
+        assert_eq!(
+            run_until_heard(&mut setup, OTHER_PORT, b"reply 1"),
+            routers[0]
+        );
+        assert_eq!(
+            run_until_heard(&mut setup, OTHER_PORT, b"reply 2"),
+            routers[1]
+        );
     }
 
     #[test]

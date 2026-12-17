@@ -77,28 +77,48 @@ impl<W: Write> Writer<W> {
 /// # Errors
 ///
 /// Returns the error from reading, or [`io::ErrorKind::InvalidData`] for a
-/// file that is not a little-endian Ethernet capture with microsecond times.
+/// file that is not a little-endian Ethernet capture with microsecond times,
+/// or with a record whose header no writer could have written: longer than
+/// the file's snapshot length or than the frame it came from, or with a
+/// microsecond count of a second or more.
 pub fn read(mut input: impl Read) -> io::Result<Vec<(Duration, Vec<u8>)>> {
     let mut bytes = Vec::new();
     input.read_to_end(&mut bytes)?;
     let word = |at: usize| {
         bytes
-            .get(at..at + 4)
+            .get(at..at.checked_add(4)?)
             .map(|word| u32::from_le_bytes(word.try_into().expect("four bytes")))
     };
+    let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
     if word(0) != Some(MAGIC) || word(20) != Some(ETHERNET) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        return Err(invalid(
             "not a little-endian Ethernet pcap file with microsecond times",
         ));
     }
+    let snapshot_length = word(16).ok_or_else(|| invalid("no snapshot length"))?;
     let mut records = Vec::new();
-    let mut at = 24;
-    while let (Some(seconds), Some(micros), Some(length)) = (word(at), word(at + 4), word(at + 8)) {
-        let start = at + 16;
+    let mut at: usize = 24;
+    while let Some(start) = at.checked_add(16) {
+        let (Some(seconds), Some(micros), Some(length), Some(original)) =
+            (word(at), word(at + 4), word(at + 8), word(at + 12))
+        else {
+            break;
+        };
+        if length > snapshot_length || length > original {
+            return Err(invalid(&format!(
+                "a record at byte {at} holds {length} bytes of a {original}-byte frame, \
+                 with a snapshot length of {snapshot_length}"
+            )));
+        }
+        if micros >= 1_000_000 {
+            return Err(invalid(&format!(
+                "a record at byte {at} has {micros} microseconds"
+            )));
+        }
         let Some(frame) = usize::try_from(length)
             .ok()
-            .and_then(|length| bytes.get(start..start + length))
+            .and_then(|length| start.checked_add(length))
+            .and_then(|end| bytes.get(start..end))
         else {
             break;
         };
@@ -134,6 +154,37 @@ mod tests {
             read(&bytes[1..]).expect_err("no header").kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    /// A record header no writer could have written is refused, not read as
+    /// a frame or taken for the end of the file.
+    #[test]
+    fn a_record_that_cannot_be_is_refused() {
+        let mut writer = Writer::new(Vec::new()).expect("header");
+        writer.write(Duration::ZERO, &[1; 60]).expect("write");
+        let valid = writer.out;
+        let record = |length: u32, original: u32, micros: u32| {
+            let mut bytes = valid.clone();
+            bytes.extend(0_u32.to_le_bytes());
+            bytes.extend(micros.to_le_bytes());
+            bytes.extend(length.to_le_bytes());
+            bytes.extend(original.to_le_bytes());
+            bytes.extend([0; 60]);
+            bytes
+        };
+        assert_eq!(read(&record(60, 60, 0)[..]).expect("read").len(), 2);
+        for (length, original, micros) in [
+            (65_536, 65_536, 0),
+            (u32::MAX, u32::MAX, 0),
+            (60, 59, 0),
+            (60, 60, 1_000_000),
+        ] {
+            let error = read(&record(length, original, micros)[..]).expect_err("refused");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        }
+        // A record cut short by a writer still running is only left out.
+        let cut = record(60, 60, 0);
+        assert_eq!(read(&cut[..cut.len() - 1]).expect("read").len(), 1);
     }
 
     #[test]

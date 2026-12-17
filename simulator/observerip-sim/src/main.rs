@@ -54,16 +54,18 @@ time and has no instruction limit unless --max-instructions sets one.
 --forward-udp relays datagrams sent to HOST:PORT to MODULE_PORT on the module,
 at its leased address or, with :broadcast, at 255.255.255.255. HOST must be a
 specific address, not a wildcard such as 0.0.0.0. Each host program's
-datagrams leave the router from a port of its own, and what the module sends
-back to that port, unicast or broadcast, returns to the program from the
-forward it sent to, or from another socket on HOST when the module answers
-from another port. It also attaches the virtual LAN and keeps the run to real
-time.
+datagrams to each forward leave the router from a port of their own, and what
+the module sends back to that port, unicast or broadcast, returns to the
+program from the forward it sent to, or from another socket on HOST when the
+module answers from another port. What the program sends to that socket
+leaves the router from the same port. It also attaches the virtual LAN and
+keeps the run to real time.
 --lan sets the router's address and prefix (default 192.168.0.1/24). The
 module's lease is the address 100 in that network, which must lie inside
 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 198.18.0.0/15.
 --capture writes every frame on the virtual LAN's wire, both ways, to PATH as
-a pcap file, timed by the simulated clock from 0.
+a pcap file, timed by the simulated clock from 0. PATH must not exist yet, and
+cannot be the --flash-state file. It is created once every forward is bound.
 --lan and --capture need --forward or --forward-udp, which attach the LAN.
 Ctrl-C ends a run the way its limit does: it saves the flash state and prints
 the trace and summary. A second Ctrl-C quits at once.
@@ -545,6 +547,56 @@ enum FlashPublish {
     CreateNew,
 }
 
+/// Creates the capture file at `path`. It must be a new file, so that a
+/// capture never replaces another, such as the firmware image or a flash
+/// state, and it must not be `flash_state`, which the run saves when it ends,
+/// even when neither existed before.
+fn create_capture(path: &Path, flash_state: Option<&Path>) -> Result<File, Box<dyn Error>> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| {
+            format!(
+                "creating {}: {error}; --capture needs a new file",
+                path.display()
+            )
+        })?;
+    if let Some(state) = flash_state
+        && same_file(&file, path, state)?
+    {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(format!(
+            "--capture {} is the --flash-state file, which the run saves when it ends",
+            path.display()
+        )
+        .into());
+    }
+    Ok(file)
+}
+
+/// Whether `other` names `file`, which was opened at `path`.
+fn same_file(file: &File, path: &Path, other: &Path) -> io::Result<bool> {
+    let other_metadata = match fs::metadata(other) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let _ = path;
+        let metadata = file.metadata()?;
+        Ok(metadata.dev() == other_metadata.dev() && metadata.ino() == other_metadata.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, other_metadata);
+        Ok(fs::canonicalize(path)? == fs::canonicalize(other)?)
+    }
+}
+
 /// Publishes a complete flash state using a private, exclusively created sibling.
 fn save_flash(path: &Path, flash: &[u8], publish: FlashPublish) -> io::Result<()> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -614,12 +666,8 @@ impl Network {
             return Ok(None);
         }
         let mut lan = VirtualLan::new(options.lease);
-        if let Some(path) = &options.capture {
-            let file = File::create(path)
-                .map_err(|error| format!("creating {}: {error}", path.display()))?;
-            lan.capture(Box::new(BufWriter::new(file)))?;
-            eprintln!("observerip-sim: capturing the wire to {}", path.display());
-        }
+        // Every forward is bound before the capture is created, so that a run
+        // that cannot start leaves no capture behind.
         for forward in &options.forwards {
             let listener = TcpListener::bind(forward.host)
                 .map_err(|error| format!("listening on {}: {error}", forward.host))?;
@@ -647,6 +695,11 @@ impl Network {
                 "observerip-sim: forwarding UDP {address} to module port {}{broadcast}",
                 forward.module_port
             );
+        }
+        if let Some(path) = &options.capture {
+            let file = create_capture(path, options.flash_state.as_deref())?;
+            lan.capture(Box::new(BufWriter::new(file)))?;
+            eprintln!("observerip-sim: capturing the wire to {}", path.display());
         }
         let clock_hz = u128::from(options.clock.hz());
         let poll_clocks = clock_hz * LAN_POLL_INTERVAL.as_nanos() / 1_000_000_000;
@@ -953,6 +1006,63 @@ mod tests {
             parse(&["--capture", "wire.pcap", "--forward", "8080:80"]),
             Ok(())
         );
+    }
+
+    /// What `Network::open` says for `args`, or `None` if it opened.
+    fn network_error(args: &[&std::ffi::OsStr]) -> Option<String> {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let options = RunOptions::parse(&args).expect("valid options");
+        Network::open(&options).err().map(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_capture_never_replaces_a_file() {
+        let directory = scratch::ScratchDir::new("capture-exists");
+        let firmware = directory.path().join("firmware.bin");
+        fs::write(&firmware, b"firmware").unwrap();
+        let error = network_error(&[
+            "--forward-udp".as_ref(),
+            "127.0.0.1:0:25122".as_ref(),
+            "--capture".as_ref(),
+            firmware.as_os_str(),
+        ])
+        .expect("refused");
+        assert!(error.ends_with("--capture needs a new file"), "{error}");
+        assert_eq!(fs::read(&firmware).unwrap(), b"firmware");
+    }
+
+    #[test]
+    fn a_capture_cannot_be_the_flash_state_even_when_both_are_new() {
+        let directory = scratch::ScratchDir::new("capture-state");
+        let state = directory.path().join("module.flash");
+        let error = network_error(&[
+            "--forward-udp".as_ref(),
+            "127.0.0.1:0:25122".as_ref(),
+            "--capture".as_ref(),
+            state.as_os_str(),
+            "--flash-state".as_ref(),
+            directory.path().join(".").join("module.flash").as_os_str(),
+        ])
+        .expect("refused");
+        assert!(error.contains("is the --flash-state file"), "{error}");
+        assert!(!state.exists(), "the refused capture was left behind");
+    }
+
+    #[test]
+    fn a_failed_forward_leaves_no_capture() {
+        let taken = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let forward = format!("{}:25122", taken.local_addr().unwrap());
+        let directory = scratch::ScratchDir::new("capture-bind");
+        let capture = directory.path().join("wire.pcap");
+        let error = network_error(&[
+            "--forward-udp".as_ref(),
+            forward.as_ref(),
+            "--capture".as_ref(),
+            capture.as_os_str(),
+        ])
+        .expect("refused");
+        assert!(error.starts_with("binding UDP"), "{error}");
+        assert!(!capture.exists());
     }
 
     #[test]

@@ -2,17 +2,19 @@
 //!
 //! A forward binds a host address and relays each datagram that arrives there
 //! into the virtual LAN, from the router to one module port: at the module's
-//! leased address, or as a limited broadcast. The router sends each host
-//! program's datagrams from a router port of its own, the program's own port
-//! when no other program holds it, and remembers the pairing. Datagrams the
-//! module sends to that router port, unicast or broadcast, go back to the host
-//! program. They leave the host from the forward the program sent to, when
-//! they come from that forward's module port, as a port forward answers.
-//! Otherwise they leave from another forward at that host address for the
-//! module port they came from, or else from a host socket the relay opens for
-//! that module port and closes once it goes unused. A host program can answer
-//! to the address it heard from, and the router passes that on to the same
-//! module port.
+//! leased address, or as a limited broadcast. The router sends a host
+//! program's datagrams to each forward from a router port of its own for that
+//! program and forward, the program's own port when no other mapping holds
+//! it, and remembers the pairing. Datagrams the module sends to that router
+//! port, unicast or broadcast, go back to the host program. They leave the
+//! host from the forward the program sent to, when they come from that
+//! forward's module port, as a port forward answers. Otherwise they leave
+//! from another host socket at that address for the module port they came
+//! from: a forward the user asked for, else one the relay opens for that
+//! module port and closes once it goes unused. A socket another exchange of
+//! the same program already uses is never shared, so the relay opens another.
+//! A host program can answer to the address it heard from, and the router
+//! passes that on to the same module port from the same router port.
 //!
 //! A forward needs a specific host address, not a wildcard one, because the
 //! module's answers leave from the address the program reached.
@@ -74,6 +76,10 @@ struct Mapping {
     peer: SocketAddr,
     /// The forward it sent to, where the module's answers leave the host.
     via: SocketAddr,
+    /// The other host sockets the module's datagrams for this mapping left
+    /// from, because they came from a port `via` does not relay to. What the
+    /// program sends to one of them leaves from this mapping's router port too.
+    alternates: Vec<SocketAddr>,
     router_port: u16,
     socket: SocketHandle,
     /// The last datagram either way, on the station's clock.
@@ -240,13 +246,13 @@ impl UdpRelay {
                 let Ok((len, meta)) = router.recv_slice(&mut self.buffer) else {
                     break;
                 };
-                let (peer, via) = (mapping.peer, mapping.via);
+                let peer = mapping.peer;
                 self.mappings[index].last_used = now;
                 let port = meta.endpoint.port;
                 let broadcast = meta.local_address.is_some_and(|local| match local {
                     IpAddress::Ipv4(local) => local != self.router,
                 });
-                let Some(host) = self.host_socket(via, port, now, events) else {
+                let Some(host) = self.host_socket(index, port, now, events) else {
                     continue;
                 };
                 let host = &mut self.sockets[host];
@@ -272,35 +278,75 @@ impl UdpRelay {
             }
             live
         });
-        self.sockets
-            .retain(|host| host.forward || now.saturating_sub(host.last_used) < MAPPING_TIMEOUT);
+        let mut closed = Vec::new();
+        self.sockets.retain(|host| {
+            let live = host.forward || now.saturating_sub(host.last_used) < MAPPING_TIMEOUT;
+            if !live {
+                closed.push(host.address);
+            }
+            live
+        });
+        for mapping in &mut self.mappings {
+            mapping
+                .alternates
+                .retain(|address| !closed.contains(address));
+        }
     }
 
     /// The index of the host socket that carries the module's datagrams from
-    /// `module_port` to programs that sent to the host socket `via`: `via`
-    /// itself when it relays to that port, then the first other socket at its
-    /// address that does, or else a socket the relay opens at its address, on
-    /// the module's port when that is free.
+    /// `module_port` to the program of mapping `index`. That is the forward it
+    /// sent to when that relays to the port, then a socket the mapping already
+    /// uses for the port. Otherwise it is another socket at the forward's
+    /// address for the port that no other mapping of the same program uses, a
+    /// forward the user asked for before one the relay opened, or else a
+    /// socket the relay opens there, on the module's port when that is free.
+    /// The mapping keeps the socket as an alternate.
     fn host_socket(
+        &mut self,
+        index: usize,
+        module_port: u16,
+        now: Duration,
+        events: &mut Vec<Event>,
+    ) -> Option<usize> {
+        let mapping = &self.mappings[index];
+        let (peer, via) = (mapping.peer, mapping.via);
+        let serves = |host: &HostSocket| host.module_port == module_port;
+        let own = self.sockets.iter().position(|host| {
+            serves(host) && (host.address == via || mapping.alternates.contains(&host.address))
+        });
+        if own.is_some() {
+            return own;
+        }
+        let taken = |address: SocketAddr| {
+            self.mappings.iter().any(|other| {
+                other.peer == peer && (other.via == address || other.alternates.contains(&address))
+            })
+        };
+        let free = |host: &HostSocket| {
+            host.address.ip() == via.ip() && serves(host) && !taken(host.address)
+        };
+        let found = self
+            .sockets
+            .iter()
+            .position(|host| host.forward && free(host))
+            .or_else(|| self.sockets.iter().position(free))
+            .or_else(|| self.open(via, module_port, now, events))?;
+        self.mappings[index]
+            .alternates
+            .push(self.sockets[found].address);
+        Some(found)
+    }
+
+    /// Opens a host socket at `via`'s address that carries the module's
+    /// datagrams from `module_port`, on that port when it is free, and
+    /// returns its index.
+    fn open(
         &mut self,
         via: SocketAddr,
         module_port: u16,
         now: Duration,
         events: &mut Vec<Event>,
     ) -> Option<usize> {
-        let serves = |host: &HostSocket| host.module_port == module_port;
-        let found = self
-            .sockets
-            .iter()
-            .position(|host| host.address == via && serves(host))
-            .or_else(|| {
-                self.sockets
-                    .iter()
-                    .position(|host| host.address.ip() == via.ip() && serves(host))
-            });
-        if found.is_some() {
-            return found;
-        }
         let opened = UdpSocket::bind((via.ip(), module_port))
             .or_else(|_| UdpSocket::bind((via.ip(), 0)))
             .and_then(|socket| {
@@ -330,19 +376,18 @@ impl UdpRelay {
         }
     }
 
-    /// The router port for `peer` reaching the host socket `via`, opening
-    /// one if it has none.
+    /// The router port for `peer` reaching the host socket `via`, either the
+    /// forward of a mapping or one of its alternates, opening one if it has
+    /// none.
     fn mapping(
         &mut self,
         sockets: &mut SocketSet<'static>,
         peer: SocketAddr,
         via: SocketAddr,
     ) -> Option<&mut Mapping> {
-        if let Some(index) = self
-            .mappings
-            .iter()
-            .position(|mapping| mapping.peer == peer && mapping.via == via)
-        {
+        if let Some(index) = self.mappings.iter().position(|mapping| {
+            mapping.peer == peer && (mapping.via == via || mapping.alternates.contains(&via))
+        }) {
             return self.mappings.get_mut(index);
         }
         let in_use: BTreeSet<u16> = self
@@ -365,6 +410,7 @@ impl UdpRelay {
         self.mappings.push(Mapping {
             peer,
             via,
+            alternates: Vec::new(),
             router_port,
             socket,
             last_used: Duration::ZERO,
@@ -439,17 +485,78 @@ mod tests {
             .expect("forward");
         let mut events = Vec::new();
         let start = Duration::from_secs(5);
+        relay
+            .mapping(&mut sockets, peer("192.0.2.1:25120"), via)
+            .expect("a free port")
+            .last_used = start + MAPPING_TIMEOUT;
         let opened = relay
-            .host_socket(via, 25_124, start, &mut events)
+            .host_socket(0, 25_124, start, &mut events)
             .expect("opened");
         assert!(!relay.sockets[opened].forward);
         assert_eq!(relay.sockets.len(), 2);
+        let alternate = relay.sockets[opened].address;
+        assert_eq!(relay.mappings[0].alternates, [alternate]);
 
         relay.relay_to_host(&mut sockets, start + MAPPING_TIMEOUT / 2, &mut events);
         assert_eq!(relay.sockets.len(), 2);
         relay.relay_to_host(&mut sockets, start + MAPPING_TIMEOUT, &mut events);
         assert_eq!(relay.sockets.len(), 1);
         assert_eq!(relay.forwards(), 1, "the forward stays");
+        assert!(
+            relay.mappings[0].alternates.is_empty(),
+            "the closed socket is no longer an alternate"
+        );
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    /// Two mappings of one program never share an alternate, and a forward
+    /// the user asked for comes before a socket the relay opened.
+    #[test]
+    fn alternates_prefer_forwards_and_are_never_shared_by_one_program() {
+        let mut relay = UdpRelay::new(Ipv4Addr::new(192, 0, 2, 254));
+        let mut sockets = SocketSet::new(Vec::new());
+        let bind = || UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let (first, second) = (bind(), bind());
+        let (first, second) = (
+            first.local_addr().expect("address"),
+            second.local_addr().expect("address"),
+        );
+        let mut events = Vec::new();
+        let program = peer("192.0.2.1:25120");
+        relay.mapping(&mut sockets, program, first).expect("first");
+        relay
+            .mapping(&mut sockets, program, second)
+            .expect("second");
+        // A socket the relay opened for port 25124, before any forward for it.
+        let opened = relay.open(first, 25_124, Duration::ZERO, &mut events);
+        let opened = relay.sockets[opened.expect("opened")].address;
+        let forward = bind();
+        let forward_address = forward.local_addr().expect("address");
+        relay
+            .forward(forward, 25_124, UdpDestination::Module)
+            .expect("forward");
+
+        let chosen = relay
+            .host_socket(0, 25_124, Duration::ZERO, &mut events)
+            .expect("a socket");
+        assert_eq!(relay.sockets[chosen].address, forward_address);
+        let chosen = relay
+            .host_socket(1, 25_124, Duration::ZERO, &mut events)
+            .expect("a socket");
+        assert_eq!(relay.sockets[chosen].address, opened);
+        let chosen = relay
+            .host_socket(0, 25_124, Duration::ZERO, &mut events)
+            .expect("a socket");
+        assert_eq!(relay.sockets[chosen].address, forward_address, "kept");
+
+        // Another program may use the same sockets.
+        relay
+            .mapping(&mut sockets, peer("192.0.2.2:25120"), first)
+            .expect("other");
+        let chosen = relay
+            .host_socket(2, 25_124, Duration::ZERO, &mut events)
+            .expect("a socket");
+        assert_eq!(relay.sockets[chosen].address, forward_address);
         assert!(events.is_empty(), "{events:?}");
     }
 
