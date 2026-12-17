@@ -3,21 +3,21 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use observerip_sim::board::{Board, Reset, SystemClock};
 use observerip_sim::boot::{BootRegion, CONFIG_SECTOR};
 use observerip_sim::cpu::{Bus, SfrRead};
-use observerip_sim::image::{ERASED, FLASH_SIZE, FirmwareImage, LOAD_ADDRESS};
+use observerip_sim::image::{ERASED, FLASH_SIZE, LOAD_ADDRESS};
 use observerip_sim::machine::Machine;
 
 #[path = "support/scratch.rs"]
 mod scratch;
 use scratch::ScratchDir;
+#[path = "support/stock.rs"]
+mod stock;
+use stock::firmware;
 
-/// CRC-32 in the stock 4.6.2 file name.
-const FIRMWARE_CRC: u32 = 0xB064_B0E2;
 /// The 4.6.2 main loop's backwards AJMP and its target.
 const LOOP_BACK_EDGE: u32 = 0x02_DD4E;
 const LOOP_START: u32 = 0x02_DA80;
@@ -25,20 +25,6 @@ const BOOT_LIMIT: u64 = 100_000_000;
 const WDCON: u8 = 0xD8;
 const WDCON_EWT: u8 = 0x02;
 const WDCON_WTRF: u8 = 0x04;
-
-fn firmware() -> (PathBuf, FirmwareImage) {
-    let path = env::var_os("OBSERVERIP_FIRMWARE")
-        .map(PathBuf::from)
-        .expect("set OBSERVERIP_FIRMWARE to the stock 4.6.2 image");
-    let image = FirmwareImage::load(&path).expect("firmware image loads");
-    assert_eq!(
-        image.crc32(),
-        FIRMWARE_CRC,
-        "{} is not the stock 4.6.2 image",
-        path.display()
-    );
-    (path, image)
-}
 
 fn sim() -> Command {
     Command::new(env!("CARGO_BIN_EXE_observerip-sim"))

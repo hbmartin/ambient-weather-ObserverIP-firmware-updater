@@ -12,18 +12,15 @@
 //!     cargo test -p observerip-sim --test ucsim_lockstep -- --ignored
 //! ```
 
+#[path = "support/stock.rs"]
+mod stock;
 mod support;
-
-use std::env;
-use std::path::PathBuf;
 
 use observerip_sim::board::{Board, SystemClock, XRAM_SIZE};
 use observerip_sim::cpu::AddressMode;
-use observerip_sim::image::{ENTRY_ADDRESS, FirmwareImage, LOAD_ADDRESS};
+use observerip_sim::image::{ENTRY_ADDRESS, LOAD_ADDRESS};
 use observerip_sim::machine::Machine;
 
-/// CRC-32 in the stock 4.6.2 file name.
-const FIRMWARE_CRC: u32 = 0xB064_B0E2;
 /// The `LJMP 0x02D8EC` into the main program.
 const HANDOFF: u32 = 0x00_9A81;
 const MAIN_PROGRAM: u32 = 0x02_D8EC;
@@ -36,24 +33,10 @@ const HANDOFF_INSTRUCTIONS: usize = 169_357;
 /// µCsim 0.9.9's DS390F maps ROM only below this address.
 const UCSIM_ROM_END: u32 = 0x02_0000;
 
-fn firmware() -> FirmwareImage {
-    let path = env::var_os("OBSERVERIP_FIRMWARE")
-        .map(PathBuf::from)
-        .expect("set OBSERVERIP_FIRMWARE to the stock 4.6.2 image");
-    let image = FirmwareImage::load(&path).expect("firmware image loads");
-    assert_eq!(
-        image.crc32(),
-        FIRMWARE_CRC,
-        "{} is not the stock 4.6.2 image",
-        path.display()
-    );
-    image
-}
-
 #[test]
 #[ignore = "requires ucsim_51 and OBSERVERIP_FIRMWARE"]
 fn startup_matches_ucsim_through_the_main_program_handoff() {
-    let image = firmware();
+    let (_, image) = stock::firmware();
     let mut machine = Machine::new(Board::new(image.flash_contents(&[]), SystemClock::Mhz100));
     machine.cpu_mut().set_mode(AddressMode::Flat);
     machine.cpu_mut().set_pc(ENTRY_ADDRESS);
