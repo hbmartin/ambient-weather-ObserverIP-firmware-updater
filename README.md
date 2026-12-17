@@ -34,7 +34,7 @@ Connect the computer and module by Ethernet to the same local network. Download 
 
 Use `--broadcast` with either command if the default `255.255.255.255` discovery goes out the wrong interface. For example, use `--broadcast 192.0.2.255` on the `192.0.2.0/24` network. The firmware basename must use printable ASCII and fit in 127 bytes.
 
-Discovery uses UDP 25120 and 25122. An update also uses UDP 25125 and 25124 for the request, UDP 69 for the TFTP listener, and an OS-assigned UDP port for the transfer. Close any other TFTP listener on the chosen host address. If the OS denies binding UDP 69, rerun the update with `sudo "$(command -v observerip)" update ...` and the same arguments.
+Discovery uses UDP 25120 and 25122. An update also uses UDP 25125 and 25124 for the request, UDP 69 for the TFTP listener, and an OS-assigned UDP port for the transfer. Close any other TFTP listener on the chosen host address. If the OS denies binding UDP 69, rerun the update with `sudo "$(command -v observerip)" update ...` and the same arguments. On macOS this is the usual case: an unprivileged process may bind UDP 69 only on the wildcard address, and the CLI binds the `--host-ip` address, as both vendor apps do.
 
 ## Power-on recovery
 
