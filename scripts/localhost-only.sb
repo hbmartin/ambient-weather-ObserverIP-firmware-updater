@@ -1,0 +1,11 @@
+;; A macOS sandbox profile for tests that make the observerip CLI send
+;; packets: it may bind any local port, but send only to this host's loopback
+;; and receive only on it. Profiles can name no host but localhost or *.
+;;
+;;   sandbox-exec -f scripts/localhost-only.sb observerip discover --broadcast 127.0.0.1
+(version 1)
+(allow default)
+(deny network*)
+(allow network-bind (local ip "*:*"))
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))

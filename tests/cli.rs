@@ -1,14 +1,21 @@
 //! The `observerip` binary against a **Loopback test peer**, over real UDP on
 //! the CLI's fixed ports, checking what it prints and its exit status.
 //!
-//! The peer listens on 127.0.0.1 unless `scripts/netns-run.sh` sets the
-//! `OBSERVERIP_NETNS_*` variables, which put the CLI in a network namespace of
-//! its own behind a veth link. The tests share the fixed ports, so they take
-//! turns. Tests that serve an image bind UDP 69, which needs root or that
-//! script, and are ignored otherwise.
+//! A test that makes the CLI send packets runs only where it cannot reach a
+//! real network (`tests/support/isolation.rs`):
+//!
+//! - On Linux it runs under `scripts/netns-run.sh`, with the CLI in a network
+//!   namespace of its own behind a veth link. Elsewhere on Linux it is ignored.
+//! - On macOS the CLI runs on 127.0.0.1 under `sandbox-exec` with
+//!   `scripts/localhost-only.sb`.
+//!
+//! The tests share the fixed ports, so they take turns. Tests that serve an
+//! image bind UDP 69, which needs root on macOS, and are ignored otherwise.
 
 #[path = "support/impairment.rs"]
 mod impairment;
+#[path = "support/isolation.rs"]
+mod isolation;
 #[path = "support/strict_client.rs"]
 mod strict_client;
 #[path = "support/test_peer.rs"]
@@ -17,15 +24,18 @@ mod test_peer;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use impairment::Impairment;
 use strict_client::ClientTiming;
+#[cfg(target_os = "linux")]
+use test_peer::SearchReplies;
 use test_peer::{Module, Report, Script, TestPeer};
 
 const TARGET_MAC: &str = "00:0E:C6:10:20:30";
@@ -53,36 +63,55 @@ struct Network {
     host: Ipv4Addr,
     /// The CLI's `--broadcast`.
     broadcast: Ipv4Addr,
-    /// A command the CLI runs under, such as `nsenter`.
+    /// The command the CLI runs under, which keeps it off real networks:
+    /// `nsenter` into its namespace on Linux, `sandbox-exec` on macOS.
     wrapper: Vec<String>,
 }
 
+/// The isolated network for a test that makes the CLI send packets, checked
+/// before every use.
 fn network() -> Network {
-    let address = |name: &str| {
-        env::var(name)
-            .unwrap_or_else(|_| panic!("scripts/netns-run.sh sets {name}"))
-            .parse()
-            .unwrap_or_else(|error| panic!("{name}: {error}"))
-    };
-    match env::var("OBSERVERIP_NETNS_WRAPPER") {
-        Ok(wrapper) => Network {
+    if cfg!(target_os = "linux") {
+        // This test's namespace and the CLI's must both be the ones
+        // netns-run.sh made, whatever the variables below say.
+        isolation::require_namespace(&[], isolation::COMMAND_INTERFACES);
+        let variable = |name: &str| {
+            env::var(name).unwrap_or_else(|_| panic!("scripts/netns-run.sh sets {name}"))
+        };
+        let address = |name: &str| -> Ipv4Addr {
+            variable(name)
+                .parse()
+                .unwrap_or_else(|error| panic!("{name}: {error}"))
+        };
+        let wrapper: Vec<String> = variable("OBSERVERIP_NETNS_WRAPPER")
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        isolation::require_namespace(&wrapper, isolation::CLI_INTERFACES);
+        Network {
             peer: address("OBSERVERIP_NETNS_PEER"),
             search_bind: Ipv4Addr::UNSPECIFIED,
             host: address("OBSERVERIP_NETNS_HOST_IP"),
             broadcast: address("OBSERVERIP_NETNS_BROADCAST"),
-            wrapper: wrapper.split_whitespace().map(String::from).collect(),
-        },
-        Err(_) => Network {
+            wrapper,
+        }
+    } else {
+        Network {
             peer: Ipv4Addr::LOCALHOST,
             search_bind: Ipv4Addr::LOCALHOST,
             host: Ipv4Addr::LOCALHOST,
             broadcast: Ipv4Addr::LOCALHOST,
-            wrapper: Vec::new(),
-        },
+            wrapper: isolation::sandbox(
+                Path::new(env!("CARGO_MANIFEST_DIR")),
+                Path::new(env!("CARGO_BIN_EXE_observerip")),
+            ),
+        }
     }
 }
 
-/// Serializes the tests that use the CLI's fixed ports.
+/// Serializes the tests that use the CLI's fixed ports. Take it before
+/// [`network`], whose sandbox check runs the CLI, and before starting a peer,
+/// so that the peer's sockets close before the next test's turn.
 fn take_turn() -> MutexGuard<'static, ()> {
     static PORTS: Mutex<()> = Mutex::new(());
     PORTS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -91,7 +120,7 @@ fn take_turn() -> MutexGuard<'static, ()> {
 /// Fails with instructions unless this process may bind UDP 69 on `host`.
 /// Under `scripts/netns-run.sh` the CLI runs as root in its namespace.
 fn require_tftp_port(network: &Network) {
-    if !network.wrapper.is_empty() {
+    if cfg!(target_os = "linux") {
         return;
     }
     if let Err(error) = UdpSocket::bind((network.host, TFTP_PORT)) {
@@ -107,8 +136,9 @@ fn module(mac: [u8; 6], address: Ipv4Addr, name: &'static str) -> Module {
     Module { mac, address, name }
 }
 
-/// Runs the CLI with `args`, failing if it runs past [`CLI_LIMIT`]. The CLI
-/// is killed if it is still running [`CLI_GRACE`] after `peer` is done.
+/// Runs the CLI with `args` under the network's wrapper, failing if it runs
+/// past [`CLI_LIMIT`]. The CLI is killed if it is still running
+/// [`CLI_GRACE`] after `peer` is done.
 fn observerip(network: &Network, args: &[&str], peer: Option<&TestPeer>) -> Output {
     let binary = env!("CARGO_BIN_EXE_observerip");
     let mut command = match network.wrapper.split_first() {
@@ -119,36 +149,105 @@ fn observerip(network: &Network, args: &[&str], peer: Option<&TestPeer>) -> Outp
         }
         None => Command::new(binary),
     };
-    let mut child = command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("starting observerip");
+    run_cli(command.args(args), args, peer)
+}
+
+/// Runs the CLI with `args` that make it send nothing, such as `--help`.
+fn observerip_offline(args: &[&str]) -> Output {
+    run_cli(
+        Command::new(env!("CARGO_BIN_EXE_observerip")).args(args),
+        args,
+        None,
+    )
+}
+
+/// Runs `command` until it exits, failing past [`CLI_LIMIT`], or until
+/// [`CLI_GRACE`] after `peer` is done.
+fn run_cli(command: &mut Command, args: &[&str], peer: Option<&TestPeer>) -> Output {
+    let mut child = Running::spawn(command);
     let deadline = Instant::now() + CLI_LIMIT;
     let mut peer_done = None;
-    while child.try_wait().expect("waiting for observerip").is_none() {
+    while child.running() {
         let now = Instant::now();
         if peer.is_some_and(TestPeer::is_done) {
             let since = *peer_done.get_or_insert(now);
             if now > since + CLI_GRACE {
-                child.kill().expect("stopping observerip");
                 break;
             }
         }
-        if now > deadline {
-            let _ = child.kill();
-            let output = child.wait_with_output().expect("observerip output");
-            panic!("observerip {args:?} ran past {CLI_LIMIT:?}: {output:?}");
-        }
+        assert!(
+            now <= deadline,
+            "observerip {args:?} ran past {CLI_LIMIT:?}: {:?}",
+            child.finish()
+        );
         thread::sleep(Duration::from_millis(20));
     }
-    child.wait_with_output().expect("observerip output")
+    child.finish()
 }
 
-fn observerip_alone(network: &Network, args: &[&str]) -> Output {
-    observerip(network, args, None)
+/// A child whose output threads read as it runs, so that a full pipe cannot
+/// stall it, and which is killed and reaped if dropped still running.
+struct Running {
+    child: Child,
+    stdout: Option<JoinHandle<Vec<u8>>>,
+    stderr: Option<JoinHandle<Vec<u8>>>,
+}
+
+impl Running {
+    fn spawn(command: &mut Command) -> Self {
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("starting observerip");
+        let stdout = read_all(child.stdout.take().expect("stdout"));
+        let stderr = read_all(child.stderr.take().expect("stderr"));
+        Self {
+            child,
+            stdout: Some(stdout),
+            stderr: Some(stderr),
+        }
+    }
+
+    fn running(&mut self) -> bool {
+        self.child
+            .try_wait()
+            .expect("waiting for observerip")
+            .is_none()
+    }
+
+    /// Kills the child if it is still running, and returns its output.
+    fn finish(&mut self) -> Output {
+        let _ = self.child.kill();
+        let status = self.child.wait().expect("reaping observerip");
+        let join = |reader: &mut Option<JoinHandle<Vec<u8>>>| {
+            reader
+                .take()
+                .map(|reader| reader.join().expect("output thread"))
+                .unwrap_or_default()
+        };
+        Output {
+            status,
+            stdout: join(&mut self.stdout),
+            stderr: join(&mut self.stderr),
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn read_all(mut stream: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stream.read_to_end(&mut bytes);
+        bytes
+    })
 }
 
 fn text(bytes: &[u8]) -> &str {
@@ -257,28 +356,30 @@ fn completed(requester: SocketAddr) -> String {
 
 #[test]
 fn prints_help_and_version_and_rejects_bad_arguments() {
-    let network = network();
-    let help = observerip_alone(&network, &[]);
-    assert!(
-        text(&help.stdout)
-            .starts_with("Update firmware on an original Ambient Weather ObserverIP module.\n"),
-        "{help:?}"
-    );
-    assert_eq!(help.status.code(), Some(0));
     assert_output(
-        &observerip_alone(&network, &["--version"]),
+        &observerip_offline(&[]),
+        0,
+        "Update firmware on an original Ambient Weather ObserverIP module.\n\n\
+         Usage\n  \
+         observerip discover [--broadcast IPV4]\n  \
+         observerip update --host-ip IPV4 --mac MAC [--broadcast IPV4] FIRMWARE\n\n\
+         Run observerip <command> --help for command options.\n",
+        "",
+    );
+    assert_output(
+        &observerip_offline(&["--version"]),
         0,
         &format!("observerip {}\n", env!("CARGO_PKG_VERSION")),
         "",
     );
     assert_output(
-        &observerip_alone(&network, &["flash"]),
+        &observerip_offline(&["flash"]),
         2,
         "",
         "unknown command \"flash\"\nRun observerip --help for usage.\n",
     );
     assert_output(
-        &observerip_alone(&network, &["update", "--mac", TARGET_MAC, "image.bin"]),
+        &observerip_offline(&["update", "--mac", TARGET_MAC, "image.bin"]),
         2,
         "",
         "update requires --host-ip IPV4\nRun observerip --help for usage.\n",
@@ -286,9 +387,13 @@ fn prints_help_and_version_and_rejects_bad_arguments() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "sends packets: on Linux run under scripts/netns-run.sh"
+)]
 fn discover_lists_each_module_once_in_mac_order() {
-    let network = network();
     let _turn = take_turn();
+    let network = network();
     let (output, report) = discover(
         &network,
         vec![
@@ -305,22 +410,35 @@ fn discover_lists_each_module_once_in_mac_order() {
         ),
         "",
     );
-    assert_eq!(report.searches, 3, "the CLI sends three Searches");
+    assert_eq!(report.searches.len(), 3, "the CLI sends three Searches");
+    assert!(
+        report.searches.iter().all(|from| from.port() == 25_120),
+        "from its discovery port: {:?}",
+        report.searches
+    );
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "sends packets: on Linux run under scripts/netns-run.sh"
+)]
 fn discover_says_so_when_no_module_answers() {
-    let network = network();
     let _turn = take_turn();
+    let network = network();
     let (output, report) = discover(&network, Vec::new());
     assert_output(&output, 0, "No ObserverIP modules responded.\n", "");
-    assert_eq!(report.searches, 3);
+    assert_eq!(report.searches.len(), 3);
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "sends packets: on Linux run under scripts/netns-run.sh"
+)]
 fn discover_shows_every_address_a_module_advertises() {
-    let network = network();
     let _turn = take_turn();
+    let network = network();
     let (output, _) = discover(
         &network,
         vec![
@@ -339,10 +457,52 @@ fn discover_shows_every_address_a_module_advertises() {
     );
 }
 
+/// The 4.6.2 image answers a Search with a limited broadcast to the
+/// request's source port, which the CLI hears on its wildcard socket, as Mac
+/// IP Tools does. Linux only: from the namespace the broadcast stays on the
+/// veth link, and from anywhere else it would reach the LAN.
+#[cfg(target_os = "linux")]
 #[test]
-fn update_fails_when_the_module_does_not_answer() {
-    let network = network();
+#[ignore = "sends packets: on Linux run under scripts/netns-run.sh"]
+fn discover_hears_search_replies_broadcast_to_its_port() {
     let _turn = take_turn();
+    let network = network();
+    let peer = TestPeer::start_with_replies(
+        network.search_bind,
+        network.peer,
+        network.host,
+        vec![module(TARGET, network.peer, "Backyard")],
+        Script::Fetch,
+        SearchReplies::LimitedBroadcast {
+            address: network.peer,
+        },
+    )
+    .expect("starting the test peer");
+    let broadcast = network.broadcast.to_string();
+    let output = observerip(&network, &["discover", "--broadcast", &broadcast], None);
+    let report = peer.finish().expect("the test peer");
+    assert_output(
+        &output,
+        0,
+        &format!("{TARGET_MAC}\t{}\tBackyard\n", network.peer),
+        "",
+    );
+    assert_eq!(report.searches.len(), 3);
+    assert!(
+        report.searches.iter().all(|from| from.port() == 25_120),
+        "{:?}",
+        report.searches
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "sends packets: on Linux run under scripts/netns-run.sh"
+)]
+fn update_fails_when_the_module_does_not_answer() {
+    let _turn = take_turn();
+    let network = network();
     let (output, report, _) = update(
         &network,
         vec![module(OTHER, network.peer, "")],
@@ -354,13 +514,18 @@ fn update_fails_when_the_module_does_not_answer() {
         "",
         &format!("no ObserverIP module responded for MAC {TARGET_MAC}\n"),
     );
-    assert!(report.upgrade.is_none());
+    assert!(!report.searches.is_empty(), "the CLI searched");
+    assert!(report.upgrade.is_none(), "{report:?}");
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "sends packets: on Linux run under scripts/netns-run.sh"
+)]
 fn update_refuses_an_address_two_modules_advertise() {
-    let network = network();
     let _turn = take_turn();
+    let network = network();
     let (output, report, _) = update(
         &network,
         vec![
@@ -378,14 +543,15 @@ fn update_refuses_an_address_two_modules_advertise() {
             network.peer
         ),
     );
-    assert!(report.upgrade.is_none());
+    assert!(!report.searches.is_empty(), "the CLI searched");
+    assert!(report.upgrade.is_none(), "{report:?}");
 }
 
 #[test]
-#[ignore = "binds UDP 69: run as root, or on Linux under scripts/netns-run.sh"]
+#[ignore = "binds UDP 69: run as root on macOS, or on Linux under scripts/netns-run.sh"]
 fn update_serves_every_byte_to_the_module_that_asks() {
-    let network = network();
     let _turn = take_turn();
+    let network = network();
     require_tftp_port(&network);
     let (output, report, image) = update(
         &network,
@@ -415,10 +581,10 @@ fn update_serves_every_byte_to_the_module_that_asks() {
 }
 
 #[test]
-#[ignore = "binds UDP 69: run as root, or on Linux under scripts/netns-run.sh"]
+#[ignore = "binds UDP 69: run as root on macOS, or on Linux under scripts/netns-run.sh"]
 fn update_stops_when_the_module_aborts_the_transfer() {
-    let network = network();
     let _turn = take_turn();
+    let network = network();
     require_tftp_port(&network);
     let (output, report, _) = update(
         &network,
@@ -446,10 +612,10 @@ fn update_stops_when_the_module_aborts_the_transfer() {
 }
 
 #[test]
-#[ignore = "binds UDP 69: run as root, or on Linux under scripts/netns-run.sh"]
+#[ignore = "binds UDP 69: run as root on macOS, or on Linux under scripts/netns-run.sh"]
 fn update_drops_a_stalled_session_then_serves_a_fresh_read_request() {
-    let network = network();
     let _turn = take_turn();
+    let network = network();
     require_tftp_port(&network);
     let (output, report, image) = update(
         &network,
@@ -497,10 +663,10 @@ const LATE_LINK: Impairment = Impairment {
 /// however the link loses, duplicates, delays, and reorders datagrams. The
 /// requester starts a fresh session after one that fails.
 #[test]
-#[ignore = "binds UDP 69: run as root, or on Linux under scripts/netns-run.sh"]
+#[ignore = "binds UDP 69: run as root on macOS, or on Linux under scripts/netns-run.sh"]
 fn update_reports_completion_only_after_every_byte_through_an_impaired_link() {
-    let network = network();
     let _turn = take_turn();
+    let network = network();
     require_tftp_port(&network);
     let mut completions = 0;
     for seed in 1..=3 {
@@ -595,8 +761,8 @@ const CLIENTS: &[(&str, &str)] = &[
 #[test]
 #[ignore = "runs external TFTP clients and binds UDP 69: see README"]
 fn tftp_clients_fetch_every_byte() {
-    let network = network();
     let _turn = take_turn();
+    let network = network();
     require_tftp_port(&network);
     let clients: Vec<(String, String)> = match env::var("OBSERVERIP_INTEROP_COMMAND") {
         Ok(command) => vec![("custom".into(), command)],
