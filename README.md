@@ -59,4 +59,12 @@ scripts/netns-run.sh cargo test -p ambient-weather-observerip-firmware-updater \
 
 Set `OBSERVERIP_NETNS_NETEM` to netem parameters to impair the link between the namespaces. `tftp_clients` runs real TFTP clients against the CLI: name them in `OBSERVERIP_INTEROP_CLIENTS`, for example `curl,tftp-hpa,atftp,busybox`, or give a command in `OBSERVERIP_INTEROP_COMMAND`. `scripts/tftp-interop-manual.sh` runs U-Boot's `tftpboot` in QEMU that way. The CI workflow shows each client's name and the packages it needs.
 
+`fuzz/` holds cargo-fuzz targets for the packet parsers. The targets check the parsers' properties against the CLI's own source. The crate sits outside the workspace, so the CLI keeps no dependencies, and it needs nightly. CI runs each target for 30 s.
+
+```sh
+cargo +nightly fuzz run read_reply -- -max_total_time=300
+```
+
+The tests for `src/tftp.rs` and `src/asix.rs` were checked with `cargo mutants --file src/tftp.rs --file src/asix.rs`. The binary tests share fixed ports, so use `-j 1`, or add `-j 4 -- --bin observerip` to run only the unit tests in parallel.
+
 [Porting notes](PORTING.md) · [ObserverIP UDP protocol reference](docs/ObserverIP-UDP-Reference.md) · [Firmware simulator](docs/ObserverIP-Simulator.md) · [Glossary](GLOSSARY.md)

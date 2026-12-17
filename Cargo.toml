@@ -11,4 +11,6 @@ path = "src/main.rs"
 
 [workspace]
 members = [".", "simulator/observerip-sim"]
+# The fuzz targets need libfuzzer-sys and nightly; the CLI keeps no dependencies.
+exclude = ["fuzz"]
 default-members = [".", "simulator/observerip-sim"]

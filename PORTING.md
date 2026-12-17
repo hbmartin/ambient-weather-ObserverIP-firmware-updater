@@ -36,3 +36,14 @@ Each client fetched a 1,636-byte image, which ends with a short block, and a 1,0
 | atftp | Linux CI | none; `blksize 1024`; `tsize` | Every byte, then "Transfer complete" |
 | BusyBox `tftp` | Linux CI | none; `-b 1024` | Every byte, then "Transfer complete" |
 | U-Boot `tftpboot` (Ubuntu's `qemu_arm64` build in QEMU) | `scripts/tftp-interop-manual.sh`, once | its defaults | Every byte, then "Transfer complete" |
+| lwIP `tftp_get` | Source read, not run | none | See below |
+
+lwIP's TFTP client was read, not run. It is library code, added in lwIP 2.2.0, with no client program, so running it would mean writing a host application and a network interface setup for it. In `src/apps/tftp/tftp.c` at lwIP commit `af676ca` (2026-12-04):
+
+- `tftp_get` sends one octet read request with no options (line 538), and blocks are fixed at 512 bytes (line 60).
+- The client never starts the retry timer: only a received read or write request arms it (line 319). It never resends its read request or an ACK, and it never gives up.
+- It never records the server's address or port, so it takes DATA from any source (line 262).
+- It ACKs a duplicate of the previous block again (line 372).
+- It closes right after acknowledging the short final block (line 365). After that, a resent final block gets ERROR 2 "No connection" (line 344).
+
+So, read from both sources and not observed: if the final ACK is lost, the CLI resends the final block 2 s later and receives that ERROR. It then prints "Received TFTP error 2 … The transfer stopped. Keep the module powered and run the update again." and exits 1, although the client has every byte. The CLI never reports completion in that case. IP Tools.exe also stops serving after a peer ERROR (`0x1400073a9`). Which client the module's loader uses is not known, so this says nothing about the module.

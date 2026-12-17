@@ -1,0 +1,36 @@
+[package]
+name = "observerip-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+# Not a member of the CLI's workspace, so the CLI keeps no dependencies.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "read_request_filename"
+path = "fuzz_targets/read_request_filename.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "read_reply"
+path = "fuzz_targets/read_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "search_reply"
+path = "fuzz_targets/search_reply.rs"
+test = false
+doc = false
+bench = false

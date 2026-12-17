@@ -218,9 +218,60 @@ mod tests {
         packet[26..32].copy_from_slice(&[0, 14, 198, 16, 32, 48]);
         packet[34..38].copy_from_slice(&[192, 168, 0, 15]);
         assert!(Module::from_search_reply(&packet[..37]).is_none());
+        assert!(
+            Module::from_search_reply(&packet[..38]).is_some(),
+            "38 bytes end with the module's address"
+        );
         assert!(Module::from_search_reply(&packet).is_some());
         packet[0] = 0;
         assert!(Module::from_search_reply(&packet).is_none());
+    }
+
+    #[test]
+    fn rejects_search_replies_without_a_unicast_mac_and_address() {
+        let with = |mac: [u8; 6], address: [u8; 4]| {
+            let mut packet = SEARCH_REPLY_4_6_2.to_vec();
+            packet[DEVICE_MAC].copy_from_slice(&mac);
+            packet[DEVICE_IPV4].copy_from_slice(&address);
+            Module::from_search_reply(&packet)
+        };
+        let (mac, address) = ([0, 14, 198, 0, 0, 1], [192, 168, 0, 100]);
+        assert!(with(mac, address).is_some());
+        assert!(
+            with([1, 0, 94, 0, 0, 1], address).is_none(),
+            "multicast MAC"
+        );
+        assert!(with([0; 6], address).is_none(), "zero MAC");
+        assert!(with(mac, [255; 4]).is_none(), "broadcast address");
+        assert!(with(mac, [224, 0, 0, 1]).is_none(), "multicast address");
+        assert!(with(mac, [0; 4]).is_none(), "unspecified address");
+    }
+
+    #[test]
+    fn lists_each_other_address_a_module_advertises_once() {
+        let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let replier = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        for last in [100, 101, 101, 100, 102] {
+            let mut packet = SEARCH_REPLY_4_6_2.to_vec();
+            packet[DEVICE_IPV4].copy_from_slice(&[192, 168, 0, last]);
+            replier
+                .send_to(&packet, listener.local_addr().unwrap())
+                .unwrap();
+        }
+        let destination =
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, replier.local_addr().unwrap().port());
+        let found = discover_on(&listener, destination, Duration::from_millis(300)).unwrap();
+        let [found] = &found[..] else {
+            panic!("one module: {found:?}");
+        };
+        assert_eq!(found.module.address, Ipv4Addr::new(192, 168, 0, 100));
+        assert_eq!(
+            found.other_addresses,
+            [
+                Ipv4Addr::new(192, 168, 0, 101),
+                Ipv4Addr::new(192, 168, 0, 102)
+            ]
+        );
     }
 
     /// The 4.6.2 image's Search reply, captured in observerip-sim with MAC
