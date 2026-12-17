@@ -402,62 +402,133 @@ fn trace_includes_faults_fetching_the_opcode_or_operand() {
     }
 }
 
+/// Kills and reaps a simulator run when the test ends, however it ends.
+#[cfg(unix)]
+struct Running(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Waits until `deadline` for a line that `matches` accepts, failing with the
+/// lines that came instead.
+#[cfg(unix)]
+fn wait_for_line(
+    lines: &std::sync::mpsc::Receiver<String>,
+    deadline: std::time::Instant,
+    what: &str,
+    matches: impl Fn(&str) -> bool,
+) -> String {
+    let mut seen = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(line) if matches(&line) => return line,
+            Ok(line) => seen.push(line),
+            Err(error) => panic!("no {what} ({error}); stderr:\n{}", seen.join("\n")),
+        }
+    }
+}
+
 /// Ctrl-C ends a forwarding run the way its limit would: with the final flash
 /// save, the trace and the summary.
 #[cfg(unix)]
 #[test]
 fn ctrl_c_saves_the_flash_state_and_prints_the_summary() {
-    use std::io::{BufRead as _, BufReader, Read as _};
+    use std::io::{BufRead as _, BufReader};
     use std::net::{SocketAddr, TcpStream};
     use std::process::Stdio;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::{Duration, Instant};
+
+    /// How long each stage may take: starting, and ending after Ctrl-C.
+    const STAGE: Duration = Duration::from_secs(30);
 
     let directory = ScratchDir::new("ctrl-c");
     let firmware = firmware(&directory, 0x30);
     let boot = directory.path().join("loader.bin");
     fs::write(&boot, [0x80, 0xFE]).expect("write boot fixture"); // SJMP $
     let state = directory.path().join("module.flash");
-    let mut child = sim()
-        .arg("run")
-        .arg(&firmware)
-        .arg("--boot-image")
-        .arg(&boot)
-        .arg("--flash-state")
-        .arg(&state)
-        .args(["--forward", "127.0.0.1:0:80", "--trace", "2"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start the simulator");
-    let mut diagnostics = BufReader::new(child.stderr.take().expect("stderr"));
-    let mut first = String::new();
-    diagnostics.read_line(&mut first).expect("read stderr");
+    // The fixture loops forever without an instruction limit, so the guard
+    // ends the run if the test fails.
+    let mut run = Running(
+        sim()
+            .arg("run")
+            .arg(&firmware)
+            .arg("--boot-image")
+            .arg(&boot)
+            .arg("--flash-state")
+            .arg(&state)
+            .args(["--forward", "127.0.0.1:0:80", "--trace", "2"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the simulator"),
+    );
+    let stderr = run.0.stderr.take().expect("stderr");
+    let (sender, lines) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + STAGE;
+    let first = wait_for_line(&lines, deadline, "forwarded port", |line| {
+        line.starts_with("observerip-sim: forwarding ")
+    });
     let address: SocketAddr = first
-        .trim_end()
         .strip_prefix("observerip-sim: forwarding ")
         .and_then(|rest| rest.strip_suffix(" to module port 80"))
         .and_then(|address| address.parse().ok())
         .unwrap_or_else(|| panic!("no forwarded address: {first}"));
     // The run accepts connections only after an instruction, and refuses this
     // one because the module has no lease, so the refusal shows the run started.
-    let _connection = TcpStream::connect(address).expect("connect to the forwarded port");
-    let mut line = String::new();
-    while !line.contains("refused connection") {
-        line.clear();
-        let read = diagnostics.read_line(&mut line).expect("read stderr");
-        assert!(read > 0, "the run ended before it refused the connection");
-    }
+    let _connection = TcpStream::connect_timeout(&address, STAGE).expect("connect");
+    wait_for_line(&lines, deadline, "refusal", |line| {
+        line.contains("refused connection")
+    });
     assert!(
         !state.exists(),
         "nothing in flash changed, so nothing saved yet"
     );
     let interrupt = Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
+        .args(["-INT", &run.0.id().to_string()])
         .status()
         .expect("send SIGINT");
     assert!(interrupt.success());
-    let mut rest = String::new();
-    diagnostics.read_to_string(&mut rest).expect("read stderr");
-    let status = child.wait().expect("the run ends");
+
+    // The rest of stderr, up to the run's exit.
+    let deadline = Instant::now() + STAGE;
+    let mut rest = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(line) => rest.push(line),
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("still running after Ctrl-C; stderr:\n{}", rest.join("\n"))
+            }
+        }
+    }
+    let rest = rest.join("\n");
+    let status = loop {
+        if let Some(status) = run.0.try_wait().expect("wait for the run") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the run closed stderr but did not exit"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
     assert!(status.success(), "{status}: {rest}");
     assert!(rest.contains("stopped by Ctrl-C"), "{rest}");
     assert!(rest.contains("SJMP"), "the trace: {rest}");

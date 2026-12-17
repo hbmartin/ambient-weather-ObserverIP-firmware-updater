@@ -713,7 +713,9 @@ mod tests {
             assert_eq!(mac(invalid), None, "{invalid}");
         }
         let ring_end = |text: &str| parse_ring_end(&OsString::from(text)).ok();
+        assert_eq!(ring_end("fault"), Some(RingEnd::Fault));
         assert_eq!(ring_end("skip"), Some(RingEnd::Skip));
+        assert_eq!(ring_end("drop"), Some(RingEnd::Drop));
         assert_eq!(ring_end("halt"), Some(RingEnd::Halt));
         assert_eq!(ring_end("wrap"), None);
     }
