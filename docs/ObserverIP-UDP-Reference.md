@@ -13,7 +13,7 @@ This reference covers the original Ambient Weather ObserverIP, the supplied [WH2
 | Firmware download | Receiver's transfer port → computer UDP **69** for the initial request. Both peers use their session ports thereafter. | TFTP read request, firmware blocks, acknowledgments and possible errors | Both updater builds and Ambient Weather's procedure |
 | DNS | Receiver's client port → configured resolver UDP **53**, with a reply to the client port | Hostname lookup and DNS response | Firmware DNS diagnostics and documented resolver setting |
 | Optional application data | Receiver or computer initiates, depending on client/server mode and configuration | UDP data path present in the image. The protocol selection, actual port and payload need capture confirmation. | Firmware diagnostics and manual. The manual lists **5000** as the default configurable server listening port. |
-| Other ASIX management or multicast | Firmware contains additional command handlers and transport initialization messages | Configuration, reset, reboot, and possible multicast traffic | Firmware evidence. Which handlers are active and the multicast parameters require runtime evidence. |
+| Other ASIX management or multicast | Computer to the receiver's UDP **25124**, or **25122** for 193-byte requests. A multicast listener exists but is off in the defaults. | Settings, restore, reboot and version requests, each answered to the sender | The 4.6.2 image and [observerip-sim](#what-the-462-image-does-with-asix-requests). The multicast parameters require runtime evidence. |
 
 The computer is the peer for discovery, the selected-device update, and TFTP. A router or another server normally handles ordinary DHCP and DNS. During recovery, the IP Tools computer can also be the BOOTP/DHCP peer. [ObserverIP network settings](https://ambientweather.com/mwdownloads/download/link/id/477#page=7) · [ObserverIP update procedure](https://ambientweather.com/faqs/question/view/id/1722/)
 
@@ -68,9 +68,62 @@ The fields below match values the image prints in its configuration dump at boot
 
 With a receiver selected, IP Tools sends a **164-byte ASIX control payload** to that receiver's UDP port **25124**. It carries the selected receiver's identity, the computer's HostIP as binary IPv4, and the firmware filename. On Mac the **Update** handler `Tableviewd::bn4:` calls `Tftpsocket`, which issues one `sendto()` and then calls `NetRexDataTftp` to start the TFTP listener. If the source-port bind fails, the Mac code logs the failure and still attempts the send. A capture can therefore show a different source port. The Windows selected-device sender uses the same intended UDP port pair and payload length.
 
-Both apps start the message with `ASIXXISA` and the Upgrade identifier `0x05` at offset `0x08`. The 16-byte receiver name begins at `0x0a`, the six-byte MAC at `0x1a`, the host IPv4 at `0x20`, and the 128-byte filename field at `0x24`. Unused bytes are zero-filled. The Rust CLI binds TFTP before sending the trigger. [Porting notes](../PORTING.md)
+Both apps start the message with `ASIXXISA` and the Upgrade identifier `0x05` at offset `0x08`. The 16-byte receiver name begins at `0x0a`, the six-byte MAC at `0x1a`, the host IPv4 at `0x20`, and the 128-byte filename field at `0x24`. Unused bytes are zero-filled. The Rust CLI binds TFTP before sending the Upgrade request. The CLI's tests pin its bytes for the simulated module to `tests/fixtures/upgrade-request-4.6.2.bin`. [Porting notes](../PORTING.md)
 
-The firmware image contains separate diagnostic labels for **Search**, **Set**, **Upgrade**, **Reset**, and **Reboot**. The supplied apps substantiate the Search and selected-device Upgrade flows. The port and ASIX signature identify the protocol family. Identifying a settings write, reset, or reboot in a trace would require correlating it with a known operation or response. The Mac app's **Dhcp** button starts the same BOOTP/DHCP and TFTP listeners used for startup recovery. The **Open** button starts a browser session. [IP Tools controls and device list](https://ambientweather.com/mwdownloads/download/link/id/477#page=6)
+The supplied apps send only Search and Upgrade requests. The Mac app's **Dhcp** button starts the same BOOTP/DHCP and TFTP listeners used for startup recovery. The **Open** button starts a browser session. [IP Tools controls and device list](https://ambientweather.com/mwdownloads/download/link/id/477#page=6)
+
+### What the 4.6.2 image does with ASIX requests
+
+Static analysis of the image, checked by sending each request to the image in [observerip-sim](ObserverIP-Simulator.md) (tests `asix_upgrade` and `asix_udp`). The simulator's boot loader is a stand-in, so what happens after the reboot on a real module, and whether it fetches the file, is not covered here.
+
+Each listener copies a request to xDATA `0x373C`, compares the first eight bytes with `ASIXXISA` (`CODE 0x31B0`), and switches on byte `0x08` with `?C?CCASE`. Every type except Search, and on UDP 25124 the version request and type `0x12`, also needs the module's own MAC address at `0x1a`.
+
+| | UDP 25122 | UDP 25124 |
+| --- | --- | --- |
+| Dispatcher | `CODE 0x03B345` | `CODE 0x03B73E` |
+| Lengths taken | 9 or 193 bytes | 9 to 193 bytes |
+| Further check for types that need the MAC | 193 bytes | At least 33 bytes |
+
+| Byte `0x08` | Request | UDP 25122 handler | UDP 25124 handler | What the image does (measured on UDP 25124) |
+| --- | --- | --- | --- | --- |
+| `0x00` | Search | `0x02C0C0` | `0x04BCC4` | Sends the [Search reply](#the-462-images-search-reply) |
+| `0x02` | Set | `0x045CAC` | `0x0463BB`, 193 bytes only | Saves the settings in the request and answers with type `0x03` and its settings in the Search reply's layout. It reboots when bit 0 of byte `0x09` is set. |
+| `0x05` | Upgrade | `0x047175` | `0x0417D3` | See below |
+| `0x08` | Reset | `0x048CDE` | `0x0497C8` | Restores the defaults to RAM and flash (`0x035D9E`, `0x04FDAF`), answers with type `0x09` in the Search reply's layout, and reboots when bit 0 of byte `0x09` is set |
+| `0x0B` | Reboot | `0x047B9B` | `0x04816E` | Answers with the request as type `0x0C`, then reboots |
+| `0x10` | Version | none | `0x0402D4` | Answers with 30 bytes: `ASIXXISA`, `11 00`, `4.6.2`, zero padding |
+| `0x12` | Not named | none | `0x047647` | Nothing the simulator shows: no answer, reboot or flash write |
+| Any other | | none | none | Nothing: no answer, reboot, flash write or console line. Tested for all 256 values on both ports. |
+
+Every answer but the Search reply goes from the listener's port to the request's source address and port. Set, Reset and Reboot are each three bits from Upgrade's `0x05`, so a single flipped bit cannot turn an Upgrade request into one of them. A request for another MAC address, with another signature, of 32, 9 or 194 bytes, or a 164-byte Upgrade request to UDP 25122, gets no answer and changes nothing. A broadcast Upgrade request is taken by the module whose MAC address it carries.
+
+The multicast listener, off in the defaults (`MC:Off`), has a third dispatcher at `CODE 0x03BB2F`, registered after `UDP multicast init ok.` Its Upgrade path at `0x047CEC` also reaches the loader marker and the save. It is not traced further.
+
+**The Upgrade request on UDP 25124.** This is the request IP Tools and the CLI send. The handler at `CODE 0x0417D3` reads the request in place, where the network stack received it, so a request shorter than a field takes the rest from whatever follows it there. Field by field against `asix::Module::upgrade_request`:
+
+| Offset | The CLI and both apps send | The image |
+| --- | --- | --- |
+| `0x00` | `ASIXXISA` | Ignores the request unless it matches |
+| `0x08` | `05` | Dispatches to the Upgrade handler |
+| `0x09` | `00` | Not read |
+| `0x0a` | The name from the Search reply | Not read. A request with any name is taken. |
+| `0x1a` | The module's MAC address | Ignores the request unless it is the module's own |
+| `0x20` | The computer's IPv4 address | Saves it as the TFTP server, configuration block offset `0x10` (`0x04F365`) |
+| `0x24` | The file name, NUL-padded to 128 bytes | Saves at most 63 bytes, up to the first NUL, as the file name at configuration offset `0x14`, and ends it with a NUL (`0x04AD56`). Bytes outside ASCII are saved as sent. |
+| Length | 164 | Takes 33 to 193 bytes |
+
+Then the handler:
+
+1. writes `asix` to internal RAM `0x31`–`0x34` and copies the interface's address, mask and gateway into the configuration block (`0x047D93`);
+2. saves the configuration block to flash with a fresh checksum (`0x04FDAF`). Nothing else in the block changes. The saved block also carries settings the image changed in RAM since boot, such as `Dest Host`;
+3. sets byte `0x08` to `0x06` and sends the request back to its sender as the answer (`0x04A021`);
+4. waits on a short timer, then performs a **Software reboot** (`0x04C951`, then `CODE 0x00606F`).
+
+After the reboot the image accepts the saved block: no `Invalid configuration data!`. The block is valid when its 16-bit ones' complement sum is `0xFFFF` (`0x02FACC`) and its length word at offset 2 is `0x014C` (`0x039FEC`).
+
+The CLI and both apps accept file names of up to 127 bytes, but the 4.6.2 image keeps only the first 63. Whether the installed boot loader reads the saved name, or the name in its TFTP read request, is unknown.
+
+**No web form for the TFTP server or file name.** The shared script `axjs0.js` checks `tftps_ip` and `file_name` fields for a "firmware update mission" (`submitType` 2), but no 4.6.2 page has those fields or calls `setSubmitType(2)`. The two names appear nowhere else in the image, and the form tables the web server builds at run time do not include them. A POST of both fields to each settings page leaves the saved server and file name unchanged; a POST of them to the Live Data page gets a connection reset.
 
 ### BOOTP/DHCP and the next server
 
@@ -122,6 +175,6 @@ For each flow, record direction, source and destination IP and port, payload len
 | --- | --- |
 | Nested Mac `IpTools` binary | Ghidra `BroadcastSocket` at `0x1000033f6`, `BroadRecvFrom` at `0x10000361c`, reply parser at `0x10000376f`, update handler `bn4:` at `0x10000661a`, and `Tftpsocket` at `0x100005f80`. Rizin cross-checked the socket operands and reply parser. |
 | Extracted Windows `IP Tools.exe` | radare2 discovery setup and send near `0x140001197` and `0x1400012c1`, and selected-device update send near `0x14000a754`. Ghidra located the TFTP listener and recovery DHCP listener in the update procedure at `0x140009690`. |
-| Firmware `WH26x2_v4.6.2_0xB064B0E2.bin` | radare2 found the ASIX management diagnostics near file offset `0x37e0`, UDP data diagnostics near `0x3b36`, DHCP diagnostics near `0x3c51`, DNS diagnostics near `0x3eab`, and the multicast diagnostic at `0x3fd0`. SHA-256 is `6cbd4fe57cbceb948a7cd2978a7e0a125979fb77b505acded244f38f1f85b492`. |
+| Firmware `WH26x2_v4.6.2_0xB064B0E2.bin` | radare2 found the ASIX management diagnostics near file offset `0x37e0`, UDP data diagnostics near `0x3b36`, DHCP diagnostics near `0x3c51`, DNS diagnostics near `0x3eab`, and the multicast diagnostic at `0x3fd0`. The ASIX dispatchers are at `CODE 0x03B345` (UDP 25122), `0x03B73E` (UDP 25124) and `0x03BB2F` (multicast). SHA-256 is `6cbd4fe57cbceb948a7cd2978a7e0a125979fb77b505acded244f38f1f85b492`. |
 
-All evidence was collected from local files. Runtime observations such as the discovery reply's source port and the enabled services on the receiver remain open.
+All evidence was collected from local files. The simulator measurements above still need confirming on a real module, and the enabled services on the receiver remain open.

@@ -16,6 +16,11 @@ pub(crate) const UPGRADE_DESTINATION_PORT: u16 = 25124;
 
 const SIGNATURE: &[u8; 8] = b"ASIXXISA";
 const SEARCH_REQUEST: &[u8; 9] = b"ASIXXISA\0";
+const MESSAGE_TYPE: usize = 8;
+// Both vendor apps put 5 here, and the 4.6.2 image dispatches 5 on UDP 25124
+// to its Upgrade handler. Its Set, Reset and Reboot requests are 2, 8 and 11,
+// so no single flipped bit turns an Upgrade request into one of them.
+const UPGRADE_REQUEST: u8 = 0x05;
 const SEARCH_COPIES: usize = 3;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(3);
 const DEVICE_NAME: std::ops::Range<usize> = 0x0a..0x1a;
@@ -102,7 +107,7 @@ impl Module {
     ) -> [u8; UPGRADE_PACKET_LEN] {
         let mut packet = [0; UPGRADE_PACKET_LEN];
         packet[..SIGNATURE.len()].copy_from_slice(SIGNATURE);
-        packet[8] = 5;
+        packet[MESSAGE_TYPE] = UPGRADE_REQUEST;
         packet[DEVICE_NAME].copy_from_slice(&self.name);
         packet[DEVICE_MAC].copy_from_slice(&self.mac.0);
         packet[HOST_IPV4].copy_from_slice(&host_ip.octets());
@@ -228,6 +233,27 @@ mod tests {
         assert_eq!(module.mac.to_string(), "00:0E:C6:00:00:01");
         assert_eq!(module.address, Ipv4Addr::new(192, 168, 0, 100));
         assert_eq!(module.display_name(), "", "the image leaves the name empty");
+    }
+
+    /// The Upgrade request for that module, built byte by byte from the vendor
+    /// apps' layout with host 192.168.0.1 and the 4.6.2 file name.
+    const UPGRADE_REQUEST_4_6_2: &[u8] =
+        include_bytes!("../tests/fixtures/upgrade-request-4.6.2.bin");
+
+    #[test]
+    fn builds_the_upgrade_request_for_the_4_6_2_image() {
+        let module = Module::from_search_reply(SEARCH_REPLY_4_6_2).expect("a module");
+        let firmware =
+            FirmwareImage::new("WH26x2_v4.6.2_0xB064B0E2.bin".into(), vec![0]).expect("valid");
+        let packet = module.upgrade_request(Ipv4Addr::new(192, 168, 0, 1), &firmware);
+        assert_eq!(&packet[..], UPGRADE_REQUEST_4_6_2);
+        assert_eq!(packet[MESSAGE_TYPE], 0x05);
+        for other_request in [0x02_u8, 0x08, 0x0B] {
+            assert!(
+                (UPGRADE_REQUEST ^ other_request).count_ones() > 1,
+                "{other_request:#04x} is one bit from an Upgrade request"
+            );
+        }
     }
 
     #[test]

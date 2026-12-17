@@ -22,7 +22,7 @@ The ObserverIP serves its local web interface on **TCP port 80**. It registers a
 | File size | 374,319 bytes (`0x5b62f`) |
 | SHA-256 | `6cbd4fe57cbceb948a7cd2978a7e0a125979fb77b505acded244f38f1f85b492` |
 | CRC-32 of the complete file | `B064B0E2`, matching the filename suffix |
-| Container evidence | ASCII `ASIX` at file `0x000000`. Big-endian words at `0x08` and `0x0c` hold `0x20` and `0x5b62f`. Their exact container semantics were unverified. |
+| Container evidence | ASCII `ASIX` at file `0x000000`. Big-endian words at `0x08` and `0x0c` hold `0x20` and `0x5b62f`. Their exact container semantics were unverified. The 16-bit word at `0x10`, `0xF592`, is a checksum: the complement of the file's 16-bit ones' complement sum with that word zeroed, so the whole file sums to `0xFFFF`. No instruction in the image addresses it directly. |
 | Executable mapping | `CODE address = file offset + 0x6000` |
 | Processor model for analysis | Ghidra `80390:BE:24:default` |
 

@@ -135,7 +135,12 @@ fn info(args: &[OsString]) -> CliResult {
     let image = load(args.first())?;
     println!("length:      {} bytes", image.bytes().len());
     println!("CRC-32:      {:08X}", image.crc32());
-    println!("header word: {:#06x}", image.header_word());
+    let validity = if image.checksum_is_valid() {
+        "valid"
+    } else {
+        "does not match"
+    };
+    println!("checksum:    {:#06x} ({validity})", image.checksum());
     println!("entry:       {ENTRY_ADDRESS:#08x}");
     Ok(())
 }
