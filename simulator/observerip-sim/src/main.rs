@@ -56,8 +56,9 @@ at its leased address or, with :broadcast, at 255.255.255.255. HOST must be a
 specific address, not a wildcard such as 0.0.0.0. Each host program's
 datagrams to each forward leave the router from a port of their own, and what
 the module sends back to that port, unicast or broadcast, returns to the
-program from the forward it sent to, or from another socket on HOST when the
-module answers from another port. What the program sends to that socket
+program from the forward it sent to, or, when the module answers from another
+port, from a socket the run opens on HOST, never from another forward. What
+the program sends to that socket
 leaves the router from the same port. It also attaches the virtual LAN and
 keeps the run to real time.
 --lan sets the router's address and prefix (default 192.168.0.1/24). The
@@ -65,7 +66,8 @@ module's lease is the address 100 in that network, which must lie inside
 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 198.18.0.0/15.
 --capture writes every frame on the virtual LAN's wire, both ways, to PATH as
 a pcap file, timed by the simulated clock from 0. PATH must not exist yet, and
-cannot be the --flash-state file. It is created once every forward is bound.
+cannot be the --flash-state file. It is created once the flash is loaded and
+every forward is bound, and removed again if the run cannot start.
 --lan and --capture need --forward or --forward-udp, which attach the LAN.
 Ctrl-C ends a run the way its limit does: it saves the flash state and prints
 the trace and summary. A second Ctrl-C quits at once.
@@ -421,7 +423,13 @@ impl RunOptions {
     /// The flash contents to boot: the saved flash state if it exists, else the
     /// boot region followed by the firmware image.
     fn initial_flash(&self) -> Result<Box<[u8]>, Box<dyn Error>> {
-        if let Some(state) = self.flash_state.as_ref().filter(|path| path.exists()) {
+        let saved = match &self.flash_state {
+            Some(path) => path
+                .try_exists()
+                .map_err(|error| format!("--flash-state {}: {error}", path.display()))?,
+            None => false,
+        };
+        if let Some(state) = self.flash_state.as_ref().filter(|_| saved) {
             if self.firmware.is_some() || self.boot_image.is_some() {
                 return Err(format!(
                     "{} already holds the whole flash; leave out the firmware image and \
@@ -550,7 +558,7 @@ enum FlashPublish {
 /// Creates the capture file at `path`. It must be a new file, so that a
 /// capture never replaces another, such as the firmware image or a flash
 /// state, and it must not be `flash_state`, which the run saves when it ends,
-/// even when neither existed before.
+/// even when neither existed before. A capture it refuses is removed.
 fn create_capture(path: &Path, flash_state: Option<&Path>) -> Result<File, Box<dyn Error>> {
     let file = OpenOptions::new()
         .write(true)
@@ -562,18 +570,27 @@ fn create_capture(path: &Path, flash_state: Option<&Path>) -> Result<File, Box<d
                 path.display()
             )
         })?;
-    if let Some(state) = flash_state
-        && same_file(&file, path, state)?
-    {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(format!(
+    let refused = match flash_state.map(|state| (state, same_file(&file, path, state))) {
+        None | Some((_, Ok(false))) => return Ok(file),
+        Some((_, Ok(true))) => format!(
             "--capture {} is the --flash-state file, which the run saves when it ends",
             path.display()
-        )
-        .into());
-    }
-    Ok(file)
+        ),
+        Some((state, Err(error))) => format!(
+            "comparing --capture {} with --flash-state {}: {error}",
+            path.display(),
+            state.display()
+        ),
+    };
+    drop(file);
+    remove_capture(path);
+    Err(refused.into())
+}
+
+/// Removes a capture the run created but cannot use. The error that stopped
+/// the run matters more than one from the removal.
+fn remove_capture(path: &Path) {
+    let _ = fs::remove_file(path);
 }
 
 /// Whether `other` names `file`, which was opened at `path`.
@@ -698,7 +715,10 @@ impl Network {
         }
         if let Some(path) = &options.capture {
             let file = create_capture(path, options.flash_state.as_deref())?;
-            lan.capture(Box::new(BufWriter::new(file)))?;
+            if let Err(error) = lan.capture(Box::new(BufWriter::new(file))) {
+                remove_capture(path);
+                return Err(format!("capturing the wire to {}: {error}", path.display()).into());
+            }
             eprintln!("observerip-sim: capturing the wire to {}", path.display());
         }
         let clock_hz = u128::from(options.clock.hz());
@@ -762,6 +782,9 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 fn simulate(args: &[OsString]) -> CliResult {
     let options = RunOptions::parse(args)?;
+    // Everything that can refuse the run comes before the capture is created.
+    let mut trace = VecDeque::new();
+    trace.try_reserve(options.trace_len)?;
     ctrlc::set_handler(|| {
         if INTERRUPTED.swap(true, Ordering::Relaxed) {
             // The second Ctrl-C: quit without the final save.
@@ -775,8 +798,6 @@ fn simulate(args: &[OsString]) -> CliResult {
     let mut machine = Machine::new(board);
     let mut network = Network::open(&options)?;
     let mut stdout = io::stdout().lock();
-    let mut trace = VecDeque::new();
-    trace.try_reserve(options.trace_len)?;
     let mut next_flush = 1;
     let outcome = loop {
         if machine.cpu().instructions() >= max_instructions {
@@ -1046,6 +1067,31 @@ mod tests {
         .expect("refused");
         assert!(error.contains("is the --flash-state file"), "{error}");
         assert!(!state.exists(), "the refused capture was left behind");
+    }
+
+    /// A --flash-state path that cannot be compared with the capture refuses
+    /// the capture and removes it, so that a corrected run can create it.
+    #[test]
+    fn a_capture_refused_for_an_unreadable_flash_state_is_removed() {
+        let directory = scratch::ScratchDir::new("capture-state-error");
+        let file = directory.path().join("file");
+        fs::write(&file, b"").unwrap();
+        let capture = directory.path().join("wire.pcap");
+        let open = |state: &Path| {
+            network_error(&[
+                "--forward-udp".as_ref(),
+                "127.0.0.1:0:25122".as_ref(),
+                "--capture".as_ref(),
+                capture.as_os_str(),
+                "--flash-state".as_ref(),
+                state.as_os_str(),
+            ])
+        };
+        let error = open(&file.join("state")).expect("refused");
+        assert!(error.starts_with("comparing --capture"), "{error}");
+        assert!(!capture.exists(), "the refused capture was left behind");
+        assert_eq!(open(&directory.path().join("module.flash")), None);
+        assert!(capture.exists());
     }
 
     #[test]

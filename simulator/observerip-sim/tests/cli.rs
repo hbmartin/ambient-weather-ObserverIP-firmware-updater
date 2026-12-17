@@ -2,6 +2,7 @@
 
 #[cfg(unix)]
 use std::collections::VecDeque;
+use std::ffi::OsString;
 #[cfg(unix)]
 use std::fmt;
 use std::fs;
@@ -144,6 +145,48 @@ fn upgrades_earlier_flash_copies_that_reenter_the_firmware_after_watchdog_reset(
             "{name}: {diagnostics}"
         );
     }
+}
+
+/// A run that stops before it starts leaves no capture: a --flash-state path
+/// that cannot be checked, or a --trace too long to hold. The same capture
+/// path then works for a run that starts.
+#[test]
+fn a_run_that_cannot_start_leaves_no_capture() {
+    let directory = ScratchDir::new("capture-start");
+    let firmware = firmware(&directory, 0x30);
+    let file = directory.path().join("file");
+    fs::write(&file, b"").expect("write a plain file");
+    let capture = directory.path().join("wire.pcap");
+    let run = |extra: &[OsString]| {
+        diag(
+            sim()
+                .arg("run")
+                .arg(&firmware)
+                .args(["--forward-udp", "127.0.0.1:0:25122"])
+                .args(["--max-instructions", "1", "--capture"])
+                .arg(&capture)
+                .args(extra),
+        )
+    };
+    for (extra, diagnostic) in [
+        (
+            ["--flash-state".into(), file.join("state").into()],
+            "--flash-state",
+        ),
+        (
+            ["--trace".into(), usize::MAX.to_string().into()],
+            "capacity",
+        ),
+    ] {
+        let (output, diagnostics) = run(&extra);
+        assert!(!output.status.success(), "{diagnostics}");
+        assert!(diagnostics.contains(diagnostic), "{diagnostics}");
+        assert!(!capture.exists(), "{extra:?} left a capture: {diagnostics}");
+    }
+    let state = directory.path().join("module.flash");
+    let (output, diagnostics) = run(&["--flash-state".into(), state.into()]);
+    assert!(output.status.success(), "{diagnostics}");
+    assert!(capture.exists(), "{diagnostics}");
 }
 
 #[test]

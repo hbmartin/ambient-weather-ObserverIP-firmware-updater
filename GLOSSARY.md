@@ -158,5 +158,5 @@ _Avoid_: Tunnel, proxy
 
 **UDP forward**
 
-A specific host address and port whose datagrams the **Virtual router** relays to one UDP port on the simulated module, at its **Lease** or as a broadcast. The router gives each sender a port of its own for each forward it sends to. The module's answers from the forward's module port return to the sender from that forward. Answers from another module port return from another host socket, and what the sender sends back to that socket reaches the module from the same router port.
+A specific host address and port whose datagrams the **Virtual router** relays to one UDP port on the simulated module, at its **Lease** or as a broadcast. The router gives each sender a port of its own for each forward it sends to. The module's answers from the forward's module port return to the sender from that forward. Answers from another module port return from a host socket the router opens for that exchange, never from another **UDP forward**, and what the sender sends back to that socket reaches the module from the same router port. So a sender's datagrams to each forward keep their own router port, whichever forward it sent to first.
 _Avoid_: UDP proxy, NAT
