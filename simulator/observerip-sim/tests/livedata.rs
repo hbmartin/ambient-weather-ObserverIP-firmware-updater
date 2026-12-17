@@ -2,8 +2,9 @@
 //! and the files it loads through a forwarded port, and serves a large request
 //! that does not fit before the end of the TOE's receive ring. Two watchdog
 //! tests isolate the TCP segments that lead to a transmit record of length 0
-//! before the rebooted image has its lease. Requires OBSERVERIP_FIRMWARE naming
-//! the vendor image.
+//! before the rebooted image has its lease. The tests that boot the image
+//! require OBSERVERIP_FIRMWARE naming the vendor image. A synthetic program
+//! checks the in-process harness without it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use observerip_sim::board::{Board, Fault, Reset, SystemClock};
 use observerip_sim::boot::BootRegion;
-use observerip_sim::image::FirmwareImage;
+use observerip_sim::image::{ERASED, FLASH_SIZE, FirmwareImage};
 use observerip_sim::machine::{Machine, StepError};
 use observerip_sim::net::{self, DEFAULT_LEASE, Event, VirtualLan};
 use observerip_sim::periph::mac::Delivery;
@@ -144,9 +145,12 @@ fn exchange(stream: &mut TcpStream, path: &str, len: usize) -> std::io::Result<V
 /// False once the forwarded port refuses the connection or the test has stopped
 /// receiving.
 fn request_page(address: SocketAddr, served: &Sender<(SocketAddr, bool)>) -> bool {
-    let Ok(mut stream) = TcpStream::connect(address) else {
-        return false;
-    };
+    TcpStream::connect(address).is_ok_and(|stream| request_page_on(stream, served))
+}
+
+/// Requests the Live Data page on `stream`, and sends what [`request_page`]
+/// sends. False once the test has stopped receiving.
+fn request_page_on(mut stream: TcpStream, served: &Sender<(SocketAddr, bool)>) -> bool {
     let Ok(peer) = stream.local_addr() else {
         return false;
     };
@@ -286,19 +290,11 @@ impl Station {
     const POLL_CLOCKS: u64 = 100_000;
     const SLACK: Duration = Duration::from_millis(5);
 
-    fn boot(image: &FirmwareImage) -> (Self, SocketAddr) {
-        let mut board = Board::new(
-            image.flash_contents(&BootRegion::Synthetic.bytes()),
-            Self::CLOCK,
-        );
-        board.set_mac_address([0x02, 0x00, 0x00, 0x0a, 0x0b, 0x0c]);
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
-        let mut lan = VirtualLan::new(DEFAULT_LEASE);
-        lan.forward(listener, 80).expect("forward");
-        let mut station = Self {
+    /// A station that runs `board` on a LAN that forwards no port yet.
+    fn new(board: Board) -> Self {
+        Self {
             machine: Machine::new(board),
-            lan,
+            lan: VirtualLan::new(DEFAULT_LEASE),
             epoch: Instant::now(),
             next_poll: 0,
             console: String::new(),
@@ -307,7 +303,19 @@ impl Station {
             tcp: TcpTraffic::default(),
             receive_tail: 0,
             skip_records: 0,
-        };
+        }
+    }
+
+    fn boot(image: &FirmwareImage) -> (Self, SocketAddr) {
+        let mut board = Board::new(
+            image.flash_contents(&BootRegion::Synthetic.bytes()),
+            Self::CLOCK,
+        );
+        board.set_mac_address([0x02, 0x00, 0x00, 0x0a, 0x0b, 0x0c]);
+        let mut station = Self::new(board);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        station.lan.forward(listener, 80).expect("forward");
         station.run_until("the web server", |station| station.console.contains(READY));
         (station, address)
     }
@@ -352,18 +360,19 @@ impl Station {
     }
 
     fn step(&mut self) -> Result<(), StepError> {
-        // A fault can come between polls. Keep what the image printed since the
-        // last one, which the checks and the report read.
-        if let Err(error) = self.machine.step() {
+        let result = self.machine.step();
+        // A step that faults has still applied any reset it brought, and the
+        // fault can come between polls. Keep the reset and what the image
+        // printed since the last poll, which the checks and the report read.
+        let reset = self.machine.take_reset();
+        self.resets.extend(reset);
+        if let Err(error) = result {
             self.drain_console();
             return Err(error);
         }
-        match self.machine.take_reset() {
+        match reset {
             // The image sets the ring up again after a reset.
-            Some(reset) => {
-                self.resets.push(reset);
-                self.receive_tail = self.bdp_pointer(BDP_RTPR);
-            }
+            Some(_) => self.receive_tail = self.bdp_pointer(BDP_RTPR),
             None => self.follow_receive_tail(),
         }
         let clocks = self.machine.cpu().clocks();
@@ -654,11 +663,10 @@ impl TcpTraffic {
 
     /// The segments the MAC took after the software reboot that follows a
     /// watchdog reset.
-    fn accepted_after_reboot(&self) -> impl Iterator<Item = TcpSegment> {
+    fn accepted_after_reboot(&self) -> impl Iterator<Item = &TcpDelivery> {
         self.deliveries
             .iter()
             .filter(|item| item.resets == 2 && item.delivery == Delivery::Accepted)
-            .map(|item| item.segment)
     }
 
     /// The last 16 segments offered since the first reset, one per line.
@@ -668,11 +676,13 @@ impl TcpTraffic {
             .iter()
             .filter(|item| item.resets > 0)
             .collect();
-        since[since.len().saturating_sub(16)..]
-            .iter()
-            .map(|item| format!("{item}\n"))
-            .collect()
+        listing(&since[since.len().saturating_sub(16)..])
     }
+}
+
+/// `items`, one per line.
+fn listing(items: impl IntoIterator<Item = impl fmt::Display>) -> String {
+    items.into_iter().map(|item| format!("{item}\n")).collect()
 }
 
 /// The module's side of the wire. The watchdog tests isolate one TCP cause at
@@ -710,6 +720,42 @@ impl net::Station for Tap<'_> {
         }
         delivery
     }
+}
+
+/// A step that faults between LAN polls still leaves the station what the
+/// image printed since the last poll and the reset the step applied, which the
+/// watchdog checks and the report read.
+#[test]
+fn a_fault_between_polls_keeps_the_console_and_the_reset() {
+    let mut flash = vec![ERASED; FLASH_SIZE].into_boxed_slice();
+    let program = [
+        0x75, 0x99, b'X', // MOV SBUF0,#'X'  (mode 0: 9 bit clocks of 12 clocks)
+        0x30, 0x99, 0xFD, // JNB TI0,$  (the byte is out after the first poll)
+        0x75, 0x8F, 0x02, // MOV CSREPR,#0x02  (SW_RBT, applied after the next instruction)
+        0x75, 0x87, 0x01, // MOV PCON,#0x01  (IDLE faults; the reboot applies in this step)
+    ];
+    flash[..program.len()].copy_from_slice(&program);
+    let mut station = Station::new(Board::new(flash, Station::CLOCK));
+    let error = station.run_until_fault(|station| {
+        assert!(
+            station.machine.cpu().clocks() < Station::POLL_CLOCKS,
+            "the program ran past the first poll interval {}",
+            station.report()
+        );
+    });
+    assert!(
+        matches!(
+            error,
+            StepError::Fault {
+                fault: Fault::UnsupportedPowerMode { pcon: 0x01 },
+                ..
+            }
+        ),
+        "{error} {}",
+        station.report()
+    );
+    assert_eq!(station.console, "X", "{}", station.report());
+    assert_eq!(station.resets, [Reset::Reboot], "{}", station.report());
 }
 
 /// A large request that does not fit before the end of the receive ring. With
@@ -777,11 +823,16 @@ fn assert_empty_transmit(station: &Station, error: &StepError) {
     let length = u16::from_be_bytes([xram[record + 2], xram[record + 3]]);
     assert_eq!(length, 0, "the record's length {}", station.report());
     assert_eq!(xram[record + 4], 6, "a record for TCP {}", station.report());
-    assert_eq!(station.resets, [Reset::Watchdog, Reset::Reboot]);
+    assert_eq!(
+        station.resets,
+        [Reset::Watchdog, Reset::Reboot],
+        "{}",
+        station.report()
+    );
     let (_, second_boot) = station
         .console
         .rsplit_once("WH2600 Firmware-Version")
-        .expect("a boot banner");
+        .unwrap_or_else(|| panic!("no boot banner {}", station.report()));
     // The image ends its "DHCP request... " line with "IP: %bu.%bu.%bu.%bu" or
     // "Failed to get IP address!" once the request is over.
     let pending = second_boot
@@ -833,12 +884,20 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
     station.tcp.filter = TcpFilter::NewConnections(before_reset.clone());
     station.machine.reset(Reset::Watchdog);
     station.run_until("reboot", |station| station.resets.len() == 2);
-    assert_eq!(station.resets, [Reset::Watchdog, Reset::Reboot]);
+    assert_eq!(
+        station.resets,
+        [Reset::Watchdog, Reset::Reboot],
+        "{}",
+        station.report()
+    );
     // Every client may still be waiting on a connection from before the reset,
-    // whose segments no longer reach the image. This client connects now, so a
-    // connection the image has not seen arrives while it waits for DHCP.
+    // whose segments no longer reach the image. This connection is open before
+    // the run goes on, so the router accepts it at its next poll and has a
+    // connection the image has not seen to forward while it waits for DHCP.
+    let stream =
+        TcpStream::connect(address).unwrap_or_else(|error| panic!("{error} {}", station.report()));
     clients.push(thread::spawn(move || {
-        request_page(address, &served);
+        request_page_on(stream, &served);
     }));
 
     // A page from a connection the router accepted after the reset came from
@@ -856,13 +915,14 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
         );
     });
     assert_empty_transmit(&station, &error);
-    let after_reboot: Vec<TcpSegment> = station.tcp.accepted_after_reboot().collect();
+    let after_reboot: Vec<&TcpDelivery> = station.tcp.accepted_after_reboot().collect();
     assert!(
         !after_reboot.is_empty()
             && after_reboot
                 .iter()
-                .all(|segment| segment.syn && !before_reset.contains(&segment.flow)),
-        "expected only new connections' SYNs after the reboot, got {after_reboot:?} {}",
+                .all(|item| item.segment.syn && !before_reset.contains(&item.segment.flow)),
+        "expected only new connections' SYNs after the reboot, got:\n{}{}",
+        listing(&after_reboot),
         station.report()
     );
 
@@ -955,11 +1015,11 @@ fn a_reboot_with_an_unacknowledged_router_fin_stops_at_an_empty_transmit() {
         reset - sent,
         station.simulated() - sent
     );
-    let after_reboot: Vec<TcpSegment> = station.tcp.accepted_after_reboot().collect();
+    let after_reboot: Vec<&TcpDelivery> = station.tcp.accepted_after_reboot().collect();
     assert!(
-        !after_reboot.is_empty() && after_reboot.iter().all(|&segment| segment == fin),
-        "expected only the FIN's retransmissions ({fin:?}) after the reboot, \
-         got {after_reboot:?} {}",
+        !after_reboot.is_empty() && after_reboot.iter().all(|item| item.segment == fin),
+        "expected only the FIN's retransmissions ({fin:?}) after the reboot, got:\n{}{}",
+        listing(&after_reboot),
         station.report()
     );
     drop(stream);
