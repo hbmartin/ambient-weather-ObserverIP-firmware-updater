@@ -332,8 +332,8 @@ fn fetch(target: &Target, request: &[u8], deadline: Instant) -> Outcome {
 /// The status and body length of a whole response, or what is wrong with it. A
 /// `Content-Length` gives the body's exact length (RFC 9112 §6.3). The firmware
 /// ends an HTML page only by closing the connection, so an HTML body must end
-/// in `</html>` whether or not it has a length, and a page with a `marker` must
-/// contain it.
+/// in `</html>` whether or not it has a length. A page with a `marker` is HTML
+/// whatever its declared type, and must contain the marker.
 fn complete_response(response: &[u8], marker: Option<&str>) -> Result<(u16, usize), String> {
     let status = status(response).ok_or("no HTTP status line")?;
     let header_end = find(response, b"\r\n\r\n")
@@ -358,8 +358,9 @@ fn complete_response(response: &[u8], marker: Option<&str>) -> Result<(u16, usiz
             ));
         }
     }
+    let html = marker.is_some() || header(&headers, "content-type").is_some_and(is_html);
     if status == 200
-        && header(&headers, "content-type").is_some_and(|kind| kind.starts_with("text/html"))
+        && html
         && !body
             .trim_ascii_end()
             .to_ascii_lowercase()
@@ -377,6 +378,15 @@ fn complete_response(response: &[u8], marker: Option<&str>) -> Result<(u16, usiz
         return Err(format!("the page has no {marker}"));
     }
     Ok((status, body.len()))
+}
+
+/// Whether a `Content-Type` value is HTML: its media type, without parameters,
+/// is `text/html` in any case (RFC 9110 §8.3.1).
+fn is_html(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/html"))
 }
 
 /// The value of the first header called `name`, ignoring case.
@@ -772,7 +782,7 @@ mod tests {
             ),
             "{outcome:?}"
         );
-        let sized = b"HTTP/1.0 200 OK\r\nContent-Length: 23\r\n\r\n<title>LiveData</title>";
+        let sized = b"HTTP/1.0 200 OK\r\nContent-Length: 30\r\n\r\n<title>LiveData</title></html>";
         assert!(fetch_from(sized).served_ok().is_some());
         for (response, error) in [
             (&b"HTTP/1.0 200 OK\r\n"[..], "headers never ended"),
@@ -834,6 +844,28 @@ mod tests {
         let asset = b"HTTP/1.0 200 OK\r\nContent-Type: text/css\r\nContent-Length: 11\r\n\r\n\
                       p{margin:0}";
         assert_eq!(complete_response(asset, None), Ok((200, 11)));
+    }
+
+    #[test]
+    fn html_is_known_by_its_media_type_in_any_case_or_by_the_page() {
+        for (response, marker) in [
+            (
+                &b"HTTP/1.0 200 OK\r\nContent-Type: Text/HTML; charset=utf-8\r\n\r\n\
+                   <html><title>LiveData</title>"[..],
+                None,
+            ),
+            (
+                b"HTTP/1.0 200 OK\r\nContent-Length: 23\r\n\r\n<title>LiveData</title>",
+                target_marker(),
+            ),
+        ] {
+            match complete_response(response, marker) {
+                Err(got) => assert!(got.contains("before </html>"), "{got}"),
+                Ok(served) => panic!("{served:?} for {response:?}"),
+            }
+        }
+        let other = b"HTTP/1.0 200 OK\r\nContent-Type: text/htmlx\r\n\r\n<html>";
+        assert_eq!(complete_response(other, None), Ok((200, 6)));
     }
 
     /// The marker a request for the default page checks.
