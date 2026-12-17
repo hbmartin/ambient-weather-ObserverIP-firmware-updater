@@ -22,6 +22,12 @@
 #   OBSERVERIP_NETNS_BROADCAST  198.18.1.255
 #   OBSERVERIP_NETNS_WRAPPER    a command prefix that runs a program in the
 #                               CLI's namespace
+#
+# With OBSERVERIP_NETNS_NETEM set to netem parameters, such as
+# "delay 20ms 10ms loss 5% duplicate 5% reorder 25%", UDP between the
+# namespaces is impaired both ways. Ports 25120-25127 are spared, so a lost
+# Search or Upgrade request cannot end a run before TFTP starts. That needs
+# the sch_prio, sch_netem and cls_u32 modules loaded on the host.
 set -euo pipefail
 
 if [[ $# -eq 0 ]]; then
@@ -65,8 +71,36 @@ in_cli_namespace ip link set lo up
 in_cli_namespace ip address add 198.18.1.2/24 dev cli0
 in_cli_namespace ip link set cli0 up
 
+# impair DEVICE [PREFIX...]: impair UDP leaving DEVICE, running tc under PREFIX.
+impair() {
+    local device=$1
+    shift
+    "$@" tc qdisc add dev "$device" root handle 1: prio
+    # shellcheck disable=SC2086 # netem takes its parameters as separate words.
+    "$@" tc qdisc add dev "$device" parent 1:3 handle 30: netem $OBSERVERIP_NETNS_NETEM
+    "$@" tc filter add dev "$device" parent 1: protocol ip prio 1 u32 \
+        match ip sport 25120 0xfff8 flowid 1:1
+    "$@" tc filter add dev "$device" parent 1: protocol ip prio 1 u32 \
+        match ip dport 25120 0xfff8 flowid 1:1
+    "$@" tc filter add dev "$device" parent 1: protocol ip prio 2 u32 \
+        match ip protocol 17 0xff flowid 1:3
+}
+
+if [[ -n "${OBSERVERIP_NETNS_NETEM:-}" ]]; then
+    impair peer0
+    impair cli0 in_cli_namespace
+fi
+
 export OBSERVERIP_NETNS_PEER=198.18.1.1
 export OBSERVERIP_NETNS_HOST_IP=198.18.1.2
 export OBSERVERIP_NETNS_BROADCAST=198.18.1.255
 export OBSERVERIP_NETNS_WRAPPER="nsenter --target $cli_namespace --net --"
-"$@"
+status=0
+"$@" || status=$?
+if [[ -n "${OBSERVERIP_NETNS_NETEM:-}" ]]; then
+    echo "netem toward the CLI:" >&2
+    tc -statistics qdisc show dev peer0 >&2
+    echo "netem toward the test peer:" >&2
+    in_cli_namespace tc -statistics qdisc show dev cli0 >&2
+fi
+exit "$status"

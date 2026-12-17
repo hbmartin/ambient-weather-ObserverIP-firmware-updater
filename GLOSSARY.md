@@ -55,6 +55,11 @@ The point at which the updater accepts an acknowledgment of the final block of t
 A stand-in for an **ObserverIP module** on the test machine that answers the updater with scripted packets in automated tests. Unlike the **Simulator**, it runs no **Firmware image**.
 _Avoid_: Simulator, fake module
 
+**Impairment proxy**
+
+A relay in automated tests between the updater and a TFTP requester that loses, duplicates, delays, and so reorders their datagrams, as a seeded generator decides.
+_Avoid_: Lossy link, chaos proxy
+
 ## Simulation
 
 **Simulator**
