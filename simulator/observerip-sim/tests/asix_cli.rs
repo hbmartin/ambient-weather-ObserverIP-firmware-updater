@@ -94,8 +94,8 @@ fn cli() -> &'static Path {
 }
 
 /// A command that runs the CLI where it can send only to this host: in a
-/// sandbox on macOS, or directly in the namespace this test checks it runs in
-/// on Linux.
+/// sandbox on macOS, or on Linux directly in the namespace of
+/// `scripts/netns-run.sh`, after checking that namespace and its pair.
 fn isolated_cli() -> Command {
     if cfg!(target_os = "macos") {
         let prefix = isolation::sandbox(&repository(), cli());
@@ -103,7 +103,7 @@ fn isolated_cli() -> Command {
         command.args(&prefix[1..]).arg(cli());
         command
     } else {
-        isolation::require_namespace(&[], isolation::COMMAND_INTERFACES);
+        isolation::require_isolated_pair();
         Command::new(cli())
     }
 }
@@ -117,7 +117,7 @@ fn require_lan_namespace() {
              it gets only on Linux under scripts/netns-run.sh; see docs/ObserverIP-Simulator.md"
         );
     }
-    isolation::require_namespace(&[], isolation::COMMAND_INTERFACES);
+    isolation::require_isolated_pair();
     for address in [ROUTER, MODULE] {
         if let Err(error) = UdpSocket::bind((address, 0)) {
             panic!("{address} is not a host address ({error}): run under scripts/netns-run.sh");

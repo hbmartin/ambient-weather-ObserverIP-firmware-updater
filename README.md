@@ -50,10 +50,10 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-`tests/cli.rs` runs the `observerip` binary against the test peer on the CLI's fixed UDP ports, so its tests take turns. A test that makes the CLI send packets runs only where the CLI cannot reach a real network:
+`tests/cli.rs` runs the `observerip` binary against the test peer on the CLI's fixed UDP ports, so its tests take turns. Every test there runs the CLI only where it cannot reach a real network, including the test that expects it to stop at bad arguments:
 
-- On macOS the CLI runs under `sandbox-exec` with `scripts/localhost-only.sb`, which lets it send only to loopback. A check first confirms that the sandbox refuses a send to `192.0.2.255`.
-- On Linux these tests are ignored unless they run in network namespaces, as the `network` CI job does. The script needs unprivileged user namespaces and the `veth` module.
+- On macOS the CLI runs under `sandbox-exec` with `scripts/localhost-only.sb`, which lets it send only to `127.0.0.1`. A check runs first. The CLI must search `127.0.0.1` in the sandbox, and the sandbox must refuse its send to `127.0.0.2`. That address is on loopback, so the check's own packets cannot leave the Mac.
+- On Linux these tests are ignored unless they run under `scripts/netns-run.sh`, as the `network` CI job does. The script makes a namespace for the tests and one for the CLI, joined by a veth link. Before a test opens a socket, it checks that each namespace has only loopback and its end of that link, and no default route. The script needs unprivileged user namespaces and the `veth` module.
 
 The tests that serve an image bind UDP 69 and are ignored by default. On macOS they need root. On Linux, run them without root in the namespaces. The namespaces have no internet route, so fetch and build first:
 

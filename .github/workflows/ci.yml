@@ -26,8 +26,9 @@ jobs:
         run: cargo +stable test -p ambient-weather-observerip-firmware-updater --test cli -- --include-ignored --nocapture
 
   network:
-    # The CLI's binary tests that bind UDP 69, with the CLI in a network
-    # namespace of its own behind a veth link to the test peer.
+    # The CLI's binary tests, which run on Linux only here: the CLI in a
+    # network namespace of its own behind a veth link to the test peer, which
+    # each test checks before it opens a socket.
     runs-on: ubuntu-latest
     env:
       CLI_TESTS: cargo +stable test --offline -p ambient-weather-observerip-firmware-updater --test cli

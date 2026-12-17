@@ -1,8 +1,9 @@
 //! The `observerip` binary against a **Loopback test peer**, over real UDP on
 //! the CLI's fixed ports, checking what it prints and its exit status.
 //!
-//! A test that makes the CLI send packets runs only where it cannot reach a
-//! real network (`tests/support/isolation.rs`):
+//! Every test that runs the CLI runs it only where it cannot reach a real
+//! network (`tests/support/isolation.rs`), even one that expects it to stop
+//! at its arguments, so that a parser regression cannot send a Search:
 //!
 //! - On Linux it runs under `scripts/netns-run.sh`, with the CLI in a network
 //!   namespace of its own behind a veth link. Elsewhere on Linux it is ignored.
@@ -69,13 +70,13 @@ struct Network {
     wrapper: Vec<String>,
 }
 
-/// The isolated network for a test that makes the CLI send packets, checked
-/// before every use.
+/// The isolated network for a test that runs the CLI, checked before every
+/// use.
 fn network() -> Network {
     if cfg!(target_os = "linux") {
         // This test's namespace and the CLI's must both be the ones
         // netns-run.sh made, whatever the variables below say.
-        isolation::require_namespace(&[], isolation::COMMAND_INTERFACES);
+        let pair = isolation::require_isolated_pair();
         let variable = |name: &str| {
             env::var(name).unwrap_or_else(|_| panic!("scripts/netns-run.sh sets {name}"))
         };
@@ -84,17 +85,12 @@ fn network() -> Network {
                 .parse()
                 .unwrap_or_else(|error| panic!("{name}: {error}"))
         };
-        let wrapper: Vec<String> = variable("OBSERVERIP_NETNS_WRAPPER")
-            .split_whitespace()
-            .map(String::from)
-            .collect();
-        isolation::require_namespace(&wrapper, isolation::CLI_INTERFACES);
         Network {
             peer: address("OBSERVERIP_NETNS_PEER"),
             search_bind: Ipv4Addr::UNSPECIFIED,
             host: address("OBSERVERIP_NETNS_HOST_IP"),
             broadcast: address("OBSERVERIP_NETNS_BROADCAST"),
-            wrapper,
+            wrapper: pair.cli_prefix(),
         }
     } else {
         Network {
@@ -161,16 +157,6 @@ fn observerip_within(
         None => Command::new(binary),
     };
     run_cli(command.args(args), limit, args, peer)
-}
-
-/// Runs the CLI with `args` that make it send nothing, such as `--help`.
-fn observerip_offline(args: &[&str]) -> Output {
-    run_cli(
-        Command::new(env!("CARGO_BIN_EXE_observerip")).args(args),
-        CLI_LIMIT,
-        args,
-        None,
-    )
 }
 
 /// Runs `command` until it exits, failing past `limit`, or until
@@ -390,9 +376,16 @@ fn completed(requester: SocketAddr) -> String {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "runs the CLI: on Linux run under scripts/netns-run.sh"
+)]
 fn prints_help_and_version_and_rejects_bad_arguments() {
+    let _turn = take_turn();
+    let network = network();
+    let arguments_only = |args: &[&str]| observerip(&network, args, None);
     assert_output(
-        &observerip_offline(&[]),
+        &arguments_only(&[]),
         0,
         "Update firmware on an original Ambient Weather ObserverIP module.\n\n\
          Usage\n  \
@@ -402,19 +395,19 @@ fn prints_help_and_version_and_rejects_bad_arguments() {
         "",
     );
     assert_output(
-        &observerip_offline(&["--version"]),
+        &arguments_only(&["--version"]),
         0,
         &format!("observerip {}\n", env!("CARGO_PKG_VERSION")),
         "",
     );
     assert_output(
-        &observerip_offline(&["flash"]),
+        &arguments_only(&["flash"]),
         2,
         "",
         "unknown command \"flash\"\nRun observerip --help for usage.\n",
     );
     assert_output(
-        &observerip_offline(&["update", "--mac", TARGET_MAC, "image.bin"]),
+        &arguments_only(&["update", "--mac", TARGET_MAC, "image.bin"]),
         2,
         "",
         "update requires --host-ip IPV4\nRun observerip --help for usage.\n",
