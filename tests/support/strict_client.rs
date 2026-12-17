@@ -5,6 +5,9 @@
 //! acknowledge it again if it comes back. Only progress moves what it resends
 //! and when: a duplicate gets its ACK once, and the resend still repeats the
 //! newest ACK on the newest schedule.
+//!
+//! A caller that can see the server's outcome may end the dally early: the
+//! client then leaves as soon as the server has settled.
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -18,7 +21,8 @@ pub struct ClientTiming {
     pub resend: Duration,
     /// Silence before the client gives up.
     pub give_up: Duration,
-    /// How long the client stays after acknowledging the last block.
+    /// How long the client stays after acknowledging the last block, unless
+    /// the server settles first.
     pub dally: Duration,
 }
 
@@ -31,14 +35,20 @@ pub struct Fetched {
     /// The ERROR that ended the session, also when it came while the client
     /// dallied with every byte: the server had not seen the last ACK.
     pub error: Option<Vec<u8>>,
+    /// The dally ended because the server settled, not because it ran out.
+    // The in-process tests never end a dally early.
+    #[allow(dead_code)]
+    pub settled: bool,
 }
 
-/// Reads `filename` from the server listening at `server`.
+/// Reads `filename` from the server listening at `server`. The dally ends
+/// early once `settled` returns true.
 pub fn fetch(
     socket: &UdpSocket,
     server: SocketAddr,
     filename: &str,
     timing: ClientTiming,
+    settled: &dyn Fn() -> bool,
 ) -> io::Result<Fetched> {
     socket.set_read_timeout(Some(Duration::from_millis(5)))?;
     let mut last = (read_request(filename), server);
@@ -52,11 +62,13 @@ pub fn fetch(
     loop {
         let now = Instant::now();
         if let Some(at) = finished {
-            if now >= at + timing.dally {
+            let settled = settled();
+            if settled || now >= at + timing.dally {
                 return Ok(Fetched {
                     bytes,
                     complete: true,
                     error: None,
+                    settled,
                 });
             }
         } else if now >= heard + timing.give_up {
@@ -64,6 +76,7 @@ pub fn fetch(
                 bytes,
                 complete: false,
                 error: None,
+                settled: false,
             });
         } else if now >= sent + timing.resend {
             socket.send_to(&last.0, last.1)?;
@@ -128,6 +141,7 @@ pub fn fetch(
                     bytes,
                     complete: finished.is_some(),
                     error: Some(packet.to_vec()),
+                    settled: false,
                 });
             }
             _ => {}

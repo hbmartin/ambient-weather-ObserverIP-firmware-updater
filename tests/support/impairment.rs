@@ -12,7 +12,12 @@
 //! datagram from the updater that came from another port than its first
 //! DATA, which the client could not see because the proxy relays them all from
 //! one socket. A [`Reorder`] holds one datagram back until the next block's
-//! has passed, so that it arrives out of order on every run.
+//! has passed, so that it arrives out of order on every run. A proxy started
+//! with [`Proxy::start_losing_end`] loses every ACK of the last block and the
+//! updater's first ERROR, so that neither side learns how the session ended.
+//!
+//! [`Proxy::finish`] relays what already reached the proxy's sockets before
+//! it stops, so that a client may send its last ACK and exit at once.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -123,6 +128,30 @@ impl Proxy {
         seed: u64,
         reorder: Option<Reorder>,
     ) -> io::Result<Self> {
+        Self::spawn(address, server, impairment, seed, reorder, false)
+    }
+
+    /// [`Proxy::start`], also losing every ACK of the last block and the
+    /// updater's first ERROR.
+    // The in-process tests use none.
+    #[allow(dead_code)]
+    pub fn start_losing_end(
+        address: Ipv4Addr,
+        server: SocketAddr,
+        impairment: Impairment,
+        seed: u64,
+    ) -> io::Result<Self> {
+        Self::spawn(address, server, impairment, seed, None, true)
+    }
+
+    fn spawn(
+        address: Ipv4Addr,
+        server: SocketAddr,
+        impairment: Impairment,
+        seed: u64,
+        reorder: Option<Reorder>,
+        lose_end: bool,
+    ) -> io::Result<Self> {
         let bind = || {
             let socket = UdpSocket::bind((address, 0))?;
             socket.set_nonblocking(true)?;
@@ -143,6 +172,8 @@ impl Proxy {
                 sequence: 0,
                 reorder,
                 held_back: None,
+                lose_end,
+                error_lost: false,
                 server_transfer: None,
                 final_block: None,
                 observed: Observed::default(),
@@ -157,8 +188,8 @@ impl Proxy {
         })
     }
 
-    /// Stops relaying, discards datagrams still held back, and returns what
-    /// the proxy saw and did.
+    /// Relays what already reached the proxy's sockets, then stops, discards
+    /// the datagrams it still holds back, and returns what it saw and did.
     pub fn finish(mut self) -> io::Result<Observed> {
         self.stop.store(true, Ordering::Relaxed);
         self.relay
@@ -205,6 +236,10 @@ struct Relay {
     reorder: Option<Reorder>,
     /// The datagram a [`Reorder`] holds back: its socket, destination and bytes.
     held_back: Option<(usize, SocketAddr, Vec<u8>)>,
+    /// Lose every ACK of the last block and the updater's first ERROR.
+    lose_end: bool,
+    /// The updater's first ERROR has been lost.
+    error_lost: bool,
     /// The updater's transfer ID: the source of its first DATA.
     server_transfer: Option<SocketAddr>,
     /// The block number of the first short DATA.
@@ -217,7 +252,10 @@ impl Relay {
         let mut client = None;
         let mut server_transfer = None;
         let mut buffer = [0; 1500];
-        while !stop.load(Ordering::Relaxed) {
+        loop {
+            // Read before the sockets, so that a pass after the stop that
+            // finds them all empty has relayed everything sent before it.
+            let stopping = stop.load(Ordering::Relaxed);
             let mut idle = true;
             for socket in [REQUEST, TRANSFER, UPSTREAM] {
                 let (len, from) = match self.sockets[socket].recv_from(&mut buffer) {
@@ -241,6 +279,10 @@ impl Relay {
                             && [*high, *low] == last
                         {
                             self.observed.final_acknowledged = true;
+                            if self.lose_end {
+                                self.observed.tally.lost += 1;
+                                continue;
+                            }
                         }
                         if let Some(to) = server_transfer {
                             self.hold(UPSTREAM, to, bytes);
@@ -249,6 +291,11 @@ impl Relay {
                     _ => {
                         server_transfer = Some(from);
                         self.note_from_server(from, &bytes);
+                        if self.lose_end && !self.error_lost && bytes.starts_with(&[0, 5]) {
+                            self.error_lost = true;
+                            self.observed.tally.lost += 1;
+                            continue;
+                        }
                         if let Some(to) = client {
                             self.hold(TRANSFER, to, bytes);
                         }
@@ -265,10 +312,12 @@ impl Relay {
                 self.send(held.via, held.to, &held.bytes);
             }
             if idle {
+                if stopping {
+                    return Ok(self.observed);
+                }
                 thread::sleep(Duration::from_millis(1));
             }
         }
-        Ok(self.observed)
     }
 
     /// Notes the transfer ID and the last block from a datagram the updater sent.
@@ -386,5 +435,81 @@ impl Generator {
     fn between(&mut self, shortest: Duration, longest: Duration) -> Duration {
         let span = u64::try_from((longest - shortest).as_micros()).unwrap_or(u64::MAX);
         shortest + Duration::from_micros(self.next() % (span + 1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn socket() -> UdpSocket {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        socket
+    }
+
+    fn receive(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+        let mut buffer = [0; 1500];
+        let (len, from) = socket.recv_from(&mut buffer).unwrap();
+        (buffer[..len].to_vec(), from)
+    }
+
+    /// A client that sends its last ACK and exits at once: finishing the
+    /// proxy right after the send still delivers the ACK, on every run.
+    #[test]
+    fn finishing_relays_an_ack_sent_just_before() {
+        for _ in 0..20 {
+            let (listener, transfer, client) = (socket(), socket(), socket());
+            let proxy = Proxy::start(
+                Ipv4Addr::LOCALHOST,
+                listener.local_addr().unwrap(),
+                Impairment::NONE,
+                0,
+            )
+            .unwrap();
+            client.send_to(b"\0\x01f\0octet\0", proxy.request).unwrap();
+            let (_, requester) = receive(&listener);
+            transfer.send_to(b"\0\x03\0\x01last", requester).unwrap();
+            let (data, relay) = receive(&client);
+            assert_eq!(data, b"\0\x03\0\x01last");
+            client.send_to(b"\0\x04\0\x01", relay).unwrap();
+            let observed = proxy.finish().unwrap();
+            assert!(observed.final_acknowledged);
+            assert_eq!(receive(&transfer), (b"\0\x04\0\x01".to_vec(), requester));
+        }
+    }
+
+    /// The last block's ACKs and the first ERROR are lost; a later ERROR
+    /// passes.
+    #[test]
+    fn losing_the_end_loses_the_last_acks_and_the_first_error() {
+        let (listener, transfer, client) = (socket(), socket(), socket());
+        let proxy = Proxy::start_losing_end(
+            Ipv4Addr::LOCALHOST,
+            listener.local_addr().unwrap(),
+            Impairment::NONE,
+            0,
+        )
+        .unwrap();
+        client.send_to(b"\0\x01f\0octet\0", proxy.request).unwrap();
+        let (_, requester) = receive(&listener);
+        transfer.send_to(b"\0\x03\0\x01last", requester).unwrap();
+        let (_, relay) = receive(&client);
+        for _ in 0..2 {
+            client.send_to(b"\0\x04\0\x01", relay).unwrap();
+        }
+        transfer.send_to(b"\0\x05\0\0first", requester).unwrap();
+        transfer.send_to(b"\0\x05\0\0second", requester).unwrap();
+        assert_eq!(receive(&client).0, b"\0\x05\0\0second");
+        let observed = proxy.finish().unwrap();
+        assert!(observed.final_acknowledged);
+        assert_eq!(observed.tally.lost, 3);
+        transfer
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut buffer = [0; 16];
+        assert!(transfer.recv_from(&mut buffer).is_err(), "an ACK passed");
     }
 }

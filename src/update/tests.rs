@@ -327,7 +327,10 @@ fn serve_through_proxy(
             give_up: SCALED_RESEND * 12,
             dally: SCALED_RESEND * 3,
         };
-        let fetched = strict_client::fetch(&client, proxy.request, "image.bin", client_timing);
+        let fetched =
+            strict_client::fetch(&client, proxy.request, "image.bin", client_timing, &|| {
+                false
+            });
         (server.join().unwrap(), fetched.unwrap())
     });
     let requester = proxy.upstream;
