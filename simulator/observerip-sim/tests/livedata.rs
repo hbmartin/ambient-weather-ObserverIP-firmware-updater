@@ -732,7 +732,7 @@ fn a_fault_between_polls_keeps_the_console_and_the_reset() {
         0x75, 0x99, b'X', // MOV SBUF0,#'X'  (mode 0: 9 bit clocks of 12 clocks)
         0x30, 0x99, 0xFD, // JNB TI0,$  (the byte is out after the first poll)
         0x75, 0x8F, 0x02, // MOV CSREPR,#0x02  (SW_RBT, applied after the next instruction)
-        0x75, 0x87, 0x01, // MOV PCON,#0x01  (IDLE faults; the reboot applies in this step)
+        0x75, 0x87, 0x01, // MOV PCON,#0x01  (PMM faults; the reboot applies in this step)
     ];
     flash[..program.len()].copy_from_slice(&program);
     let mut station = Station::new(Board::new(flash, Station::CLOCK));
@@ -740,6 +740,12 @@ fn a_fault_between_polls_keeps_the_console_and_the_reset() {
         assert!(
             station.machine.cpu().clocks() < Station::POLL_CLOCKS,
             "the program ran past the first poll interval {}",
+            station.report()
+        );
+        // Only the faulting step's bookkeeping can record the reboot.
+        assert!(
+            station.resets.is_empty(),
+            "the reboot came before the faulting step {}",
             station.report()
         );
     });
@@ -894,8 +900,8 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
     // whose segments no longer reach the image. This connection is open before
     // the run goes on, so the router accepts it at its next poll and has a
     // connection the image has not seen to forward while it waits for DHCP.
-    let stream =
-        TcpStream::connect(address).unwrap_or_else(|error| panic!("{error} {}", station.report()));
+    let stream = TcpStream::connect_timeout(&address, RESPONSE_TIMEOUT)
+        .unwrap_or_else(|error| panic!("{error} {}", station.report()));
     clients.push(thread::spawn(move || {
         request_page_on(stream, &served);
     }));
