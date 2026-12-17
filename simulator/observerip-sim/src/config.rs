@@ -46,15 +46,13 @@ pub fn block_is_valid(block: &[u8]) -> bool {
     ones_complement_sum(block) == 0xFFFF && usize::from(length) == BLOCK_LEN
 }
 
-/// The NUL-terminated string in `field` of `block`, without its terminator.
+/// The file name saved in `block`, without its terminator, or `None` if the
+/// block is too short to hold the field or the field has no NUL.
 #[must_use]
-pub fn string(block: &[u8], field: Range<usize>) -> &[u8] {
-    let bytes = &block[field];
-    let end = bytes
-        .iter()
-        .position(|&byte| byte == 0)
-        .unwrap_or(bytes.len());
-    &bytes[..end]
+pub fn file_name(block: &[u8]) -> Option<&[u8]> {
+    let field = block.get(FILE_NAME)?;
+    let end = field.iter().position(|&byte| byte == 0)?;
+    Some(&field[..end])
 }
 
 #[cfg(test)]
@@ -88,7 +86,16 @@ mod tests {
     }
 
     #[test]
-    fn strings_end_at_their_nul() {
-        assert_eq!(string(&block(), FILE_NAME), b"a.b");
+    fn a_file_name_ends_at_its_nul() {
+        assert_eq!(file_name(&block()), Some(&b"a.b"[..]));
+    }
+
+    #[test]
+    fn a_file_name_needs_its_field_and_a_nul() {
+        let good = block();
+        assert_eq!(file_name(&good[..FILE_NAME.end - 1]), None);
+        let mut unterminated = good;
+        unterminated[FILE_NAME].fill(b'a');
+        assert_eq!(file_name(&unterminated), None);
     }
 }
