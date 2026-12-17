@@ -269,7 +269,8 @@ struct Connection {
     module_told: bool,
     /// The module stopped sending: its FIN arrived.
     module_finished: bool,
-    /// The router shut down the host stream's write half after the module's FIN.
+    /// The router shut down the write half of its stream to the host after the
+    /// module's FIN.
     host_told: bool,
     /// The module ever accepted the connection.
     established: bool,

@@ -345,8 +345,19 @@ impl Station {
         }
     }
 
+    /// Moves what the image has printed into [`Self::console`].
+    fn drain_console(&mut self) {
+        let output = self.machine.board_mut().uart0_mut().take_output();
+        self.console.push_str(&String::from_utf8_lossy(&output));
+    }
+
     fn step(&mut self) -> Result<(), StepError> {
-        self.machine.step()?;
+        // A fault can come between polls. Keep what the image printed since the
+        // last one, which the checks and the report read.
+        if let Err(error) = self.machine.step() {
+            self.drain_console();
+            return Err(error);
+        }
         match self.machine.take_reset() {
             // The image sets the ring up again after a reset.
             Some(reset) => {
@@ -374,8 +385,7 @@ impl Station {
                 self.accepted.insert(peer, self.resets.len());
             }
         }
-        let output = self.machine.board_mut().uart0_mut().take_output();
-        self.console.push_str(&String::from_utf8_lossy(&output));
+        self.drain_console();
         let elapsed = self.epoch.elapsed();
         if simulated > elapsed + Self::SLACK {
             thread::sleep(simulated - elapsed);
@@ -534,17 +544,20 @@ struct TcpSegment {
     sequence: TcpSeqNumber,
     syn: bool,
     fin: bool,
+    rst: bool,
 }
 
 impl TcpSegment {
-    /// The segment `frame` carries, if it is an IPv4 TCP frame.
-    fn from_frame(frame: &[u8]) -> Option<Self> {
+    /// The segment `frame` carries and its payload's length, if it is an IPv4
+    /// TCP frame. The length is not part of the segment: a retransmission of
+    /// data may carry a different amount.
+    fn from_frame(frame: &[u8]) -> Option<(Self, usize)> {
         let ethernet = EthernetFrame::new_checked(frame).ok()?;
         (ethernet.ethertype() == EthernetProtocol::Ipv4).then_some(())?;
         let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
         (ip.next_header() == IpProtocol::Tcp).then_some(())?;
         let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
-        Some(Self {
+        let segment = Self {
             flow: TcpFlow {
                 router: SocketAddrV4::new(ip.src_addr(), tcp.src_port()),
                 module: SocketAddrV4::new(ip.dst_addr(), tcp.dst_port()),
@@ -552,7 +565,9 @@ impl TcpSegment {
             sequence: tcp.seq_number(),
             syn: tcp.syn(),
             fin: tcp.fin(),
-        })
+            rst: tcp.rst(),
+        };
+        Some((segment, tcp.payload().len()))
     }
 }
 
@@ -560,6 +575,8 @@ impl TcpSegment {
 #[derive(Debug)]
 struct TcpDelivery {
     segment: TcpSegment,
+    /// Payload bytes.
+    len: usize,
     /// On the station's clock.
     at: Duration,
     /// How many resets the machine had applied by then.
@@ -575,18 +592,22 @@ impl fmt::Display for TcpDelivery {
             sequence,
             syn,
             fin,
+            rst,
         } = self.segment;
         write!(
             f,
-            "{:?} {} > {} seq {sequence}{}{}: {:?} after {} resets",
+            "{:?} {} > {} seq {sequence}{}{}{}",
             self.at,
             flow.router,
             flow.module,
             if syn { " SYN" } else { "" },
             if fin { " FIN" } else { "" },
-            self.delivery,
-            self.resets
-        )
+            if rst { " RST" } else { "" },
+        )?;
+        if self.len > 0 {
+            write!(f, " len {}", self.len)?;
+        }
+        write!(f, ": {:?} after {} resets", self.delivery, self.resets)
     }
 }
 
@@ -633,11 +654,11 @@ impl TcpTraffic {
 
     /// The segments the MAC took after the software reboot that follows a
     /// watchdog reset.
-    fn accepted_after_reboot(&self) -> impl Iterator<Item = &TcpSegment> {
+    fn accepted_after_reboot(&self) -> impl Iterator<Item = TcpSegment> {
         self.deliveries
             .iter()
             .filter(|item| item.resets == 2 && item.delivery == Delivery::Accepted)
-            .map(|item| &item.segment)
+            .map(|item| item.segment)
     }
 
     /// The last 16 segments offered since the first reset, one per line.
@@ -669,7 +690,7 @@ impl net::Station for Tap<'_> {
     }
 
     fn receive_frame(&mut self, frame: &[u8]) -> Delivery {
-        let Some(segment) = TcpSegment::from_frame(frame) else {
+        let Some((segment, len)) = TcpSegment::from_frame(frame) else {
             return self.board.receive_frame(frame);
         };
         let delivery = if self.tcp.filter.allows(segment) {
@@ -681,6 +702,7 @@ impl net::Station for Tap<'_> {
         if delivery != Delivery::Paused {
             self.tcp.deliveries.push(TcpDelivery {
                 segment,
+                len,
                 at: self.now,
                 resets: self.resets,
                 delivery,
@@ -771,7 +793,7 @@ fn assert_empty_transmit(station: &Station, error: &StepError) {
         });
     assert!(
         pending,
-        "the stop comes before the rebooted image's DHCP request is over {}",
+        "expected the stop while the rebooted image's DHCP request was pending {}",
         station.report()
     );
 }
@@ -834,13 +856,13 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
         );
     });
     assert_empty_transmit(&station, &error);
-    let after_reboot: Vec<&TcpSegment> = station.tcp.accepted_after_reboot().collect();
+    let after_reboot: Vec<TcpSegment> = station.tcp.accepted_after_reboot().collect();
     assert!(
         !after_reboot.is_empty()
             && after_reboot
                 .iter()
                 .all(|segment| segment.syn && !before_reset.contains(&segment.flow)),
-        "the rebooted image took only new connections' SYNs {}",
+        "expected only new connections' SYNs after the reboot, got {after_reboot:?} {}",
         station.report()
     );
 
@@ -933,10 +955,11 @@ fn a_reboot_with_an_unacknowledged_router_fin_stops_at_an_empty_transmit() {
         reset - sent,
         station.simulated() - sent
     );
-    let after_reboot: Vec<&TcpSegment> = station.tcp.accepted_after_reboot().collect();
+    let after_reboot: Vec<TcpSegment> = station.tcp.accepted_after_reboot().collect();
     assert!(
-        !after_reboot.is_empty() && after_reboot.iter().all(|&&segment| segment == fin),
-        "the rebooted image took only the FIN's retransmissions {}",
+        !after_reboot.is_empty() && after_reboot.iter().all(|&segment| segment == fin),
+        "expected only the FIN's retransmissions ({fin:?}) after the reboot, \
+         got {after_reboot:?} {}",
         station.report()
     );
     drop(stream);

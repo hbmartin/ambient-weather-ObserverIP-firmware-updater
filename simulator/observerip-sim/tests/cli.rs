@@ -593,12 +593,16 @@ fn ctrl_c_saves_the_flash_state_and_prints_the_summary() {
         let exited = run.0.try_wait().expect("wait for the run");
         // An exit seen after the deadline came too late, even if it is there now.
         let Ok(left) = time_left(deadline) else {
-            panic!("the run closed stderr but did not exit in time after Ctrl-C; stderr:\n{rest}");
+            panic!(
+                "the run closed stderr but did not exit in time after Ctrl-C \
+                 (last poll: {exited:?}); stderr:\n{rest}"
+            );
         };
         if let Some(status) = exited {
             break status;
         }
-        thread::sleep(left.min(Duration::from_millis(10)));
+        // Wake before the deadline, so the next poll can still accept an exit.
+        thread::sleep((left / 2).min(Duration::from_millis(10)));
     };
     assert!(status.success(), "{status}: {rest}");
     assert!(stopped, "{rest}");
