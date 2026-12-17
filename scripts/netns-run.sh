@@ -20,14 +20,15 @@
 #
 # The command's namespace has the test peer's end of the link, 198.18.1.1/24,
 # and the simulator mirror's 198.18.0.1 and 198.18.0.100 on lo. The CLI's
-# namespace has 198.18.1.2/24. The command gets:
+# namespace has 198.18.1.2/24. The tests check both namespaces before they
+# run the CLI, resolving the link's namespace IDs with util-linux lsns, and
+# enter the CLI's namespace with nsenter --net through a handle they hold to
+# the namespace they checked. The command gets:
 #
 #   OBSERVERIP_NETNS_PEER       198.18.1.1
 #   OBSERVERIP_NETNS_HOST_IP    198.18.1.2
 #   OBSERVERIP_NETNS_BROADCAST  198.18.1.255
-#   OBSERVERIP_NETNS_CLI_PID    the process that holds the CLI's namespace,
-#                               which the tests enter with nsenter after
-#                               checking both namespaces themselves
+#   OBSERVERIP_NETNS_CLI_PID    the process that holds the CLI's namespace
 #
 # With OBSERVERIP_NETNS_NETEM set to netem parameters, such as
 # "delay 20ms 10ms loss 5% duplicate 5% reorder 25%", UDP between the
@@ -49,8 +50,15 @@ set -euo pipefail
 parent_net=$1
 parent_user=$2
 shift 2
-if [[ "$(readlink /proc/self/ns/net)" == "$parent_net" ||
-    "$(readlink /proc/self/ns/user)" == "$parent_user" ]]; then
+# Each read in an assignment of its own, so that set -e stops on a failure,
+# and nonempty, so that an empty ID cannot pass for a different one.
+own_net=$(readlink /proc/self/ns/net)
+own_user=$(readlink /proc/self/ns/user)
+if [[ -z "$parent_net" || -z "$parent_user" || -z "$own_net" || -z "$own_user" ]]; then
+    echo "netns-run.sh: cannot read the namespaces" >&2
+    exit 2
+fi
+if [[ "$own_net" == "$parent_net" || "$own_user" == "$parent_user" ]]; then
     echo "netns-run.sh: unshare did not make fresh namespaces" >&2
     exit 2
 fi
@@ -64,7 +72,6 @@ cli_namespace=$!
 # The PID is fixed now, so the trap expands it now.
 # shellcheck disable=SC2064
 trap "kill $cli_namespace 2>/dev/null || true" EXIT
-own_namespace=$(readlink /proc/self/ns/net)
 ready=
 for _ in $(seq 100); do
     if ! kill -0 "$cli_namespace" 2>/dev/null; then
@@ -73,7 +80,7 @@ for _ in $(seq 100); do
     fi
     # Until unshare has made it, the child is still in this namespace.
     if namespace=$(readlink "/proc/$cli_namespace/ns/net") &&
-        [[ "$namespace" != "$own_namespace" ]]; then
+        [[ "$namespace" != "$own_net" ]]; then
         ready=1
         break
     fi
@@ -146,6 +153,11 @@ fi
 exit "$status"
 '
 
+parent_net=$(readlink /proc/self/ns/net)
+parent_user=$(readlink /proc/self/ns/user)
+if [[ -z "$parent_net" || -z "$parent_user" ]]; then
+    echo "netns-run.sh: cannot read this process's namespaces" >&2
+    exit 2
+fi
 exec unshare --user --map-root-user --net -- \
-    bash -c "$setup" netns-run.sh \
-    "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/user)" "$@"
+    bash -c "$setup" netns-run.sh "$parent_net" "$parent_user" "$@"

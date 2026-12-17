@@ -68,6 +68,9 @@ struct Network {
     /// The command the CLI runs under, which keeps it off real networks:
     /// `nsenter` into its namespace on Linux, `sandbox-exec` on macOS.
     wrapper: Vec<String>,
+    /// On Linux, the CLI's namespace, held open: `wrapper` enters it through
+    /// this handle.
+    _namespace: Option<isolation::IsolatedPair>,
 }
 
 /// The isolated network for a test that runs the CLI, checked before every
@@ -91,6 +94,7 @@ fn network() -> Network {
             host: address("OBSERVERIP_NETNS_HOST_IP"),
             broadcast: address("OBSERVERIP_NETNS_BROADCAST"),
             wrapper: pair.cli_prefix(),
+            _namespace: Some(pair),
         }
     } else {
         Network {
@@ -98,17 +102,15 @@ fn network() -> Network {
             search_bind: Ipv4Addr::LOCALHOST,
             host: Ipv4Addr::LOCALHOST,
             broadcast: Ipv4Addr::LOCALHOST,
-            wrapper: isolation::sandbox(
-                Path::new(env!("CARGO_MANIFEST_DIR")),
-                Path::new(env!("CARGO_BIN_EXE_observerip")),
-            ),
+            wrapper: isolation::sandbox(Path::new(env!("CARGO_MANIFEST_DIR"))),
+            _namespace: None,
         }
     }
 }
 
 /// Serializes the tests that use the CLI's fixed ports. Take it before
-/// [`network`], whose sandbox check runs the CLI, and before starting a peer,
-/// so that the peer's sockets close before the next test's turn.
+/// starting a peer, so that the peer's sockets close before the next test's
+/// turn. [`network`]'s sandbox check uses ephemeral ports and needs no turn.
 fn take_turn() -> MutexGuard<'static, ()> {
     static PORTS: Mutex<()> = Mutex::new(());
     PORTS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -162,15 +164,14 @@ fn observerip_within(
     args: &[&str],
     peer: Option<&TestPeer>,
 ) -> (Output, Termination) {
-    let binary = env!("CARGO_BIN_EXE_observerip");
-    let mut command = match network.wrapper.split_first() {
-        Some((program, wrapper_args)) => {
-            let mut command = Command::new(program);
-            command.args(wrapper_args).arg(binary);
-            command
-        }
-        None => Command::new(binary),
+    // Never run the CLI directly: only isolated.
+    let Some((program, wrapper_args)) = network.wrapper.split_first() else {
+        panic!("observerip {args:?}: no isolation wrapper, so the CLI could reach a real network");
     };
+    let mut command = Command::new(program);
+    command
+        .args(wrapper_args)
+        .arg(env!("CARGO_BIN_EXE_observerip"));
     run_cli(command.args(args), limit, args, peer)
 }
 
