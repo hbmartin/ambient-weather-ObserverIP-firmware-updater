@@ -15,7 +15,7 @@ use observerip_sim::board::{Board, Reset, SystemClock};
 use observerip_sim::boot::BootRegion;
 use observerip_sim::image::FirmwareImage;
 use observerip_sim::machine::Machine;
-use observerip_sim::net::{self, DEFAULT_LEASE, ROUTER_MAC, VirtualLan};
+use observerip_sim::net::{self, DEFAULT_LEASE, Event, ROUTER_MAC, VirtualLan};
 use observerip_sim::periph::mac::Delivery;
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{
@@ -29,7 +29,7 @@ pub const READY: &str = "init_parameter_rf31 OK!";
 /// A vendor-style address (ASIX's `00-0E-C6` prefix) for the module.
 pub const MODULE_MAC: [u8; 6] = [0x00, 0x0E, 0xC6, 0x00, 0x00, 0x01];
 
-/// A frame the module sent, and when, on the station's clock.
+/// A frame on the module's wire, and when, on the station's clock.
 #[derive(Debug, Clone)]
 pub struct Sent {
     pub at: Duration,
@@ -104,10 +104,11 @@ impl Datagram {
     }
 }
 
-/// The module's side of the wire, recording what the module sends.
+/// The module's side of the wire, recording what crosses it either way.
 struct Tap<'a> {
     board: &'a mut Board,
     sent: &'a mut Vec<Sent>,
+    received: &'a mut Vec<Sent>,
     now: Duration,
 }
 
@@ -123,6 +124,10 @@ impl net::Station for Tap<'_> {
     }
 
     fn receive_frame(&mut self, frame: &[u8]) -> Delivery {
+        self.received.push(Sent {
+            at: self.now,
+            frame: frame.to_vec(),
+        });
         self.board.receive_frame(frame)
     }
 }
@@ -133,7 +138,12 @@ pub struct Station {
     next_poll: u64,
     pub console: String,
     pub resets: Vec<(Duration, Reset)>,
+    /// The frames the module sent.
     pub sent: Vec<Sent>,
+    /// The frames offered to the module's MAC: the router's and injected ones.
+    pub received: Vec<Sent>,
+    /// What the LAN reported, in order.
+    pub events: Vec<Event>,
 }
 
 impl Station {
@@ -158,6 +168,8 @@ impl Station {
             console: String::new(),
             resets: Vec::new(),
             sent: Vec::new(),
+            received: Vec::new(),
+            events: Vec::new(),
         };
         station.run_until("services and lease", Self::BOOT_LIMIT, |station| {
             station.console.contains(READY) && station.lan.leased_address().is_some()
@@ -196,10 +208,11 @@ impl Station {
         let mut tap = Tap {
             board: self.machine.board_mut(),
             sent: &mut self.sent,
+            received: &mut self.received,
             now,
         };
         self.lan.poll(now, &mut tap);
-        self.lan.take_events();
+        self.events.extend(self.lan.take_events());
         self.drain_console();
     }
 
@@ -227,6 +240,10 @@ impl Station {
 
     /// Offers `frame` to the module's MAC.
     pub fn inject(&mut self, frame: &[u8]) -> Delivery {
+        self.received.push(Sent {
+            at: self.now(),
+            frame: frame.to_vec(),
+        });
         self.machine.board_mut().receive_frame(frame)
     }
 
