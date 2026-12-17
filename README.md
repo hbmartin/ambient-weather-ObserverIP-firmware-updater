@@ -42,7 +42,7 @@ Power-on recovery is available through the vendor’s IP Tools. With the module 
 
 ## Development
 
-The automated tests use only localhost and a loopback test peer, never a real module. Run the same checks as Linux and macOS CI.
+The automated tests use only localhost, private network namespaces and a loopback test peer, never a real module. Run the same checks as Linux and macOS CI.
 
 ```sh
 cargo fmt --all -- --check
@@ -50,10 +50,17 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-`tests/cli.rs` runs the `observerip` binary against the test peer on the CLI's fixed UDP ports, so its tests take turns. The tests that serve an image bind UDP 69 and are ignored by default. On Linux, run them without root in network namespaces, as the `network` CI job does. The script needs unprivileged user namespaces and the `veth` module.
+`tests/cli.rs` runs the `observerip` binary against the test peer on the CLI's fixed UDP ports, so its tests take turns. A test that makes the CLI send packets runs only where the CLI cannot reach a real network:
+
+- On macOS the CLI runs under `sandbox-exec` with `scripts/localhost-only.sb`, which lets it send only to loopback. A check first confirms that the sandbox refuses a send to `192.0.2.255`.
+- On Linux these tests are ignored unless they run in network namespaces, as the `network` CI job does. The script needs unprivileged user namespaces and the `veth` module.
+
+The tests that serve an image bind UDP 69 and are ignored by default. On macOS they need root. On Linux, run them without root in the namespaces. The namespaces have no internet route, so fetch and build first:
 
 ```sh
-scripts/netns-run.sh cargo test -p ambient-weather-observerip-firmware-updater \
+cargo fetch --locked
+cargo test -p ambient-weather-observerip-firmware-updater --test cli --no-run
+scripts/netns-run.sh cargo test --offline -p ambient-weather-observerip-firmware-updater \
     --test cli -- --include-ignored --skip tftp_clients
 ```
 

@@ -52,7 +52,7 @@ The point at which the updater accepts an acknowledgment of the final block of t
 
 **Loopback test peer**
 
-A stand-in for an **ObserverIP module** on the test machine that answers the updater with scripted packets in automated tests. Unlike the **Simulator**, it runs no **Firmware image**.
+A stand-in for an **ObserverIP module** on the test machine that answers the updater with scripted packets in automated tests, by unicast or, inside an isolated network namespace, by broadcast as the module does. Unlike the **Simulator**, it runs no **Firmware image**.
 _Avoid_: Simulator, fake module
 
 **Impairment proxy**

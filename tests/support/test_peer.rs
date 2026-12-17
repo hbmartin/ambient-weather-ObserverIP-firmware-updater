@@ -1,6 +1,10 @@
 //! A **Loopback test peer** that the real `observerip` binary talks to over UDP:
 //! it answers Searches for scripted modules, takes the Upgrade request, then
 //! fetches the image over TFTP the way the script says.
+//!
+//! Once told to stop, the peer still takes what already reached its sockets,
+//! so that a test sees an Upgrade request sent just before the CLI exited.
+//! Dropping the peer waits for its threads, which closes its sockets.
 
 use std::fs;
 use std::io;
@@ -44,6 +48,18 @@ impl Module {
         reply[0x22..0x26].copy_from_slice(&self.address.octets());
         reply
     }
+}
+
+/// Where the peer sends its Search replies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchReplies {
+    /// To the Search's source.
+    Unicast,
+    /// To 255.255.255.255 at the Search's source port, as the 4.6.2 image
+    /// does, from `address`:0 (the peer's address on the veth link). Only for
+    /// an isolated network namespace: elsewhere it would reach the LAN.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    LimitedBroadcast { address: Ipv4Addr },
 }
 
 /// What the peer does with the image once it has the Upgrade request.
@@ -101,7 +117,8 @@ pub struct ClientRun {
 /// What the peer saw.
 #[derive(Debug, Default)]
 pub struct Report {
-    pub searches: usize,
+    /// Where each Search came from.
+    pub searches: Vec<SocketAddr>,
     /// The Upgrade request and its source.
     pub upgrade: Option<(Vec<u8>, SocketAddr)>,
     pub sessions: Vec<Session>,
@@ -114,7 +131,7 @@ pub struct Report {
 
 pub struct TestPeer {
     stop: Arc<AtomicBool>,
-    search: Option<JoinHandle<usize>>,
+    search: Option<JoinHandle<io::Result<Vec<SocketAddr>>>>,
     upgrade: Option<JoinHandle<io::Result<Report>>>,
 }
 
@@ -129,12 +146,41 @@ impl TestPeer {
         modules: Vec<Module>,
         script: Script,
     ) -> io::Result<Self> {
+        Self::start_with_replies(
+            search_bind,
+            address,
+            host,
+            modules,
+            script,
+            SearchReplies::Unicast,
+        )
+    }
+
+    /// [`TestPeer::start`], sending Search replies as `replies` says.
+    pub fn start_with_replies(
+        search_bind: Ipv4Addr,
+        address: Ipv4Addr,
+        host: Ipv4Addr,
+        modules: Vec<Module>,
+        script: Script,
+        replies: SearchReplies,
+    ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let search_socket = bind(search_bind, SEARCH_PORT)?;
+        let reply_socket = match replies {
+            SearchReplies::Unicast => None,
+            SearchReplies::LimitedBroadcast { address } => {
+                let socket = bind(address, 0)?;
+                socket.set_broadcast(true)?;
+                Some(socket)
+            }
+        };
         let upgrade_socket = bind(address, UPGRADE_PORT)?;
         let search = {
             let stop = Arc::clone(&stop);
-            thread::spawn(move || answer_searches(&search_socket, &modules, &stop))
+            thread::spawn(move || {
+                answer_searches(&search_socket, reply_socket.as_ref(), &modules, &stop)
+            })
         };
         let upgrade = {
             let stop = Arc::clone(&stop);
@@ -161,7 +207,7 @@ impl TestPeer {
             .take()
             .expect("running")
             .join()
-            .expect("search thread");
+            .expect("search thread")?;
         let mut report = self
             .upgrade
             .take()
@@ -174,8 +220,16 @@ impl TestPeer {
 }
 
 impl Drop for TestPeer {
+    /// Stops the threads and waits for them, so that the fixed ports are free
+    /// for the next test.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(search) = self.search.take() {
+            let _ = search.join();
+        }
+        if let Some(upgrade) = self.upgrade.take() {
+            let _ = upgrade.join();
+        }
     }
 }
 
@@ -186,29 +240,49 @@ fn bind(address: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
-/// The next datagram, or `None` once `stop` is set.
+/// The next datagram, or `None` once `stop` is set and nothing is left in the
+/// socket. Stop is read before each wait, so a datagram that arrived before
+/// it was set is still returned.
 fn receive(socket: &UdpSocket, stop: &AtomicBool) -> io::Result<Option<(Vec<u8>, SocketAddr)>> {
-    while !stop.load(Ordering::Relaxed) {
+    loop {
+        let stopping = stop.load(Ordering::Relaxed);
         if let Some(datagram) = receive_once(socket)? {
             return Ok(Some(datagram));
         }
+        if stopping {
+            return Ok(None);
+        }
     }
-    Ok(None)
 }
 
-fn answer_searches(socket: &UdpSocket, modules: &[Module], stop: &AtomicBool) -> usize {
-    let mut searches = 0;
-    while let Ok(Some((request, from))) = receive(socket, stop) {
+/// An error that ends a step because the test stopped the peer.
+fn stopped() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "the test stopped the peer")
+}
+
+fn answer_searches(
+    socket: &UdpSocket,
+    broadcast_from: Option<&UdpSocket>,
+    modules: &[Module],
+    stop: &AtomicBool,
+) -> io::Result<Vec<SocketAddr>> {
+    let mut searches = Vec::new();
+    while let Some((request, from)) = receive(socket, stop)? {
         if request != SEARCH_REQUEST {
             continue;
         }
-        searches += 1;
+        searches.push(from);
         for module in modules {
             // A reply the CLI has stopped listening for is not an error here.
-            let _ = socket.send_to(&module.search_reply(), from);
+            let _ = match broadcast_from {
+                None => socket.send_to(&module.search_reply(), from),
+                Some(sender) => {
+                    sender.send_to(&module.search_reply(), (Ipv4Addr::BROADCAST, from.port()))
+                }
+            };
         }
     }
-    searches
+    Ok(searches)
 }
 
 fn take_upgrade(
@@ -223,9 +297,13 @@ fn take_upgrade(
         return Ok(report);
     };
     report.upgrade = Some((request, from));
+    if stop.load(Ordering::Relaxed) {
+        // It arrived as the CLI exited: nobody is left to serve the image.
+        return Ok(report);
+    }
     let server = SocketAddr::from((host, TFTP_PORT));
     match script {
-        Script::Fetch => fetch_once(address, server, None, None, &mut report)?,
+        Script::Fetch => fetch_once(address, server, None, None, stop, &mut report)?,
         Script::Abort {
             block,
             code,
@@ -235,11 +313,12 @@ fn take_upgrade(
             server,
             None,
             Some((block, code, message)),
+            stop,
             &mut report,
         )?,
         Script::Stall { block } => {
-            fetch_once(address, server, Some(block), None, &mut report)?;
-            fetch_once(address, server, None, None, &mut report)?;
+            fetch_once(address, server, Some(block), None, stop, &mut report)?;
+            fetch_once(address, server, None, None, stop, &mut report)?;
         }
         Script::Impaired {
             impairment,
@@ -248,6 +327,9 @@ fn take_upgrade(
             sessions,
         } => {
             for session in 0..sessions {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(stopped());
+                }
                 let proxy = Proxy::start(address, server, impairment, seed + session as u64)?;
                 let client = bind(address, 0)?;
                 let fetched =
@@ -271,7 +353,7 @@ fn take_upgrade(
             command,
             output,
             limit,
-        } => report.client = Some(run_client(&command, server, &output, limit)?),
+        } => report.client = Some(run_client(&command, server, &output, limit, stop)?),
     }
     Ok(report)
 }
@@ -281,10 +363,11 @@ fn fetch_once(
     server: SocketAddr,
     stall: Option<u16>,
     abort: Option<(u16, u16, &str)>,
+    stop: &AtomicBool,
     report: &mut Report,
 ) -> io::Result<()> {
     let client = bind(address, 0)?;
-    let (bytes, complete) = fetch(&client, server, stall, abort, report)?;
+    let (bytes, complete) = fetch(&client, server, stall, abort, stop, report)?;
     report.sessions.push(Session {
         requester: client.local_addr()?,
         bytes,
@@ -298,6 +381,7 @@ fn run_client(
     server: SocketAddr,
     output: &PathBuf,
     limit: Duration,
+    stop: &AtomicBool,
 ) -> io::Result<ClientRun> {
     match fs::remove_file(output) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
@@ -314,7 +398,7 @@ fn run_client(
         .spawn()?;
     let deadline = Instant::now() + limit;
     let mut status = None;
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
         status = child.try_wait()?;
         if status.is_some() {
             break;
@@ -344,6 +428,7 @@ fn fetch(
     server: SocketAddr,
     stall: Option<u16>,
     abort: Option<(u16, u16, &str)>,
+    stop: &AtomicBool,
     report: &mut Report,
 ) -> io::Result<(Vec<u8>, bool)> {
     client.send_to(b"\0\x01peer-request.bin\0octet\0", server)?;
@@ -351,6 +436,9 @@ fn fetch(
     let mut next = 1_u16;
     let deadline = Instant::now() + STEP_LIMIT;
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(stopped());
+        }
         if Instant::now() > deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,

@@ -199,9 +199,15 @@ fn discovers_one_mac_and_transfers_a_full_image_after_an_immediate_rrq() {
     );
 }
 
-/// Sizes on each side of a block boundary, the size of Ambient Weather's 4.5.8
-/// image `ambient_v4.5.8.bin`, and the largest image one session can carry.
-const IMAGE_SIZES: [usize; 8] = [1, 511, 512, 513, 1024, 2048, 370_939, tftp::MAX_IMAGE_LEN];
+/// The largest image one session can carry, worked out here rather than
+/// taken from the CLI: block numbers are 16 bits and start at 1, so block
+/// 65,535 is the last, and it must be short, at most 511 bytes.
+const LARGEST_IMAGE: usize = 65_535 * 512 - 1;
+
+/// Sizes on each side of a block boundary, a generated image matching the size
+/// of Ambient Weather's 4.5.8 image `ambient_v4.5.8.bin`, and the largest
+/// image one session can carry.
+const IMAGE_SIZES: [usize; 8] = [1, 511, 512, 513, 1024, 2048, 370_939, LARGEST_IMAGE];
 
 #[test]
 fn serves_every_byte_of_images_at_block_boundaries_and_the_size_limit() {
@@ -241,8 +247,28 @@ fn serves_every_byte_of_images_at_block_boundaries_and_the_size_limit() {
         assert!(received == image.bytes(), "{len} bytes arrived changed");
         assert_eq!(usize::from(last_block), len / 512 + 1, "{len} bytes");
         assert_eq!(last_len, len % 512, "{len} bytes: the last block's length");
+        if len == LARGEST_IMAGE {
+            assert_eq!((last_block, last_len), (u16::MAX, 511));
+        }
     }
-    assert!(FirmwareImage::new("too-large.bin".into(), vec![0; tftp::MAX_IMAGE_LEN + 1]).is_err());
+}
+
+#[test]
+fn loads_the_largest_image_and_refuses_one_byte_more() {
+    assert_eq!(tftp::MAX_IMAGE_LEN, LARGEST_IMAGE);
+    let directory = std::env::temp_dir().join(format!("observerip-sizes-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("largest.bin");
+    std::fs::write(&path, vec![0x5A; LARGEST_IMAGE]).unwrap();
+    let loaded = FirmwareImage::load(&path).expect("the largest image loads");
+    assert_eq!(loaded.bytes().len(), LARGEST_IMAGE);
+    std::fs::write(&path, vec![0x5A; LARGEST_IMAGE + 1]).unwrap();
+    let refused = FirmwareImage::load(&path);
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert_eq!(
+        refused.expect_err("one byte more").kind(),
+        io::ErrorKind::InvalidInput
+    );
 }
 
 /// The resend interval for [`reports_completion_only_after_every_byte_through_an_impaired_link`],
