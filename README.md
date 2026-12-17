@@ -32,7 +32,7 @@ Connect the computer and module by Ethernet to the same local network. Download 
 
 4. The CLI reports the TFTP requester and the sender of the final acknowledgment. Confirm the requester is the module you selected before pressing the reset button on its back. After it restarts, run `observerip discover` again and open the discovered address in a browser. Check the displayed version to verify which firmware is running. [Ambient Weather update procedure](https://ambientweather.com/faqs/question/view/id/1722/)
 
-Use `--broadcast` with either command if the default `255.255.255.255` discovery goes out the wrong interface. For example, use `--broadcast 192.0.2.255` on the `192.0.2.0/24` network. The firmware basename must use printable ASCII and fit in 127 bytes.
+Use `--broadcast` with either command if the default `255.255.255.255` discovery goes out the wrong interface. For example, use `--broadcast 192.0.2.255` on the `192.0.2.0/24` network. The firmware basename must use printable ASCII and fit in 127 bytes. That is the CLI's own rule, so that the name ends with a NUL in the Upgrade request's 128-byte field. The 4.6.2 image saves only the first 63 bytes, but the CLI serves the image whatever name the module requests.
 
 Discovery uses UDP 25120 and 25122. An update also uses UDP 25125 and 25124 for the request, UDP 69 for the TFTP listener, and an OS-assigned UDP port for the transfer. Close any other TFTP listener on the chosen host address. If the OS denies binding UDP 69, rerun the update with `sudo "$(command -v observerip)" update ...` and the same arguments. On macOS this is the usual case: an unprivileged process may bind UDP 69 only on the wildcard address, and the CLI binds the `--host-ip` address, as both vendor apps do.
 
