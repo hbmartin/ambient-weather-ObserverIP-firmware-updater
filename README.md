@@ -65,6 +65,6 @@ Set `OBSERVERIP_NETNS_NETEM` to netem parameters to impair the link between the 
 cargo +nightly fuzz run read_reply -- -max_total_time=300
 ```
 
-The tests for `src/tftp.rs` and `src/asix.rs` were checked with `cargo mutants --file src/tftp.rs --file src/asix.rs`. The binary tests share fixed ports, so use `-j 1`, or add `-j 4 -- --bin observerip` to run only the unit tests in parallel.
+The tests for `src/tftp.rs` and `src/asix.rs` were checked with `cargo mutants --file src/tftp.rs --file src/asix.rs`. The binary tests share fixed ports, so use `-j 1`, or add `-j 4 -- --bin observerip` to run only the unit tests in parallel. Those runs left out the ignored tests, which bind UDP 69. Two mutants in `src/tftp.rs` survive. Changing the DATA buffer's `+` to `*` only makes the buffer larger. Changing the resend deadline's `<` to `<=` sends one more DATA when a later ACK is handled at exactly the deadline, which no test can reach without a controllable clock.
 
 [Porting notes](PORTING.md) · [ObserverIP UDP protocol reference](docs/ObserverIP-UDP-Reference.md) · [Firmware simulator](docs/ObserverIP-Simulator.md) · [Glossary](GLOSSARY.md)
