@@ -8,6 +8,8 @@
 
 pub mod board;
 pub mod boot;
+pub mod checksum;
+pub mod config;
 pub mod cpu;
 pub mod disasm;
 pub mod flash;

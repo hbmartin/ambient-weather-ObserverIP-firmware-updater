@@ -10,6 +10,8 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use crate::checksum::ones_complement_sum;
+
 /// Program memory address of the first byte of the image (file offset 0).
 ///
 /// Established by the reset jump at file `0x1F` (`02 00 9A 52`, FLAT `LJMP 0x009A52`)
@@ -34,7 +36,7 @@ pub const ERASED: u8 = 0xFF;
 const MAGIC: &[u8; 4] = b"ASIX";
 const HEADER_LEN_OFFSET: usize = 0x08;
 const IMAGE_LEN_OFFSET: usize = 0x0C;
-const HEADER_WORD_OFFSET: usize = 0x10;
+const CHECKSUM_OFFSET: usize = 0x10;
 const MIN_LEN: usize = 0x24;
 
 /// A validated runtime image.
@@ -111,13 +113,22 @@ impl FirmwareImage {
         self.header_len
     }
 
-    /// The 16-bit word at header offset `0x10`, whose meaning is unverified.
+    /// The 16-bit checksum at header offset `0x10`: the complement of the
+    /// [`ones_complement_sum`] of the file with this word zeroed. In 4.6.2 it
+    /// is `0xF592`. No instruction in the image addresses it directly, and what
+    /// checks it, if anything, is not established.
     #[must_use]
-    pub fn header_word(&self) -> u16 {
-        u16::from_be_bytes([
-            self.bytes[HEADER_WORD_OFFSET],
-            self.bytes[HEADER_WORD_OFFSET + 1],
-        ])
+    pub fn checksum(&self) -> u16 {
+        u16::from_be_bytes([self.bytes[CHECKSUM_OFFSET], self.bytes[CHECKSUM_OFFSET + 1]])
+    }
+
+    /// Whether the file sums to `0xFFFF`, which a correct [`checksum`] makes
+    /// it do.
+    ///
+    /// [`checksum`]: Self::checksum
+    #[must_use]
+    pub fn checksum_is_valid(&self) -> bool {
+        ones_complement_sum(&self.bytes) == 0xFFFF
     }
 
     /// CRC-32 (IEEE) of the whole file, as used in Ambient Weather's file names.
@@ -261,6 +272,23 @@ mod tests {
         let total = u32::try_from(len).expect("test images are small");
         bytes[IMAGE_LEN_OFFSET..IMAGE_LEN_OFFSET + 4].copy_from_slice(&total.to_be_bytes());
         bytes
+    }
+
+    #[test]
+    fn the_header_checksum_covers_the_whole_file() {
+        let mut bytes = synthetic(0x101);
+        bytes[0x80] = 0x5A;
+        let checksum = !ones_complement_sum(&bytes);
+        bytes[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 2].copy_from_slice(&checksum.to_be_bytes());
+        let image = FirmwareImage::parse(bytes.clone()).expect("valid header");
+        assert_eq!(image.checksum(), checksum);
+        assert!(image.checksum_is_valid());
+        bytes[0x100] ^= 0x01;
+        assert!(
+            !FirmwareImage::parse(bytes)
+                .expect("valid header")
+                .checksum_is_valid()
+        );
     }
 
     #[test]

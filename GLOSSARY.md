@@ -21,6 +21,11 @@ An update requested for a discovered **ObserverIP module** identified by its MAC
 The datagram in which an **ObserverIP module** answers a discovery search with its name, MAC address, IPv4 address and settings.
 _Avoid_: Discovery response, announcement
 
+**Upgrade request**
+
+The datagram that asks one **ObserverIP module**, named by its MAC address, to restart and fetch a **Firmware image** from the computer it names. The module saves that computer's address and the file name in its **Configuration block** before it restarts.
+_Avoid_: Update request, trigger
+
 **Power-on recovery**
 
 The vendor’s procedure for offering a **Firmware image** to a module at startup when its normal update path is unavailable.
@@ -70,6 +75,11 @@ _Avoid_: Fake loader, stub loader
 
 The module's saved settings, such as its network, upload and account settings, which the **Firmware image** keeps in flash apart from itself.
 _Avoid_: Config sector, EEPROM settings
+
+**Restore**
+
+Returning the **Configuration block** to the defaults in the **Firmware image**, from the web interface or by a request over the network.
+_Avoid_: Factory reset, Reset
 
 **Flash state**
 
