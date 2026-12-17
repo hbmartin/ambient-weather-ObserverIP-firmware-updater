@@ -29,12 +29,12 @@ The **Loopback test peer** checks the Search and Upgrade bytes, MAC selection, a
 
 Each client fetched a 1,636-byte image, which ends with a short block, and a 1,024-byte image, which ends with an empty block. The CLI sends no OACK, so a client that asks for options gets 512-byte blocks.
 
-| Client | Where | Options asked | Result |
+| Client | Where | Options in its read request, which the tests check | Result |
 | --- | --- | --- | --- |
-| curl | Linux CI | defaults; none (`--tftp-no-options`); `--tftp-blksize 1024` | Every byte, then "Transfer complete" |
+| curl | Linux CI | By default `tsize 0`, `blksize 512`, `timeout 6`; none with `--tftp-no-options`; `tsize 0`, `blksize 1024`, `timeout 6` with `--tftp-blksize 1024` | Every byte, then "Transfer complete" |
 | tftp-hpa | Linux CI | none | Every byte, then "Transfer complete" |
-| atftp | Linux CI | none; `blksize 1024`; `tsize` | Every byte, then "Transfer complete" |
-| BusyBox `tftp` | Linux CI | none; `-b 1024` | Every byte, then "Transfer complete" |
+| atftp | Linux CI | none by default; `blksize 1024` or `tsize 0` when asked | Every byte, then "Transfer complete" |
+| BusyBox `tftp` | Linux CI | `tsize 0` by default; `blksize 1024`, `tsize 0` with `-b 1024` | Every byte, then "Transfer complete" |
 | U-Boot `tftpboot` (Ubuntu's `qemu_arm64` build in QEMU) | `scripts/tftp-interop-manual.sh`, once | its defaults | Every byte, then "Transfer complete" |
 | lwIP `tftp_get` | Source read, not run | none | See below |
 

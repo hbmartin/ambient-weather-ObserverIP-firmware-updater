@@ -806,15 +806,17 @@ const CLIENTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The TFTP options (RFC 2347) a client's first read request must carry,
-/// for the clients whose requests CI has recorded. Others are only printed.
-fn expected_options(client: &str) -> Option<&'static [(&'static str, Option<&'static str>)]> {
+/// The TFTP options (RFC 2347), in order, that a client's first read request
+/// must carry, as the Ubuntu packages in the `network` job send them. The
+/// requests of other clients are only printed.
+fn expected_options(client: &str) -> Option<&'static [(&'static str, &'static str)]> {
     match client {
-        "curl-no-options" => Some(&[]),
-        "curl-blksize-1024" | "atftp-blksize-1024" | "busybox-blksize-1024" => {
-            Some(&[("blksize", Some("1024"))])
-        }
-        "atftp-tsize" => Some(&[("tsize", None)]),
+        "curl-no-options" | "tftp-hpa" | "atftp" => Some(&[]),
+        "curl" => Some(&[("tsize", "0"), ("blksize", "512"), ("timeout", "6")]),
+        "curl-blksize-1024" => Some(&[("tsize", "0"), ("blksize", "1024"), ("timeout", "6")]),
+        "atftp-blksize-1024" => Some(&[("blksize", "1024")]),
+        "atftp-tsize" | "busybox" => Some(&[("tsize", "0")]),
+        "busybox-blksize-1024" => Some(&[("blksize", "1024"), ("tsize", "0")]),
         _ => None,
     }
 }
@@ -945,11 +947,10 @@ fn tftp_clients_fetch_every_byte() {
             if let Some(expected) = expected_options(name) {
                 let options = options.clone().unwrap_or_default();
                 let matches = options.len() == expected.len()
-                    && expected.iter().all(|(option, value)| {
-                        options.iter().any(|(name, sent)| {
-                            name == option && value.is_none_or(|value| sent == value)
-                        })
-                    });
+                    && options
+                        .iter()
+                        .zip(expected)
+                        .all(|((name, sent), (option, value))| name == option && sent == value);
                 if !matches {
                     failures.push(format!(
                         "{name}, {len} bytes: requested options {options:?}, expected {expected:?}"
