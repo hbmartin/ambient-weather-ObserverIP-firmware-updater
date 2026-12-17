@@ -218,6 +218,18 @@ mod tests {
         assert!(Module::from_search_reply(&packet).is_none());
     }
 
+    /// The 4.6.2 image's Search reply, captured in observerip-sim with MAC
+    /// 00:0E:C6:00:00:01 in MACAR and the lease 192.168.0.100.
+    const SEARCH_REPLY_4_6_2: &[u8] = include_bytes!("../tests/fixtures/search-reply-4.6.2.bin");
+
+    #[test]
+    fn reads_the_search_reply_of_the_4_6_2_image() {
+        let module = Module::from_search_reply(SEARCH_REPLY_4_6_2).expect("a module");
+        assert_eq!(module.mac.to_string(), "00:0E:C6:00:00:01");
+        assert_eq!(module.address, Ipv4Addr::new(192, 168, 0, 100));
+        assert_eq!(module.display_name(), "", "the image leaves the name empty");
+    }
+
     #[test]
     fn refuses_missing_or_ambiguous_update_targets() {
         let mac = MacAddress([0, 14, 198, 16, 32, 48]);

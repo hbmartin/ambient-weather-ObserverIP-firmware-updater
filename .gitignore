@@ -17,6 +17,8 @@ target
 rustc-ice-*.txt
 
 *.bin
+# Captured packets, not firmware.
+!/tests/fixtures/*.bin
 *.app
 *.exe
 

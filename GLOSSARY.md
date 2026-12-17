@@ -16,6 +16,11 @@ The file supplied for installation on an **ObserverIP module**.
 
 An update requested for a discovered **ObserverIP module** identified by its MAC address.
 
+**Search reply**
+
+The datagram in which an **ObserverIP module** answers a discovery search with its name, MAC address, IPv4 address and settings.
+_Avoid_: Discovery response, announcement
+
 **Power-on recovery**
 
 The vendor’s procedure for offering a **Firmware image** to a module at startup when its normal update path is unavailable.
@@ -123,7 +128,7 @@ _Avoid_: Virtual network, bridge, tap
 
 **Virtual router**
 
-The member of the **Virtual LAN** that gives the simulated module its **Lease** and relays **Port forward** connections to it.
+The member of the **Virtual LAN** that gives the simulated module its **Lease** and relays **Port forward** connections and **UDP forward** datagrams to it.
 _Avoid_: Gateway, host stack
 
 **Lease**
@@ -133,5 +138,10 @@ _Avoid_: Static address
 
 **Port forward**
 
-A host address whose connections the **Virtual router** relays to one port on the simulated module while the module holds its **Lease**.
+A host address whose TCP connections the **Virtual router** relays to one port on the simulated module while the module holds its **Lease**.
 _Avoid_: Tunnel, proxy
+
+**UDP forward**
+
+A host address whose datagrams the **Virtual router** relays to one UDP port on the simulated module, at its **Lease** or as a broadcast, with the module's answers returned to each sender.
+_Avoid_: UDP proxy, NAT

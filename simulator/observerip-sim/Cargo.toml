@@ -25,6 +25,7 @@ smoltcp = { version = "0.14.0", default-features = false, features = [
     "proto-ipv4",
     "proto-dhcpv4",
     "socket-tcp",
+    "socket-udp",
 ] }
 socket2 = "0.6"
 
