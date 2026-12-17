@@ -54,8 +54,11 @@ const LOCAL_PORTS: RangeInclusive<u16> = 49_152..=65_535;
 /// Connections each forwarded port accepts per poll, so that a busy listener
 /// still leaves the poll time for the connections already open.
 const ACCEPT_BUDGET: usize = 8;
-/// How long a connection may go without acknowledgment before it is aborted.
-const CONNECTION_TIMEOUT: NetDuration = NetDuration::from_secs(30);
+/// How long, on the station's clock, a forwarded connection may go without
+/// the module's acknowledgment before the router aborts it. A connection that
+/// ends sooner with [`Event::Reset`] for "the module reset it or stopped
+/// answering" was reset by the module.
+pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a closed router socket may wait to send its reset before the router
 /// frees it anyway. smoltcp sends the reset only once it knows the module's
 /// hardware address, which it forgets 60 s after the module last sent it a
@@ -644,7 +647,7 @@ impl VirtualLan {
             tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER]),
             tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER]),
         );
-        socket.set_timeout(Some(CONNECTION_TIMEOUT));
+        socket.set_timeout(Some(NetDuration::from(CONNECTION_TIMEOUT)));
         let remote = (IpAddress::Ipv4(address), module_port);
         if socket
             .connect(self.interface.context(), remote, local_port)

@@ -8,6 +8,7 @@
 //! so a request shorter than a field it reads takes the rest from whatever
 //! follows it there. The checks read that memory rather than assume it is clear.
 
+use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::ops::Range;
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 use observerip_sim::board::Reset;
 use observerip_sim::boot::CONFIG_SECTOR;
 use observerip_sim::config::{self, BLOCK_LEN, RAM_COPY};
-use observerip_sim::net::DEFAULT_LEASE;
+use observerip_sim::net::{CONNECTION_TIMEOUT, DEFAULT_LEASE, Event};
 use observerip_sim::periph::mac::Delivery;
 use smoltcp::wire::{
     EthernetAddress, EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, TcpPacket,
@@ -26,7 +27,7 @@ use smoltcp::wire::{
 
 #[path = "support/station.rs"]
 mod station;
-use station::{Datagram, MODULE_MAC, READY, Station};
+use station::{Datagram, MODULE_MAC, READY, Sent, Station};
 #[path = "support/stock.rs"]
 mod stock;
 
@@ -488,6 +489,9 @@ fn the_image_ignores_every_other_request_type() {
             &[0x00, SET, UPGRADE_TYPE, RESET, REBOOT],
         ),
     ];
+    // UART output arrives in pieces, so a line can straddle two requests'
+    // windows: search the whole sweep and its tail from one offset too.
+    let sweep_console = station.console.len();
     for (port, base, handled) in sweeps {
         for message_type in (0..=u8::MAX).filter(|id| !handled.contains(id)) {
             let request = with_type(base, message_type);
@@ -504,14 +508,16 @@ fn the_image_ignores_every_other_request_type() {
     station.machine.board_mut().take_flash_modified();
     let resets = station.resets.len();
     let since = station.now();
-    let console_mark = station.console.len();
     station.run_for(ANSWER_LIMIT);
     assert_eq!(station.resets.len(), resets);
     assert!(!station.machine.board_mut().take_flash_modified());
     let (replies, management) = sent_since(&station, since);
     assert!(replies.is_empty(), "{replies:?}");
     assert!(management.is_empty(), "{management:?}");
-    assert!(!station.console[console_mark..].contains("gudpbc_Handle"));
+    assert!(
+        !station.console[sweep_console..].contains("gudpbc_Handle"),
+        "the sweep or its tail"
+    );
 }
 
 #[test]
@@ -554,10 +560,12 @@ const NEW_FILE_NAME: &[u8] = b"set-test.bin";
 /// ([`FLAGS`]): the parser copies it to xDATA `0x3047` (`0x0383FE`), and the
 /// reply builder at `0x031606` puts it back at byte 9 (`0x03163E`).
 const SAVED_FLAGS: usize = 0x88;
-/// Byte 9 for a Set or Reset request with every flag bit set but bit 0, and
-/// with all of them set: only bit 0 decides the reboot.
-const BIT_0_CLEAR: u8 = 0xFE;
-const BIT_0_SET: u8 = 0xFF;
+/// Byte 9 for a Set or Reset request with bit 0 clear: with none of the other
+/// bits, and with all of them. Only bit 0 decides the reboot, so the other bits
+/// may neither cause one nor be needed for one.
+const BIT_0_CLEAR: [u8; 2] = [0x00, 0xFE];
+/// With bit 0 set: alone, and with every other bit.
+const BIT_0_SET: [u8; 2] = [0x01, 0xFF];
 
 /// The module's own settings as a Set request, with the TFTP server and file
 /// name changed and byte 9 set to `flags`.
@@ -573,46 +581,63 @@ fn set_request(flags: u8) -> Vec<u8> {
 /// Checks that a Set reply, and the block in RAM and in flash, carry the new
 /// TFTP server and file name, and the whole of byte 9 as sent, `flags`.
 fn assert_settings_set(station: &Station, outcome: &Outcome, flags: u8) {
+    let case = format!("byte 9 {flags:#04x}");
     let reply = assert_answer(station, outcome, REQUEST_PORT);
-    assert_eq!(reply.len(), LONGEST_REQUEST);
-    assert_eq!(reply[MESSAGE_TYPE], SET + 1);
-    assert_eq!(reply[FLAGS], flags, "the reply's byte 9");
-    assert_eq!(reply[MAC], MODULE_MAC);
+    assert_eq!(reply.len(), LONGEST_REQUEST, "{case}");
+    assert_eq!(reply[MESSAGE_TYPE], SET + 1, "{case}");
+    assert_eq!(reply[FLAGS], flags, "{case}: the reply's byte 9");
+    assert_eq!(reply[MAC], MODULE_MAC, "{case}");
     assert_eq!(
         reply[SET_TFTP_SERVER], NEW_TFTP_SERVER,
-        "the reply's server"
+        "{case}: the reply's server"
     );
     let terminated = [NEW_FILE_NAME, b"\0"].concat();
     assert_eq!(
         reply[SET_FILE_NAME][..terminated.len()],
         terminated,
-        "the reply's file name"
+        "{case}: the reply's file name"
     );
-    assert!(outcome.flash_written);
+    assert!(outcome.flash_written, "{case}");
     let block = saved_block(station);
-    assert!(config::block_is_valid(block));
+    assert!(config::block_is_valid(block), "{case}");
     for (copy, block) in [("flash", block), ("RAM", &outcome.ram_after[..])] {
-        assert_eq!(block[config::TFTP_SERVER], NEW_TFTP_SERVER, "{copy}");
-        assert_eq!(config::file_name(block), Some(NEW_FILE_NAME), "{copy}");
-        assert_eq!(block[SAVED_FLAGS], flags, "{copy}: byte 9, whole");
+        assert_eq!(
+            block[config::TFTP_SERVER],
+            NEW_TFTP_SERVER,
+            "{case}: {copy}"
+        );
+        assert_eq!(
+            config::file_name(block),
+            Some(NEW_FILE_NAME),
+            "{case}: {copy}"
+        );
+        assert_eq!(block[SAVED_FLAGS], flags, "{case}: {copy}: byte 9, whole");
     }
 }
 
 #[test]
 #[ignore = "requires OBSERVERIP_FIRMWARE"]
 fn a_set_request_saves_its_settings_without_rebooting_when_bit_0_is_clear() {
-    let (station, outcome) = boot_and_send(&set_request(BIT_0_CLEAR), false);
-    assert_settings_set(&station, &outcome, BIT_0_CLEAR);
-    assert_eq!(outcome.reset, None, "flag bit 0 is clear");
+    for flags in BIT_0_CLEAR {
+        let (station, outcome) = boot_and_send(&set_request(flags), false);
+        assert_settings_set(&station, &outcome, flags);
+        assert_eq!(outcome.reset, None, "byte 9 {flags:#04x}: bit 0 is clear");
+    }
 }
 
 #[test]
 #[ignore = "requires OBSERVERIP_FIRMWARE"]
 fn a_set_request_saves_its_settings_and_reboots_when_bit_0_is_set() {
-    let (station, outcome) = boot_and_send(&set_request(BIT_0_SET), false);
-    assert_settings_set(&station, &outcome, BIT_0_SET);
-    assert_eq!(outcome.reset, Some(Reset::Reboot), "flag bit 0 is set");
-    assert_ne!(outcome.marker, b"asix");
+    for flags in BIT_0_SET {
+        let (station, outcome) = boot_and_send(&set_request(flags), false);
+        assert_settings_set(&station, &outcome, flags);
+        assert_eq!(
+            outcome.reset,
+            Some(Reset::Reboot),
+            "byte 9 {flags:#04x}: bit 0 is set"
+        );
+        assert_ne!(outcome.marker, b"asix", "byte 9 {flags:#04x}");
+    }
 }
 
 /// Boots a module, changes its saved TFTP server and file name with an
@@ -633,69 +658,92 @@ fn upgrade_then_reset(flags: u8) -> (Station, Outcome) {
 }
 
 /// Checks that a Reset answered and restored the defaults to flash.
-fn assert_defaults_restored(station: &Station, outcome: &Outcome) {
+fn assert_defaults_restored(station: &Station, outcome: &Outcome, flags: u8) {
+    let case = format!("byte 9 {flags:#04x}");
     let reply = assert_answer(station, outcome, REQUEST_PORT);
-    assert_eq!(reply.len(), LONGEST_REQUEST);
-    assert_eq!(reply[MESSAGE_TYPE], RESET + 1);
-    assert!(outcome.flash_written);
+    assert_eq!(reply.len(), LONGEST_REQUEST, "{case}");
+    assert_eq!(reply[MESSAGE_TYPE], RESET + 1, "{case}");
+    assert!(outcome.flash_written, "{case}");
     let block = saved_block(station);
-    assert!(config::block_is_valid(block));
-    assert_eq!(block[config::TFTP_SERVER], [192, 168, 0, 2]);
-    assert_eq!(saved_file_name(block), b"wh2602USA_v4.6.bin");
+    assert!(config::block_is_valid(block), "{case}");
+    assert_eq!(block[config::TFTP_SERVER], [192, 168, 0, 2], "{case}");
+    assert_eq!(saved_file_name(block), b"wh2602USA_v4.6.bin", "{case}");
 }
 
 #[test]
 #[ignore = "requires OBSERVERIP_FIRMWARE"]
 fn a_reset_request_restores_the_defaults_without_rebooting_when_bit_0_is_clear() {
-    let (station, outcome) = upgrade_then_reset(BIT_0_CLEAR);
-    assert_defaults_restored(&station, &outcome);
-    assert_eq!(outcome.reset, None, "flag bit 0 is clear");
+    for flags in BIT_0_CLEAR {
+        let (station, outcome) = upgrade_then_reset(flags);
+        assert_defaults_restored(&station, &outcome, flags);
+        assert_eq!(outcome.reset, None, "byte 9 {flags:#04x}: bit 0 is clear");
+    }
 }
 
 #[test]
 #[ignore = "requires OBSERVERIP_FIRMWARE"]
 fn a_reset_request_restores_the_defaults_and_reboots_when_asked() {
-    let (station, outcome) = upgrade_then_reset(BIT_0_SET);
-    assert_defaults_restored(&station, &outcome);
-    assert_eq!(outcome.reset, Some(Reset::Reboot), "flag bit 0 is set");
-    assert_ne!(outcome.marker, b"asix");
+    for flags in BIT_0_SET {
+        let (station, outcome) = upgrade_then_reset(flags);
+        assert_defaults_restored(&station, &outcome, flags);
+        assert_eq!(
+            outcome.reset,
+            Some(Reset::Reboot),
+            "byte 9 {flags:#04x}: bit 0 is set"
+        );
+        assert_ne!(outcome.marker, b"asix", "byte 9 {flags:#04x}");
+    }
 }
 
-/// A TCP segment the module sent from its web server's port.
-#[derive(Debug)]
-struct WebSegment {
-    destination_port: u16,
+/// A TCP segment on the module's wire.
+#[derive(Debug, Clone)]
+struct Segment {
+    at: Duration,
+    source: SocketAddrV4,
+    destination: SocketAddrV4,
     syn: bool,
     ack: bool,
     rst: bool,
+    payload: Vec<u8>,
 }
 
-/// The TCP segments from port 80 in the frames the module sent since `mark`
-/// in [`Station::sent`], from its own MAC address.
-fn web_segments(station: &Station, mark: usize) -> Vec<WebSegment> {
-    station.sent[mark..]
+/// The IPv4 TCP segments in `frames`.
+fn segments(frames: &[Sent]) -> Vec<Segment> {
+    frames
         .iter()
         .filter_map(|sent| {
             let ethernet = EthernetFrame::new_checked(&sent.frame[..]).ok()?;
-            (ethernet.src_addr() == EthernetAddress(MODULE_MAC)
-                && ethernet.ethertype() == EthernetProtocol::Ipv4)
-                .then_some(())?;
+            (ethernet.ethertype() == EthernetProtocol::Ipv4).then_some(())?;
             let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
             (ip.next_header() == IpProtocol::Tcp).then_some(())?;
             let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
-            (tcp.src_port() == 80).then_some(WebSegment {
-                destination_port: tcp.dst_port(),
+            Some(Segment {
+                at: sent.at,
+                source: SocketAddrV4::new(ip.src_addr(), tcp.src_port()),
+                destination: SocketAddrV4::new(ip.dst_addr(), tcp.dst_port()),
                 syn: tcp.syn(),
                 ack: tcp.ack(),
                 rst: tcp.rst(),
+                payload: tcp.payload().to_vec(),
             })
         })
         .collect()
 }
 
-/// Posts `body` to `path` with HTTP/1.0 and reads to the close.
-fn post(address: SocketAddr, path: &str, body: &str) -> std::io::Result<Vec<u8>> {
+/// How a POST went: it connected and sent its request, and then reading the
+/// response gave this.
+#[derive(Debug)]
+struct Posted {
+    /// The client's own address, by which the router reports the connection.
+    local: SocketAddr,
+    response: std::io::Result<Vec<u8>>,
+}
+
+/// Posts `body` to `path` with HTTP/1.0 and reads to the close. Fails only if
+/// connecting or sending fails; how the read ended is in the result.
+fn post(address: SocketAddr, path: &str, body: &str) -> std::io::Result<Posted> {
     let mut stream = TcpStream::connect(address)?;
+    let local = stream.local_addr()?;
     stream.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
     let request = format!(
         "POST {path} HTTP/1.0\r\nContent-Type: application/x-www-form-urlencoded\r\n\
@@ -704,8 +752,83 @@ fn post(address: SocketAddr, path: &str, body: &str) -> std::io::Result<Vec<u8>>
     );
     stream.write_all(request.as_bytes())?;
     let mut response = Vec::new();
-    stream.read_to_end(&mut response)?;
-    Ok(response)
+    let response = stream.read_to_end(&mut response).map(|_| response);
+    Ok(Posted { local, response })
+}
+
+/// Where the station's records stood before one POST.
+#[derive(Clone, Copy)]
+struct Marks {
+    sent: usize,
+    received: usize,
+    events: usize,
+}
+
+impl Marks {
+    fn of(station: &Station) -> Self {
+        Self {
+            sent: station.sent.len(),
+            received: station.received.len(),
+            events: station.events.len(),
+        }
+    }
+}
+
+/// Checks that the module itself reset the connection that carried the POST
+/// to `page` from the host client at `client`, and that the router passed that
+/// reset on rather than timing the connection out. The two directions of the
+/// wire are matched by both addresses and ports.
+fn assert_module_reset(station: &Station, marks: Marks, client: SocketAddr, page: &str) {
+    let web = SocketAddrV4::new(station.address(), 80);
+    let request = format!("POST {page} ");
+    let posts: Vec<Segment> = segments(&station.received[marks.received..])
+        .into_iter()
+        .filter(|segment| {
+            segment.destination == web && segment.payload.starts_with(request.as_bytes())
+        })
+        .collect();
+    let routers: Vec<SocketAddrV4> = posts.iter().map(|post| post.source).collect();
+    let (Some(post), true) = (
+        posts.first(),
+        routers.iter().all(|router| *router == routers[0]),
+    ) else {
+        panic!("one connection carried the POST to {page}: {posts:?}");
+    };
+    let router = post.source;
+    let from_module = segments(&station.sent[marks.sent..]);
+    // A SYN-ACK sent again is the same connection.
+    let accepted: BTreeSet<SocketAddrV4> = from_module
+        .iter()
+        .filter(|segment| segment.source == web && segment.syn && segment.ack)
+        .map(|segment| segment.destination)
+        .collect();
+    assert_eq!(
+        accepted,
+        BTreeSet::from([router]),
+        "the module accepted only the POST's connection: {from_module:?}"
+    );
+    assert!(
+        from_module.iter().any(|segment| segment.source == web
+            && segment.destination == router
+            && segment.rst
+            && segment.at >= post.at),
+        "the module reset the POST's connection after the POST: {from_module:?}"
+    );
+    let resets: Vec<&Event> = station.events[marks.events..]
+        .iter()
+        .filter(|event| matches!(event, Event::Reset { peer, .. } if *peer == client))
+        .collect();
+    let [Event::Reset { lasted, reason, .. }] = resets[..] else {
+        panic!(
+            "the router reported one reset of {client}: {:?}",
+            &station.events[marks.events..]
+        );
+    };
+    assert!(
+        reason.contains("module") && *lasted < CONNECTION_TIMEOUT,
+        "the router passed on the module's reset, not its own timeout: {:?}",
+        resets[0]
+    );
 }
 
 #[test]
@@ -735,7 +858,7 @@ fn the_web_server_takes_no_tftp_server_or_file_name() {
     station.lan.forward(listener, 80).expect("forward");
     let (before, saved_before) = (working_block(&station), saved_block(&station).to_vec());
     for page in FORM_PAGES {
-        let sent_mark = station.sent.len();
+        let marks = Marks::of(&station);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let _ = sender.send(post(
@@ -752,31 +875,23 @@ fn the_web_server_takes_no_tftp_server_or_file_name() {
             assert!(Instant::now() < deadline, "{page} {}", station.report());
             station.step();
         };
+        let posted =
+            response.unwrap_or_else(|error| panic!("{page}: connecting or sending: {error}"));
         // The settings pages answer 200 OK; the test checks only the status
         // line, not which page answered. The image resets a POST of these
-        // fields to the Live Data page instead. The router would also reset
-        // the host's connection if the module's side timed out, so the reset
-        // must be one the module sent, on that page's connection.
+        // fields to the Live Data page instead: the read fails with a reset
+        // that the module sent on the POST's connection and the router passed
+        // on before its own timeout could.
         if page == LIVE_DATA_PAGE {
-            let error = response.expect_err("the module resets the connection");
+            let error = posted
+                .response
+                .expect_err("the module resets the connection");
             assert_eq!(error.kind(), ErrorKind::ConnectionReset, "{page}: {error}");
-            let segments = web_segments(&station, sent_mark);
-            let accepted: Vec<u16> = segments
-                .iter()
-                .filter(|segment| segment.syn && segment.ack)
-                .map(|segment| segment.destination_port)
-                .collect();
-            let [connection] = accepted[..] else {
-                panic!("one connection to {page}: {segments:?}");
-            };
-            assert!(
-                segments
-                    .iter()
-                    .any(|segment| segment.rst && segment.destination_port == connection),
-                "the module reset the connection to {page} itself: {segments:?}"
-            );
+            assert_module_reset(&station, marks, posted.local, page);
         } else {
-            let response = response.unwrap_or_else(|error| panic!("{page}: {error}"));
+            let response = posted
+                .response
+                .unwrap_or_else(|error| panic!("{page}: {error}"));
             assert!(response.starts_with(b"HTTP/1.0 200 OK\r\n"), "{page}");
         }
         for (copy, block, before) in [
