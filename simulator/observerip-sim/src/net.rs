@@ -106,11 +106,10 @@ pub enum Event {
         /// The module port it was forwarded to.
         port: u16,
     },
-    /// A forwarded connection ended normally: both sides finished sending. The
-    /// router has passed each side's FIN on, but the module may not have
-    /// acknowledged the host's last bytes and FIN yet. If it never does, the
-    /// router's socket times out and resets the module, and no further event
-    /// follows.
+    /// Both sides finished sending. The router shut down the host stream's
+    /// write half and queued the FIN toward the module. The host's last bytes
+    /// and FIN may still be queued or awaiting acknowledgment. A later router
+    /// timeout can attempt a TCP reset without another event.
     Closed {
         /// The host program's address.
         peer: SocketAddr,
@@ -118,8 +117,8 @@ pub enum Event {
         /// connection until both sides had finished sending.
         lasted: Duration,
     },
-    /// A forwarded connection ended abnormally, and the router reset the other
-    /// side's connection too.
+    /// A forwarded connection ended abnormally. The router attempts a TCP
+    /// reset on the other connection.
     Reset {
         /// The host program's address.
         peer: SocketAddr,
@@ -265,7 +264,7 @@ struct Connection {
     downstream: Vec<u8>,
     /// The host stopped sending.
     host_finished: bool,
-    /// The router sent the module the host's FIN.
+    /// The router queued the host's FIN toward the module.
     module_told: bool,
     /// The module stopped sending: its FIN arrived.
     module_finished: bool,
@@ -413,6 +412,8 @@ impl VirtualLan {
         self.relay();
         self.interface
             .poll(timestamp, &mut self.wire, &mut self.sockets);
+        // A queued ARP reply can let a pending reset go out on its final poll.
+        self.reap_closed_sockets();
         self.deliver(station);
     }
 
@@ -525,15 +526,10 @@ impl VirtualLan {
         None
     }
 
-    /// Moves bytes between each host connection and its router socket, reports
-    /// connections that ended, and reclaims a router socket once smoltcp has
-    /// finished with it: after TIME-WAIT, and after sending a reset. A socket
-    /// whose reset cannot go out, because the module stopped answering ARP, is
-    /// reclaimed [`RESET_GRACE`] after it closed.
+    /// Moves bytes between each host connection and its router socket and
+    /// reports connections that ended.
     fn relay(&mut self) {
-        let mut index = 0;
-        while index < self.connections.len() {
-            let connection = &mut self.connections[index];
+        for connection in &mut self.connections {
             let socket = self.sockets.get_mut::<tcp::Socket>(connection.socket);
             if let Some(ending) = connection.relay(socket) {
                 let (peer, lasted) = (connection.peer, self.now.saturating_sub(connection.opened));
@@ -550,6 +546,16 @@ impl VirtualLan {
                     },
                 });
             }
+        }
+    }
+
+    /// Reclaims sockets that smoltcp has finished with, or whose pending TCP
+    /// reset still could not go out after [`RESET_GRACE`].
+    fn reap_closed_sockets(&mut self) {
+        let mut index = 0;
+        while index < self.connections.len() {
+            let connection = &mut self.connections[index];
+            let socket = self.sockets.get::<tcp::Socket>(connection.socket);
             let closed = connection.stream.is_none() && socket.state() == tcp::State::Closed;
             let retired = closed && {
                 let closed_at = *connection.closed_at.get_or_insert(self.now);
@@ -666,8 +672,8 @@ impl Connection {
         Ok(())
     }
 
-    /// Lets the host stream go. After anything but a normal close, the side that
-    /// did not end the connection gets a reset.
+    /// Lets the host stream go. On an abnormal close, it attempts a TCP reset
+    /// on the connection that was still open.
     fn end(&mut self, socket: &mut tcp::Socket<'_>, ending: Ending) {
         let Some(stream) = self.stream.take() else {
             return;
@@ -677,7 +683,7 @@ impl Connection {
         if ending == Ending::Closed {
             return;
         }
-        // smoltcp sends its reset at the next poll, before the socket is reclaimed.
+        // smoltcp can send the reset during interface polling before reclamation.
         socket.abort();
         // Closing with a zero linger time resets the host's connection.
         let _ = SockRef::from(&stream).set_linger(Some(Duration::ZERO));
@@ -690,8 +696,9 @@ mod tests {
     use smoltcp::phy::ChecksumCapabilities;
     use smoltcp::socket::dhcpv4;
     use smoltcp::wire::{
-        DhcpMessageType, EthernetFrame, EthernetProtocol, EthernetRepr, IpProtocol, Ipv4Packet,
-        Ipv4Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
+        ArpOperation, ArpPacket, ArpRepr, DhcpMessageType, EthernetFrame, EthernetProtocol,
+        EthernetRepr, IpProtocol, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr,
+        TcpSeqNumber,
     };
     use socket2::{Domain, Socket, Type};
 
@@ -1131,14 +1138,18 @@ mod tests {
     /// that follows it, and its acknowledgment number.
     fn last_segment(frames: &[Vec<u8>]) -> Option<(u16, TcpSeqNumber, TcpSeqNumber)> {
         frames.iter().rev().find_map(|frame| {
-            let ethernet = EthernetFrame::new_checked(&frame[..]).ok()?;
-            (ethernet.ethertype() == EthernetProtocol::Ipv4).then_some(())?;
-            let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
-            (ip.next_header() == IpProtocol::Tcp).then_some(())?;
-            let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+            let tcp = tcp_segment(frame)?;
             let length = tcp.payload().len() + usize::from(tcp.syn()) + usize::from(tcp.fin());
             Some((tcp.src_port(), tcp.seq_number() + length, tcp.ack_number()))
         })
+    }
+
+    fn tcp_segment(frame: &[u8]) -> Option<TcpPacket<&[u8]>> {
+        let ethernet = EthernetFrame::new_checked(frame).ok()?;
+        (ethernet.ethertype() == EthernetProtocol::Ipv4).then_some(())?;
+        let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
+        (ip.next_header() == IpProtocol::Tcp).then_some(())?;
+        TcpPacket::new_checked(ip.payload()).ok()
     }
 
     /// Whether the router's socket of the first connection is established and
@@ -1224,6 +1235,8 @@ mod tests {
         module.send(&mut setup, TcpControl::Fin, &[]);
         assert_eq!(setup.router_state(), tcp::State::CloseWait);
         assert!(!setup.lan.connections[0].host_told);
+        let socket = setup.lan.connections[0].socket;
+        let queued_at_fin = setup.lan.sockets.get::<tcp::Socket>(socket).recv_queue();
 
         // A module that keeps sending after its FIN.
         for _ in 0..128 {
@@ -1235,6 +1248,10 @@ mod tests {
             held < SOCKET_BUFFER + 4096,
             "the relay holds {held} bytes for a host that reads nothing"
         );
+        assert!(
+            setup.lan.sockets.get::<tcp::Socket>(socket).recv_queue() > queued_at_fin,
+            "the router socket held back bytes it received after the FIN"
+        );
     }
 
     #[test]
@@ -1244,9 +1261,57 @@ mod tests {
         // its hardware address and cannot send it a reset.
         let mut silent = Script::default();
         let _client = TcpStream::connect(setup.address).expect("connect");
+        wait_for_pending_reset(&mut setup, &mut silent);
+
+        silent.wait(&mut setup, RESET_GRACE - Duration::from_millis(200));
+        assert_eq!(setup.lan.connections.len(), 1, "kept for the grace period");
+        silent.wait(&mut setup, Duration::from_millis(300));
+        assert!(setup.lan.connections.is_empty(), "freed after it");
+        assert_eq!(setup.lan.sockets.iter().count(), 0);
+    }
+
+    #[test]
+    fn an_arp_reply_on_the_expiration_poll_lets_the_reset_go_out() {
+        let mut setup = Setup::leased(Behavior::Answer);
+        let mut station = Script::default();
+        let _client = TcpStream::connect(setup.address).expect("connect");
+        wait_for_pending_reset(&mut setup, &mut station);
+        let connection = &setup.lan.connections[0];
+        let expires = connection.closed_at.expect("waiting for a reset") + RESET_GRACE;
+        let socket = setup.lan.sockets.get::<tcp::Socket>(connection.socket);
+        let port = socket.local_endpoint().expect("router endpoint").port;
+
+        let ethernet = EthernetRepr {
+            src_addr: EthernetAddress(MODULE_MAC),
+            dst_addr: EthernetAddress(ROUTER_MAC),
+            ethertype: EthernetProtocol::Arp,
+        };
+        let arp = ArpRepr::EthernetIpv4 {
+            operation: ArpOperation::Reply,
+            source_hardware_addr: EthernetAddress(MODULE_MAC),
+            source_protocol_addr: DEFAULT_LEASE.address,
+            target_hardware_addr: EthernetAddress(ROUTER_MAC),
+            target_protocol_addr: DEFAULT_LEASE.router,
+        };
+        let mut frame = vec![0; ethernet.buffer_len() + arp.buffer_len()];
+        let mut ethernet_frame = EthernetFrame::new_unchecked(&mut frame);
+        ethernet.emit(&mut ethernet_frame);
+        arp.emit(&mut ArpPacket::new_unchecked(ethernet_frame.payload_mut()));
+        station.heard.clear();
+        station.outgoing.push(frame);
+        setup.lan.poll(expires, &mut station);
+
+        assert!(station.heard.iter().any(|frame| {
+            tcp_segment(frame).is_some_and(|tcp| tcp.src_port() == port && tcp.rst())
+        }));
+        assert!(setup.lan.connections.is_empty());
+        assert_eq!(setup.lan.sockets.iter().count(), 0);
+    }
+
+    fn wait_for_pending_reset(setup: &mut Setup, silent: &mut Script) {
         let mut events = Vec::new();
         let gave_up = (0..400).any(|_| {
-            silent.wait(&mut setup, Duration::from_millis(100));
+            silent.wait(setup, Duration::from_millis(100));
             events.extend(setup.lan.take_events());
             events
                 .iter()
@@ -1261,12 +1326,6 @@ mod tests {
             socket.state() == tcp::State::Closed && socket.remote_endpoint().is_some(),
             "the router is still waiting to send its reset"
         );
-
-        silent.wait(&mut setup, RESET_GRACE - Duration::from_millis(200));
-        assert_eq!(setup.lan.connections.len(), 1, "kept for the grace period");
-        silent.wait(&mut setup, Duration::from_millis(300));
-        assert!(setup.lan.connections.is_empty(), "freed after it");
-        assert_eq!(setup.lan.sockets.iter().count(), 0);
     }
 
     /// A station that sends the frames it is given and keeps what it hears.
