@@ -50,4 +50,11 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+`tests/cli.rs` runs the `observerip` binary against the test peer on the CLI's fixed UDP ports, so its tests take turns. The tests that serve an image bind UDP 69 and are ignored by default. On Linux, run them without root in network namespaces, as the `network` CI job does. The script needs unprivileged user namespaces and the `veth` module.
+
+```sh
+scripts/netns-run.sh cargo test -p ambient-weather-observerip-firmware-updater \
+    --test cli -- --include-ignored
+```
+
 [Porting notes](PORTING.md) · [ObserverIP UDP protocol reference](docs/ObserverIP-UDP-Reference.md) · [Firmware simulator](docs/ObserverIP-Simulator.md) · [Glossary](GLOSSARY.md)

@@ -17,3 +17,18 @@ jobs:
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable clippy --all-targets -- -D warnings
       - run: cargo +stable test
+
+  network:
+    # The CLI's binary tests that bind UDP 69, with the CLI in a network
+    # namespace of its own behind a veth link to the test peer.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install stable --profile minimal
+      - name: Allow unprivileged user namespaces and veth links
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo modprobe veth
+      - run: cargo +stable fetch
+      - run: cargo +stable test -p ambient-weather-observerip-firmware-updater --test cli --no-run
+      - run: scripts/netns-run.sh cargo +stable test --offline -p ambient-weather-observerip-firmware-updater --test cli -- --include-ignored

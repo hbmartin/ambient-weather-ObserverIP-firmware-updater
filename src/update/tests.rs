@@ -191,6 +191,52 @@ fn discovers_one_mac_and_transfers_a_full_image_after_an_immediate_rrq() {
     );
 }
 
+/// Sizes on each side of a block boundary, the size of Ambient Weather's 4.5.8
+/// image `ambient_v4.5.8.bin`, and the largest image one session can carry.
+const IMAGE_SIZES: [usize; 8] = [1, 511, 512, 513, 1024, 2048, 370_939, tftp::MAX_IMAGE_LEN];
+
+#[test]
+fn serves_every_byte_of_images_at_block_boundaries_and_the_size_limit() {
+    for len in IMAGE_SIZES {
+        let (listener, transfer) = (loopback_socket(), loopback_socket());
+        let listener_address = listener.local_addr().unwrap();
+        let image = image(len);
+        let (received, last_block, last_len) = thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                let client = loopback_socket();
+                client.send_to(READ_REQUEST, listener_address).unwrap();
+                let mut received = Vec::with_capacity(len);
+                let mut expected_block = 1_u16;
+                loop {
+                    let (packet, transfer) = receive(&client);
+                    assert_eq!(packet[..2], [0, 3], "{len} bytes");
+                    let block = u16::from_be_bytes([packet[2], packet[3]]);
+                    assert_eq!(block, expected_block, "{len} bytes");
+                    received.extend_from_slice(&packet[4..]);
+                    acknowledge(&client, transfer, block);
+                    if packet.len() < 4 + 512 {
+                        return (received, block, packet.len() - 4);
+                    }
+                    expected_block += 1;
+                }
+            });
+            tftp::serve(
+                &listener,
+                &transfer,
+                &image,
+                timing(Duration::from_secs(2)),
+                &mut |_| {},
+            )
+            .unwrap();
+            peer.join().unwrap()
+        });
+        assert!(received == image.bytes(), "{len} bytes arrived changed");
+        assert_eq!(usize::from(last_block), len / 512 + 1, "{len} bytes");
+        assert_eq!(last_len, len % 512, "{len} bytes: the last block's length");
+    }
+    assert!(FirmwareImage::new("too-large.bin".into(), vec![0; tftp::MAX_IMAGE_LEN + 1]).is_err());
+}
+
 #[test]
 fn serves_the_loaded_image_for_any_filename_and_mode() {
     let (listener, transfer) = (loopback_socket(), loopback_socket());
