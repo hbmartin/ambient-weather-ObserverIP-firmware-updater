@@ -116,7 +116,7 @@ fn cli() -> &'static Path {
 /// `scripts/netns-run.sh`, after checking that namespace and its pair.
 fn isolated_cli() -> Command {
     if cfg!(target_os = "macos") {
-        let prefix = isolation::sandbox(&repository(), cli());
+        let prefix = isolation::sandbox(&repository());
         let mut command = Command::new(&prefix[0]);
         command.args(&prefix[1..]).arg(cli());
         command
