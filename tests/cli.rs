@@ -627,7 +627,8 @@ fn tftp_clients_fetch_every_byte() {
                 Script::Client {
                     command: command.clone(),
                     output: scratch_directory().join(format!("{name}-{len}.out")),
-                    limit: Duration::from_secs(30),
+                    // A command of the user's, such as U-Boot booting in QEMU, may be slow.
+                    limit: Duration::from_secs(if name == "custom" { 300 } else { 30 }),
                 },
                 len,
             );

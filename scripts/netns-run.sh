@@ -95,4 +95,12 @@ export OBSERVERIP_NETNS_PEER=198.18.1.1
 export OBSERVERIP_NETNS_HOST_IP=198.18.1.2
 export OBSERVERIP_NETNS_BROADCAST=198.18.1.255
 export OBSERVERIP_NETNS_WRAPPER="nsenter --target $cli_namespace --net --"
-"$@"
+status=0
+"$@" || status=$?
+if [[ -n "${OBSERVERIP_NETNS_NETEM:-}" ]]; then
+    echo "netem toward the CLI:" >&2
+    tc -statistics qdisc show dev peer0 >&2
+    echo "netem toward the test peer:" >&2
+    in_cli_namespace tc -statistics qdisc show dev cli0 >&2
+fi
+exit "$status"

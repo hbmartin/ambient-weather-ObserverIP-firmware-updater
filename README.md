@@ -54,7 +54,9 @@ cargo test
 
 ```sh
 scripts/netns-run.sh cargo test -p ambient-weather-observerip-firmware-updater \
-    --test cli -- --include-ignored
+    --test cli -- --include-ignored --skip tftp_clients
 ```
+
+Set `OBSERVERIP_NETNS_NETEM` to netem parameters to impair the link between the namespaces. `tftp_clients` runs real TFTP clients against the CLI: name them in `OBSERVERIP_INTEROP_CLIENTS`, for example `curl,tftp-hpa,atftp,busybox`, or give a command in `OBSERVERIP_INTEROP_COMMAND`. `scripts/tftp-interop-manual.sh` runs U-Boot's `tftpboot` in QEMU that way. The CI workflow shows each client's name and the packages it needs.
 
 [Porting notes](PORTING.md) · [ObserverIP UDP protocol reference](docs/ObserverIP-UDP-Reference.md) · [Firmware simulator](docs/ObserverIP-Simulator.md) · [Glossary](GLOSSARY.md)
