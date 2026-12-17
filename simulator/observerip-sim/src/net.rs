@@ -106,10 +106,11 @@ pub enum Event {
         /// The module port it was forwarded to.
         port: u16,
     },
-    /// Both sides finished sending. The router shut down the host stream's
-    /// write half and queued the FIN toward the module. The host's last bytes
-    /// and FIN may still be queued or awaiting acknowledgment. A later router
-    /// timeout can attempt a TCP reset without another event.
+    /// Both sides finished sending. The router shut down the write half of its
+    /// stream to the host, so the host reads EOF, and queued the host's FIN
+    /// toward the module. The host's last bytes and FIN may still be queued or
+    /// awaiting acknowledgment. A later router timeout can attempt a TCP reset
+    /// without another event.
     Closed {
         /// The host program's address.
         peer: SocketAddr,

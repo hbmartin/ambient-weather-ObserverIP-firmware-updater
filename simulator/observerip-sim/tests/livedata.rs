@@ -11,7 +11,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -137,6 +137,22 @@ fn exchange(stream: &mut TcpStream, path: &str, len: usize) -> std::io::Result<V
     let mut response = Vec::new();
     stream.read_to_end(&mut response)?;
     Ok(response)
+}
+
+/// Requests the Live Data page on a new connection, and sends the connection's
+/// host address, by which the router knows it, and whether the page came whole.
+/// False once the forwarded port refuses the connection or the test has stopped
+/// receiving.
+fn request_page(address: SocketAddr, served: &Sender<(SocketAddr, bool)>) -> bool {
+    let Ok(mut stream) = TcpStream::connect(address) else {
+        return false;
+    };
+    let Ok(peer) = stream.local_addr() else {
+        return false;
+    };
+    let whole =
+        exchange(&mut stream, "/livedata.htm", 0).is_ok_and(|page| live_data(&page).is_ok());
+    served.send((peer, whole)).is_ok()
 }
 
 /// The body of a `200 OK` response, or a description of what is wrong with it.
@@ -744,18 +760,27 @@ fn assert_empty_transmit(station: &Station, error: &StepError) {
         .console
         .rsplit_once("WH2600 Firmware-Version")
         .expect("a boot banner");
+    // The image ends its "DHCP request... " line with "IP: %bu.%bu.%bu.%bu" or
+    // "Failed to get IP address!" once the request is over.
+    let pending = second_boot
+        .rsplit_once("DHCP request...")
+        .is_some_and(|(_, after)| {
+            !after.contains("IP: ")
+                && !after.contains("Failed to get IP address!")
+                && !after.contains("HTTP init ok.")
+        });
     assert!(
-        second_boot.contains("DHCP request...") && !second_boot.contains("HTTP init ok."),
-        "the stop comes while the rebooted image waits for DHCP {}",
+        pending,
+        "the stop comes before the rebooted image's DHCP request is over {}",
         station.report()
     );
 }
 
-/// A watchdog reset in the middle of page requests leads to one software reboot.
-/// The router still holds the lease, so it forwards new connections while the
-/// rebooted image waits for DHCP. From the reset on, only the segments of
-/// connections the image has not seen reach it, so connections from before the
-/// reset cannot be what stops the run. The image answers one of the new
+/// A watchdog reset while clients keep requesting the page leads to one software
+/// reboot. The router still holds the lease, so it forwards new connections
+/// while the rebooted image waits for DHCP. From the reset on, only the segments
+/// of connections the image has not seen reach it, so connections from before
+/// the reset cannot be what stops the run. The image answers one of the new
 /// connections' SYNs with a transmit record of length 0, which the datasheet
 /// leaves open, and the run stops there. If the image serves the page again
 /// instead, the guide's open question has changed.
@@ -770,33 +795,29 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
     let (served, results) = mpsc::channel();
     // Each client keeps requesting the page until the station is gone and the
     // forwarded port refuses it.
-    let workers: Vec<_> = (0..CLIENTS)
+    let mut clients: Vec<_> = (0..CLIENTS)
         .map(|_| {
             let served = served.clone();
-            thread::spawn(move || {
-                while let Ok(mut stream) = TcpStream::connect(address) {
-                    // The router knows the request by its address once it accepts it.
-                    let Ok(peer) = stream.local_addr() else { break };
-                    let whole = exchange(&mut stream, "/livedata.htm", 0)
-                        .is_ok_and(|page| live_data(&page).is_ok());
-                    if served.send((peer, whole)).is_err() {
-                        break;
-                    }
-                }
-            })
+            thread::spawn(move || while request_page(address, &served) {})
         })
         .collect();
-    drop(served);
     let mut whole = 0;
     station.run_until("pages served under load", |_| {
         whole += results.try_iter().filter(|&(_, page)| page).count();
         whole >= SERVED_BEFORE_RESET
     });
     eprintln!("watchdog reset after {whole} pages");
-    station.tcp.filter = TcpFilter::NewConnections(station.tcp.flows());
+    let before_reset = station.tcp.flows();
+    station.tcp.filter = TcpFilter::NewConnections(before_reset.clone());
     station.machine.reset(Reset::Watchdog);
     station.run_until("reboot", |station| station.resets.len() == 2);
     assert_eq!(station.resets, [Reset::Watchdog, Reset::Reboot]);
+    // Every client may still be waiting on a connection from before the reset,
+    // whose segments no longer reach the image. This client connects now, so a
+    // connection the image has not seen arrives while it waits for DHCP.
+    clients.push(thread::spawn(move || {
+        request_page(address, &served);
+    }));
 
     // A page from a connection the router accepted after the reset came from
     // the rebooted image.
@@ -815,7 +836,10 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
     assert_empty_transmit(&station, &error);
     let after_reboot: Vec<&TcpSegment> = station.tcp.accepted_after_reboot().collect();
     assert!(
-        !after_reboot.is_empty() && after_reboot.iter().all(|segment| segment.syn),
+        !after_reboot.is_empty()
+            && after_reboot
+                .iter()
+                .all(|segment| segment.syn && !before_reset.contains(&segment.flow)),
         "the rebooted image took only new connections' SYNs {}",
         station.report()
     );
@@ -824,8 +848,8 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
     // the LAN ends every read, so each client reports what it got.
     let accepted = std::mem::take(&mut station.accepted);
     drop(station);
-    for worker in workers {
-        worker.join().expect("a client");
+    for client in clients {
+        client.join().expect("a client");
     }
     assert!(
         !results
@@ -909,12 +933,10 @@ fn a_reboot_with_an_unacknowledged_router_fin_stops_at_an_empty_transmit() {
         reset - sent,
         station.simulated() - sent
     );
+    let after_reboot: Vec<&TcpSegment> = station.tcp.accepted_after_reboot().collect();
     assert!(
-        station
-            .tcp
-            .accepted_after_reboot()
-            .any(|&segment| segment == fin),
-        "the rebooted image never took the FIN's retransmission {}",
+        !after_reboot.is_empty() && after_reboot.iter().all(|&&segment| segment == fin),
+        "the rebooted image took only the FIN's retransmissions {}",
         station.report()
     );
     drop(stream);
