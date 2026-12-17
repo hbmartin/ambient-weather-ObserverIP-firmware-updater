@@ -7,7 +7,7 @@ This reference covers the original Ambient Weather ObserverIP, the supplied [WH2
 | Traffic | Initiator and destination | What travels over UDP | Evidence |
 | --- | --- | --- | --- |
 | IP Tools discovery | Computer UDP **25120 → 25122** at the discovery destination, normally an IPv4 broadcast address | A 9-byte ASIX search request | Both updater builds |
-| Discovery response | Receiver → computer UDP **25120** | Receiver identity, addresses, network configuration flags, application port and status | Mac response parser and both builds' receive sockets. Receiver source port needs capture confirmation. |
+| Search reply | Receiver UDP **25122** → `255.255.255.255`, at the request's source port (**25120** from IP Tools) | Receiver identity, addresses, network configuration flags, application port and status | Mac response parser, both builds' receive sockets, and the 4.6.2 image in [observerip-sim](ObserverIP-Simulator.md#udp-forwards) |
 | Selected-device update | Computer UDP **25125 → 25124** at the selected receiver IPv4 address | A 164-byte ASIX control message naming the update host and file | Both updater builds. On Mac, 25125 is the requested bind port. |
 | IPv4 address setup | Receiver UDP **68 → 67**, server reply normally **67 → 68** | BOOTP or DHCP fields and options | Firmware DHCP diagnostics, both updater builds, and protocol specifications |
 | Firmware download | Receiver's transfer port → computer UDP **69** for the initial request. Both peers use their session ports thereafter. | TFTP read request, firmware blocks, acknowledgments and possible errors | Both updater builds and Ambient Weather's procedure |
@@ -35,6 +35,34 @@ The request payload has the eight ASCII bytes `ASIXXISA` followed by the one-byt
 | `0x45` | 1 | Status. The app displays Idle for `0`, Connected for `1`, and Unknown otherwise. |
 
 The **Port** column describes the receiver's application configuration. Discovery itself uses the fixed UDP ports above. The UDP source address of a response and the receiver IP inside the payload are separate fields worth comparing in a trace.
+
+### The 4.6.2 image's Search reply
+
+Measured in [observerip-sim](ObserverIP-Simulator.md) running the 4.6.2 image with MAC `00-0E-C6-00-00-01` and the lease `192.168.0.100` (test `asix_udp`). A capture from a real module would confirm it on real hardware. The image answers every Search the same way, whether it went to the module's address or to a broadcast address, and whether it came from port 25120 or another port:
+
+- one datagram per request, from the module's address and port **25122**;
+- to `255.255.255.255` in a broadcast Ethernet frame, at the **request's source port**;
+- a 193-byte payload, the same for each request. The CLI's tests read it from `tests/fixtures/search-reply-4.6.2.bin`.
+
+The console prints `GUDPBC_NewConn(id=0, remotePort=25120, socket=1)` and `gudpbc_HandleSearchReq()...` for each request. It prints the remote port as a signed 16-bit number, so port 40000 appears as `-25536`.
+
+The fields below match values the image prints in its configuration dump at boot, or the lease. Fields not listed are not yet identified.
+
+| Offset | Bytes in the fixture | Matches |
+| --- | --- | --- |
+| `0x08` | `01` | The Search reply identifier (the request has `00`) |
+| `0x0a` | 16 zero bytes | `Device Name`, empty in the defaults. The CLI prints an empty name. The Mac app would show a `DSM`-style name. |
+| `0x1a` | `00 0E C6 00 00 01` | MACAR |
+| `0x20` | `C5` | `SC:Cli DHCP:On`: bits `0x80` and `0x40` set, as the Mac parser reads them |
+| `0x22` | `192.168.0.100` | The leased address |
+| `0x26` | `192.168.0.99` | `SIP:192 168 0 99` |
+| `0x2a`, `0x2c`, `0x2e` | `5000`, `25123`, `25122` | `DA: 5000 MC: 25123 BC: 25122` |
+| `0x34` | `5000` | The port the Mac app shows in Client mode |
+| `0x36`, `0x3a`, `0x3e` | `255.255.255.0`, `192.168.0.1`, `192.168.0.1` | The lease's subnet mask, router and DNS server |
+| `0x45` | `00` | Status: Idle in the Mac app |
+| `0x57` | `rtupdate.wunderground.com`, NUL, `FF` padding | `Dest Host` |
+| `0x7b` | `192.168.0.2` | The TFTP server address in the stored defaults (configuration block offset `0x10`) |
+| `0x7f` | `wh2602USA_v4.6.bin`, NUL, `FF` padding | The file name in the stored defaults (configuration block offset `0x14`) |
 
 ## Management traffic and firmware transfer
 

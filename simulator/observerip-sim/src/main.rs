@@ -6,7 +6,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,8 @@ use observerip_sim::cpu::{AddressMode, Interrupt, Registers, Step};
 use observerip_sim::disasm;
 use observerip_sim::image::{ENTRY_ADDRESS, ERASED, FLASH_SIZE, FirmwareImage};
 use observerip_sim::machine::{Machine, StepError};
-use observerip_sim::net::{DEFAULT_LEASE, VirtualLan};
+use observerip_sim::net::dhcp::Lease;
+use observerip_sim::net::{DEFAULT_LEASE, UdpDestination, VirtualLan};
 use observerip_sim::periph::toe::RingEnd;
 
 const USAGE: &str = "\
@@ -33,7 +34,8 @@ Usage:
                      [--max-instructions N] [--clock-mhz 25|50|100]
                      [--break ADDR]... [--trace N]
                      [--forward [HOST:]PORT:MODULE_PORT]...
-                     [--mac XX-XX-XX-XX-XX-XX]
+                     [--forward-udp [HOST:]PORT:MODULE_PORT[:broadcast]]...
+                     [--lan ROUTER/PREFIX] [--mac XX-XX-XX-XX-XX-XX]
                      [--receive-ring-end fault|skip|drop|halt]
 
 `run` prints the firmware's UART0 console on stdout and diagnostics on stderr.
@@ -43,11 +45,18 @@ exists the run boots from it instead, and the firmware image is left out.
 --max-instructions limits retired instructions. --break stops before ADDR.
 --trace prints the last N instructions or interrupt entries with registers.
 --forward attaches the module to a virtual LAN, whose router leases it
-192.168.0.100 over DHCP, and forwards TCP connections to HOST:PORT (HOST
-defaults to 127.0.0.1) to MODULE_PORT on the module. Forwarding needs the
-module to take that lease: a flash state set to a static IP address gets no
-forwarded connections. With --forward the run keeps to real time and has no
-instruction limit unless --max-instructions sets one.
+192.168.0.100 (or host 100 of --lan) over DHCP, and forwards TCP connections
+to HOST:PORT (HOST defaults to 127.0.0.1) to MODULE_PORT on the module.
+Forwarding needs the module to take that lease: a flash state set to a static
+IP address gets no forwarded connections. With --forward the run keeps to real
+time and has no instruction limit unless --max-instructions sets one.
+--forward-udp relays datagrams sent to HOST:PORT to MODULE_PORT on the module,
+at its leased address or, with :broadcast, at 255.255.255.255. Each host
+program's datagrams leave the router from a port of its own, and what the
+module sends back to that port, unicast or broadcast, returns to the program.
+It also attaches the virtual LAN and keeps the run to real time.
+--lan sets the router's address and prefix (default 192.168.0.1/24). The
+module's lease is the address 100 in that network.
 Ctrl-C ends a run the way its limit does: it saves the flash state and prints
 the trace and summary. A second Ctrl-C quits at once.
 --mac sets the MAC address the module finds in MACAR (default all zero).
@@ -174,6 +183,8 @@ struct RunOptions {
     breakpoints: Vec<u32>,
     trace_len: usize,
     forwards: Vec<PortForward>,
+    udp_forwards: Vec<UdpForward>,
+    lease: Lease,
     mac_address: [u8; 6],
     ring_end: RingEnd,
 }
@@ -217,6 +228,72 @@ impl PortForward {
     }
 }
 
+/// A `--forward-udp` option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UdpForward {
+    forward: PortForward,
+    destination: UdpDestination,
+}
+
+impl UdpForward {
+    /// Parses `[HOST:]PORT:MODULE_PORT[:broadcast]`.
+    fn parse(text: &OsString) -> Result<Self, Box<dyn Error>> {
+        let ascii = text.to_str().ok_or("--forward-udp takes ASCII")?;
+        let (rest, destination) = match ascii.strip_suffix(":broadcast") {
+            Some(rest) => (rest, UdpDestination::Broadcast),
+            None => (ascii, UdpDestination::Module),
+        };
+        let forward = PortForward::parse(&OsString::from(rest))
+            .map_err(|error| error.to_string().replace("--forward ", "--forward-udp "))?;
+        Ok(Self {
+            forward,
+            destination,
+        })
+    }
+}
+
+/// Parses `--lan ROUTER/PREFIX` into the lease of address 100 in that network.
+fn parse_lan(text: &OsString) -> Result<Lease, Box<dyn Error>> {
+    let text = text.to_str().ok_or("--lan takes ASCII")?;
+    let invalid = |why: &str| format!("--lan {text}: {why}");
+    let (router, prefix) = text
+        .split_once('/')
+        .ok_or_else(|| invalid("expected ROUTER/PREFIX such as 198.18.0.1/24"))?;
+    let router: Ipv4Addr = router
+        .parse()
+        .map_err(|error| invalid(&format!("{error}")))?;
+    let prefix: u32 = prefix
+        .parse()
+        .ok()
+        .filter(|prefix| (1..=30).contains(prefix))
+        .ok_or_else(|| invalid("the prefix must be 1 to 30"))?;
+    let mask = u32::MAX << (32 - prefix);
+    let network = u32::from(router) & mask;
+    let broadcast = network | !mask;
+    let module = network | 100;
+    if module & mask != network || module == broadcast {
+        return Err(invalid("the network has no host 100 for the module").into());
+    }
+    let router_bits = u32::from(router);
+    if router_bits == network || router_bits == broadcast || router_bits == module {
+        return Err(invalid("the router needs a host address other than 100").into());
+    }
+    // 198.18.0.0/15 (RFC 2544); `Ipv4Addr::is_benchmarking` is unstable.
+    let [first, second, ..] = router.octets();
+    let benchmarking = first == 198 && second & 0xFE == 18;
+    if !router.is_private() && !benchmarking {
+        return Err(
+            invalid("use a private (RFC 1918) or benchmarking (198.18.0.0/15) network").into(),
+        );
+    }
+    Ok(Lease {
+        address: Ipv4Addr::from(module),
+        subnet_mask: Ipv4Addr::from(mask),
+        router,
+        ..DEFAULT_LEASE
+    })
+}
+
 impl RunOptions {
     fn parse(args: &[OsString]) -> Result<Self, Box<dyn Error>> {
         let mut options = Self {
@@ -228,6 +305,8 @@ impl RunOptions {
             breakpoints: Vec::new(),
             trace_len: 0,
             forwards: Vec::new(),
+            udp_forwards: Vec::new(),
+            lease: DEFAULT_LEASE,
             mac_address: [0; 6],
             ring_end: RingEnd::default(),
         };
@@ -239,6 +318,8 @@ impl RunOptions {
                     options.max_instructions = Some(parse_number(value()?)?);
                 }
                 Some("--forward") => options.forwards.push(PortForward::parse(value()?)?),
+                Some("--forward-udp") => options.udp_forwards.push(UdpForward::parse(value()?)?),
+                Some("--lan") => options.lease = parse_lan(value()?)?,
                 Some("--mac") => options.mac_address = parse_mac_address(value()?)?,
                 Some("--receive-ring-end") => options.ring_end = parse_ring_end(value()?)?,
                 Some("--break") => options
@@ -267,15 +348,19 @@ impl RunOptions {
         Ok(options)
     }
 
+    /// Whether the run attaches the module to the virtual LAN.
+    fn networked(&self) -> bool {
+        !self.forwards.is_empty() || !self.udp_forwards.is_empty()
+    }
+
     /// The retired-instruction limit: none when forwarding ports, so the module
     /// keeps serving, unless one was given.
     fn instruction_limit(&self) -> u64 {
-        self.max_instructions
-            .unwrap_or(if self.forwards.is_empty() {
-                DEFAULT_MAX_INSTRUCTIONS
-            } else {
-                u64::MAX
-            })
+        self.max_instructions.unwrap_or(if self.networked() {
+            u64::MAX
+        } else {
+            DEFAULT_MAX_INSTRUCTIONS
+        })
     }
 
     /// The flash contents to boot: the saved flash state if it exists, else the
@@ -472,10 +557,10 @@ struct Network {
 
 impl Network {
     fn open(options: &RunOptions) -> Result<Option<Self>, Box<dyn Error>> {
-        if options.forwards.is_empty() {
+        if !options.networked() {
             return Ok(None);
         }
-        let mut lan = VirtualLan::new(DEFAULT_LEASE);
+        let mut lan = VirtualLan::new(options.lease);
         for forward in &options.forwards {
             let listener = TcpListener::bind(forward.host)
                 .map_err(|error| format!("listening on {}: {error}", forward.host))?;
@@ -483,6 +568,24 @@ impl Network {
             lan.forward(listener, forward.module_port)?;
             eprintln!(
                 "observerip-sim: forwarding {address} to module port {}",
+                forward.module_port
+            );
+        }
+        for UdpForward {
+            forward,
+            destination,
+        } in &options.udp_forwards
+        {
+            let socket = UdpSocket::bind(forward.host)
+                .map_err(|error| format!("binding UDP {}: {error}", forward.host))?;
+            let address = socket.local_addr()?;
+            lan.forward_udp(socket, forward.module_port, *destination)?;
+            let broadcast = match destination {
+                UdpDestination::Broadcast => " as a broadcast",
+                UdpDestination::Module => "",
+            };
+            eprintln!(
+                "observerip-sim: forwarding UDP {address} to module port {}{broadcast}",
                 forward.module_port
             );
         }
@@ -684,6 +787,61 @@ mod tests {
             ":80",
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn udp_forward_options_may_name_a_broadcast() {
+        let parse = |text: &str| UdpForward::parse(&OsString::from(text));
+        let forward = |host: &str, module_port, destination| UdpForward {
+            forward: PortForward {
+                host: host.parse().expect("address"),
+                module_port,
+            },
+            destination,
+        };
+        assert_eq!(
+            parse("198.18.0.100:25122:25122:broadcast").ok(),
+            Some(forward(
+                "198.18.0.100:25122",
+                25122,
+                UdpDestination::Broadcast
+            ))
+        );
+        assert_eq!(
+            parse("0:25124").ok(),
+            Some(forward("127.0.0.1:0", 25124, UdpDestination::Module))
+        );
+        for invalid in ["25122", "25122:0", "25122:25122:multicast", ":broadcast"] {
+            let error = parse(invalid).expect_err(invalid).to_string();
+            assert!(error.starts_with("--forward-udp "), "{invalid}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_lan_option_leases_host_100_of_the_routers_network() {
+        let lan = |text: &str| parse_lan(&OsString::from(text));
+        let lease = lan("198.18.0.1/24").expect("benchmarking network");
+        assert_eq!(lease.router, Ipv4Addr::new(198, 18, 0, 1));
+        assert_eq!(lease.address, Ipv4Addr::new(198, 18, 0, 100));
+        assert_eq!(lease.subnet_mask, Ipv4Addr::new(255, 255, 255, 0));
+        assert_eq!(lease.seconds, DEFAULT_LEASE.seconds);
+        assert_eq!(
+            lan("10.1.2.3/16").expect("private network").address,
+            Ipv4Addr::new(10, 1, 0, 100)
+        );
+        for invalid in [
+            "198.18.0.1",
+            "198.18.0.1/0",
+            "198.18.0.1/31",
+            "198.18.0.1/26",
+            "198.18.0.100/24",
+            "198.18.0.0/24",
+            "198.18.0.255/24",
+            "8.8.8.1/24",
+            "198.18.0.1/x",
+        ] {
+            assert!(lan(invalid).is_err(), "{invalid}");
         }
     }
 

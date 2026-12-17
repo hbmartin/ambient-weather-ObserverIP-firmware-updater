@@ -3,16 +3,19 @@
 //! The LAN is a two-port switch. One port is the module's Ethernet MAC. On the
 //! other is the virtual router, built from smoltcp, which answers ARP and ping,
 //! leases the module an address over DHCP ([`dhcp`]), and relays port forwards:
-//! TCP ports on the host to ports on the module. The router has no uplink: frames
-//! for other addresses go nowhere, so the firmware's uploads and DNS lookups never
-//! leave the host.
+//! TCP and UDP ports on the host to ports on the module. The router has no
+//! uplink: frames for other addresses go nowhere, so the firmware's uploads and
+//! DNS lookups never leave the host.
 
 pub mod dhcp;
+mod udp;
+
+pub use udp::UdpDestination;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{self, Read as _, Write as _};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
@@ -27,6 +30,7 @@ use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
 use crate::board::Board;
 use crate::periph::mac::{Delivery, MAX_FRAME, MIN_FRAME};
 use dhcp::{DhcpServer, Lease, LeaseChange};
+use udp::UdpRelay;
 
 /// The router's hardware address: locally administered, so it cannot clash with
 /// a vendor-assigned one.
@@ -43,7 +47,8 @@ pub const DEFAULT_LEASE: Lease = Lease {
 
 /// The bytes each forwarded connection buffers in each direction.
 const SOCKET_BUFFER: usize = 16 * 1024;
-/// Ports the router connects from.
+/// Ports the router connects from, and sends UDP from when a host program's own
+/// port is taken.
 const LOCAL_PORTS: RangeInclusive<u16> = 49_152..=65_535;
 /// Connections each forwarded port accepts per poll, so that a busy listener
 /// still leaves the poll time for the connections already open.
@@ -143,6 +148,42 @@ pub enum Event {
         /// The operating system's error.
         error: String,
     },
+    /// A host program's datagram went to the module.
+    DatagramToModule {
+        /// The host program's address.
+        peer: SocketAddr,
+        /// The module port it went to.
+        port: u16,
+        /// Payload bytes.
+        len: usize,
+        /// It went to the limited broadcast address rather than the module's.
+        broadcast: bool,
+    },
+    /// A module datagram to a host program's router port went to the program.
+    DatagramToHost {
+        /// The module port it came from.
+        port: u16,
+        /// The host program's address.
+        peer: SocketAddr,
+        /// Payload bytes.
+        len: usize,
+        /// The module sent it to a broadcast address, not the router's.
+        broadcast: bool,
+    },
+    /// A host program's datagram could not be forwarded.
+    DatagramDropped {
+        /// The host program's address.
+        peer: SocketAddr,
+        /// Why.
+        reason: &'static str,
+    },
+    /// Receiving or sending on a host UDP address failed.
+    UdpFailed {
+        /// The host address.
+        address: SocketAddr,
+        /// The operating system's error.
+        error: String,
+    },
 }
 
 impl fmt::Display for Event {
@@ -180,6 +221,40 @@ impl fmt::Display for Event {
             Self::AcceptFailed { address, error } => {
                 write!(f, "accepting on {address}: {error}")
             }
+            Self::DatagramToModule {
+                peer,
+                port,
+                len,
+                broadcast,
+            } => {
+                write!(
+                    f,
+                    "datagram of {len} bytes from {peer} to module port {port}"
+                )?;
+                if *broadcast {
+                    f.write_str(" as a broadcast")?;
+                }
+                Ok(())
+            }
+            Self::DatagramToHost {
+                port,
+                peer,
+                len,
+                broadcast,
+            } => {
+                write!(
+                    f,
+                    "datagram of {len} bytes from module port {port} to {peer}"
+                )?;
+                if *broadcast {
+                    f.write_str(", which the module broadcast")?;
+                }
+                Ok(())
+            }
+            Self::DatagramDropped { peer, reason } => {
+                write!(f, "dropped a datagram from {peer}: {reason}")
+            }
+            Self::UdpFailed { address, error } => write!(f, "UDP on {address}: {error}"),
         }
     }
 }
@@ -300,6 +375,7 @@ pub struct VirtualLan {
     sockets: SocketSet<'static>,
     forwards: Vec<Forward>,
     connections: Vec<Connection>,
+    udp: UdpRelay,
     local_ports: RangeInclusive<u16>,
     next_port: u16,
     events: Vec<Event>,
@@ -313,6 +389,7 @@ impl fmt::Debug for VirtualLan {
             .field("dhcp", &self.dhcp)
             .field("forwards", &self.forwards.len())
             .field("connections", &self.connections.len())
+            .field("udp_forwards", &self.udp.forwards())
             .finish_non_exhaustive()
     }
 }
@@ -349,6 +426,7 @@ impl VirtualLan {
             sockets: SocketSet::new(Vec::new()),
             forwards: Vec::new(),
             connections: Vec::new(),
+            udp: UdpRelay::new(lease.router),
             local_ports: LOCAL_PORTS,
             next_port: *LOCAL_PORTS.start(),
             events: Vec::new(),
@@ -371,6 +449,23 @@ impl VirtualLan {
             module_port,
         });
         Ok(())
+    }
+
+    /// Relays datagrams that arrive at `socket` to `module_port` on the
+    /// virtual LAN, at the module's leased address or as a broadcast. The
+    /// module's datagrams back to the sender's router port return to the sender.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from making the socket non-blocking or, for a
+    /// broadcast forward, from allowing broadcasts.
+    pub fn forward_udp(
+        &mut self,
+        socket: UdpSocket,
+        module_port: u16,
+        destination: UdpDestination,
+    ) -> io::Result<()> {
+        self.udp.forward(socket, module_port, destination)
     }
 
     /// The address the module holds a lease on, if any.
@@ -407,6 +502,12 @@ impl VirtualLan {
                 LeaseChange::Expired { client } => Event::LeaseExpired { client },
             }));
         self.accept();
+        self.udp.relay_from_host(
+            &mut self.sockets,
+            self.dhcp.bound_address(),
+            now,
+            &mut self.events,
+        );
         self.relay();
         self.interface
             .poll(timestamp, &mut self.wire, &mut self.sockets);
@@ -414,6 +515,8 @@ impl VirtualLan {
         self.relay();
         self.interface
             .poll(timestamp, &mut self.wire, &mut self.sockets);
+        self.udp
+            .relay_to_host(&mut self.sockets, now, &mut self.events);
         // A queued ARP reply can let a pending reset go out on its final poll.
         self.reap_closed_sockets();
         self.deliver(station);
@@ -696,11 +799,11 @@ impl Connection {
 mod tests {
     use super::*;
     use smoltcp::phy::ChecksumCapabilities;
-    use smoltcp::socket::dhcpv4;
+    use smoltcp::socket::{dhcpv4, udp};
     use smoltcp::wire::{
         ArpOperation, ArpPacket, ArpRepr, DhcpMessageType, EthernetFrame, EthernetProtocol,
-        EthernetRepr, IpProtocol, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr,
-        TcpSeqNumber,
+        EthernetRepr, IpEndpoint, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, TcpControl,
+        TcpPacket, TcpRepr, TcpSeqNumber, UdpPacket,
     };
     use socket2::{Domain, Socket, Type};
 
@@ -708,6 +811,15 @@ mod tests {
     const REQUEST: &[u8] = b"GET /livedata.htm HTTP/1.0\r\n\r\n";
     const RESPONSE: &[u8] = b"HTTP/1.0 200 OK\r\n\r\n<title>LiveData</title>";
     const GREETING: &[u8] = b"220 ready\r\n";
+    /// The stand-in's UDP ports. Like the 4.6.2 image, it answers on
+    /// [`ANNOUNCE_PORT`] with a broadcast to the sender's port, and on
+    /// [`ECHO_PORT`] with the same bytes to the sender. A datagram to
+    /// [`ECHO_PORT`] that starts with [`FROM_OTHER`] is answered from
+    /// [`OTHER_PORT`] instead.
+    const ANNOUNCE_PORT: u16 = 25_122;
+    const ECHO_PORT: u16 = 25_124;
+    const OTHER_PORT: u16 = 40_001;
+    const FROM_OTHER: &[u8] = b"other";
 
     /// What the stand-in module's server on port 80 does.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -748,6 +860,11 @@ mod tests {
         paused: bool,
         /// Every frame the router delivered.
         heard: Vec<Vec<u8>>,
+        /// UDP sockets on [`ANNOUNCE_PORT`], [`ECHO_PORT`] and [`OTHER_PORT`].
+        udp: [SocketHandle; 3],
+        /// Each datagram the UDP sockets received: the port, the sender and
+        /// the bytes.
+        datagrams: Vec<(u16, IpEndpoint, Vec<u8>)>,
     }
 
     impl Module {
@@ -763,6 +880,13 @@ mod tests {
             );
             http.listen(80).expect("listen");
             let http = sockets.add(http);
+            let udp = [ANNOUNCE_PORT, ECHO_PORT, OTHER_PORT].map(|port| {
+                let buffer =
+                    || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0; 4096]);
+                let mut socket = udp::Socket::new(buffer(), buffer());
+                socket.bind(port).expect("bind");
+                sockets.add(socket)
+            });
             Self {
                 wire,
                 interface,
@@ -775,6 +899,36 @@ mod tests {
                 sent: 0,
                 paused: false,
                 heard: Vec::new(),
+                udp,
+                datagrams: Vec::new(),
+            }
+        }
+
+        /// Answers what the UDP sockets received.
+        fn answer_datagrams(&mut self) {
+            let [announce, echo, other] = self.udp;
+            for (handle, port) in [
+                (announce, ANNOUNCE_PORT),
+                (echo, ECHO_PORT),
+                (other, OTHER_PORT),
+            ] {
+                while let Ok((data, meta)) = self.sockets.get_mut::<udp::Socket>(handle).recv() {
+                    let (data, sender) = (data.to_vec(), meta.endpoint);
+                    self.datagrams.push((port, sender, data.clone()));
+                    let (from, to) = match port {
+                        ANNOUNCE_PORT => (
+                            announce,
+                            IpEndpoint::new(IpAddress::Ipv4(Ipv4Addr::BROADCAST), sender.port),
+                        ),
+                        ECHO_PORT if data.starts_with(FROM_OTHER) => (other, sender),
+                        ECHO_PORT => (echo, sender),
+                        _ => continue,
+                    };
+                    self.sockets
+                        .get_mut::<udp::Socket>(from)
+                        .send_slice(&data, to)
+                        .expect("send");
+                }
             }
         }
 
@@ -793,6 +947,7 @@ mod tests {
                     addresses.push(IpCidr::Ipv4(config.address)).expect("room");
                 });
             }
+            self.answer_datagrams();
             let http = self.sockets.get_mut::<tcp::Socket>(self.http);
             let mut received = Vec::new();
             while http.can_recv() {
@@ -1502,6 +1657,187 @@ mod tests {
         }
         assert_eq!(rest, 2);
         drop(clients);
+    }
+
+    /// A host socket on the loopback address and a UDP forward to `module_port`.
+    fn udp_forward(
+        setup: &mut Setup,
+        module_port: u16,
+        destination: UdpDestination,
+    ) -> (UdpSocket, SocketAddr) {
+        let forward = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let address = forward.local_addr().expect("address");
+        setup
+            .lan
+            .forward_udp(forward, module_port, destination)
+            .expect("forward");
+        let client = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        client.set_nonblocking(true).expect("non-blocking");
+        (client, address)
+    }
+
+    /// Runs the LAN until `client` receives a datagram, and returns it with its
+    /// sender.
+    fn receive_datagram(setup: &mut Setup, client: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+        let mut received = None;
+        assert!(
+            setup.run(5_000, |_, _| {
+                let mut buffer = [0; 2048];
+                if let Ok((len, from)) = client.recv_from(&mut buffer) {
+                    received = Some((buffer[..len].to_vec(), from));
+                }
+                received.is_some()
+            }),
+            "no datagram reached the host"
+        );
+        received.expect("received")
+    }
+
+    /// The destination of the last UDP frame the module heard.
+    fn last_udp_destination(module: &Module) -> (EthernetAddress, Ipv4Address, u16) {
+        module
+            .heard
+            .iter()
+            .rev()
+            .find_map(|frame| {
+                let ethernet = EthernetFrame::new_checked(&frame[..]).ok()?;
+                let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
+                (ip.next_header() == IpProtocol::Udp).then_some(())?;
+                let udp = UdpPacket::new_checked(ip.payload()).ok()?;
+                Some((ethernet.dst_addr(), ip.dst_addr(), udp.dst_port()))
+            })
+            .expect("a UDP frame")
+    }
+
+    #[test]
+    fn a_udp_forward_carries_a_datagram_to_the_module_and_its_answer_back() {
+        let mut setup = Setup::leased(Behavior::Silent);
+        let (client, forward) = udp_forward(&mut setup, ECHO_PORT, UdpDestination::Module);
+        client.send_to(b"hello", forward).expect("send");
+
+        assert_eq!(
+            receive_datagram(&mut setup, &client),
+            (b"hello".to_vec(), forward),
+            "the answer comes from the forward for the module's port"
+        );
+        let client_port = client.local_addr().expect("address").port();
+        let (port, sender, data) = &setup.module.datagrams[0];
+        assert_eq!((*port, &data[..]), (ECHO_PORT, &b"hello"[..]));
+        assert_eq!(
+            *sender,
+            IpEndpoint::new(IpAddress::Ipv4(DEFAULT_LEASE.router), client_port),
+            "the router sends from the host program's own port"
+        );
+        let destination = last_udp_destination(&setup.module);
+        assert_eq!(
+            destination,
+            (
+                EthernetAddress(MODULE_MAC),
+                DEFAULT_LEASE.address,
+                ECHO_PORT
+            )
+        );
+        let peer = client.local_addr().expect("address");
+        let events = setup.lan.take_events();
+        assert!(events.contains(&Event::DatagramToModule {
+            peer,
+            port: ECHO_PORT,
+            len: 5,
+            broadcast: false,
+        }));
+        assert!(events.contains(&Event::DatagramToHost {
+            port: ECHO_PORT,
+            peer,
+            len: 5,
+            broadcast: false,
+        }));
+    }
+
+    #[test]
+    fn a_broadcast_forward_reaches_the_module_and_its_broadcast_answer_comes_back() {
+        let mut setup = Setup::leased(Behavior::Silent);
+        let (client, forward) = udp_forward(&mut setup, ANNOUNCE_PORT, UdpDestination::Broadcast);
+        client.send_to(b"search", forward).expect("send");
+
+        assert_eq!(
+            receive_datagram(&mut setup, &client),
+            (b"search".to_vec(), forward)
+        );
+        assert_eq!(
+            last_udp_destination(&setup.module),
+            (
+                EthernetAddress::BROADCAST,
+                Ipv4Address::BROADCAST,
+                ANNOUNCE_PORT
+            )
+        );
+        let events = setup.lan.take_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::DatagramToModule {
+                broadcast: true,
+                ..
+            }
+        )));
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Event::DatagramToHost {
+                    port: ANNOUNCE_PORT,
+                    broadcast: true,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn an_answer_from_a_port_without_a_forward_comes_from_a_socket_the_host_can_answer() {
+        let mut setup = Setup::leased(Behavior::Silent);
+        let (client, forward) = udp_forward(&mut setup, ECHO_PORT, UdpDestination::Module);
+        client.send_to(b"other port", forward).expect("send");
+        let (data, from) = receive_datagram(&mut setup, &client);
+        assert_eq!(data, b"other port");
+        assert_ne!(
+            from, forward,
+            "a separate socket for module port {OTHER_PORT}"
+        );
+        assert_eq!(from.ip(), forward.ip());
+
+        client.send_to(b"answer", from).expect("send");
+        assert!(setup.run(5_000, |_, module| {
+            module
+                .datagrams
+                .iter()
+                .any(|(port, _, data)| *port == OTHER_PORT && data == b"answer")
+        }));
+    }
+
+    #[test]
+    fn a_datagram_before_the_lease_or_too_long_for_a_frame_is_dropped() {
+        let mut setup = Setup::new(Behavior::Silent);
+        // A paused station sends nothing, so it can't take its lease before the
+        // relay reads the datagram.
+        setup.module.paused = true;
+        let (client, forward) = udp_forward(&mut setup, ECHO_PORT, UdpDestination::Module);
+        let peer = client.local_addr().expect("address");
+        client.send_to(b"early", forward).expect("send");
+        let dropped = |lan: &mut VirtualLan, why: &str| {
+            lan.take_events().iter().any(|event| {
+                matches!(event, Event::DatagramDropped { reason, peer: from }
+                    if reason.contains(why) && *from == peer)
+            })
+        };
+        assert!(setup.run(1_000, |lan, _| dropped(lan, "no address")));
+
+        setup.module.paused = false;
+        assert!(setup.run(20_000, |lan, _| lan.leased_address().is_some()));
+        client
+            .send_to(&[0; MAX_FRAME - 14 - 20 - 8 + 1], forward)
+            .expect("send");
+        assert!(setup.run(1_000, |lan, _| dropped(lan, "one Ethernet frame")));
+        assert!(setup.module.datagrams.is_empty());
     }
 
     #[test]

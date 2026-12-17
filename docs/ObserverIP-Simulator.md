@@ -1,6 +1,6 @@
 # ObserverIP simulator
 
-`observerip-sim` runs the unmodified ObserverIP 4.6.2 image, instruction by instruction, on a model of the ASIX AX11015. It boots from reset, prints the firmware console, stores and reloads the module configuration, and reaches the firmware's main loop. With `--forward`, the module joins a [virtual LAN](#networking), takes a DHCP lease and serves its web pages to a browser on the host. The RF receiver and firmware updates are not modeled, so the live data page shows no sensor readings.
+`observerip-sim` runs the unmodified ObserverIP 4.6.2 image, instruction by instruction, on a model of the ASIX AX11015. It boots from reset, prints the firmware console, stores and reloads the module configuration, and reaches the firmware's main loop. With `--forward`, the module joins a [virtual LAN](#networking), takes a DHCP lease and serves its web pages to a browser on the host. With `--forward-udp`, host programs such as the `observerip` CLI reach its ASIX UDP ports. The RF receiver and firmware updates are not modeled, so the live data page shows no sensor readings.
 
 The model uses the [ASIX AX11015 datasheet (v1.09)](https://www.asix.com.tw/en/support/download/file/987) and the image itself as references. Some startup accesses use the register stubs described below. An unsupported access outside those stubs stops the run with the instruction address and the resource involved.
 
@@ -47,11 +47,13 @@ The upgrade checks the entire 16 KiB boot sector against the two known earlier s
 
 | Option | Effect |
 | --- | --- |
-| `--max-instructions N` | Stop after N retired instructions (default 100,000,000, or no limit with `--forward`). Interrupt entry uses clocks and does not count against this limit. |
+| `--max-instructions N` | Stop after N retired instructions (default 100,000,000, or no limit with `--forward` or `--forward-udp`). Interrupt entry uses clocks and does not count against this limit. |
 | `--clock-mhz 25\|50\|100` | The SYSCK_SEL pins (default 100) |
 | `--boot-image PATH` | Use a real boot loader below `0x6000` instead of the built-in shim |
 | `--break ADDR`, `--trace N` | Stop before ADDR and print the last N executed instructions or interrupt entries with registers |
 | `--forward [HOST:]PORT:MODULE_PORT` | Attach the module to the virtual LAN and forward TCP connections to HOST:PORT (HOST defaults to `127.0.0.1`; brackets for IPv6) to MODULE_PORT on the module. Repeatable. Port 0 picks a free port, which the first stderr line reports. Keeps the run to real time. |
+| `--forward-udp [HOST:]PORT:MODULE_PORT[:broadcast]` | Attach the module to the virtual LAN and relay datagrams sent to HOST:PORT to MODULE_PORT on the module, at its leased address or, with `:broadcast`, at `255.255.255.255`. The module's answers come back to the sender. Repeatable. See [UDP forwards](#udp-forwards). Keeps the run to real time. |
+| `--lan ROUTER/PREFIX` | The virtual router's address and prefix (default `192.168.0.1/24`). The module's lease is host 100 of that network. Only private (RFC 1918) and benchmarking (`198.18.0.0/15`) networks are accepted. |
 | `--mac XX-XX-XX-XX-XX-XX` | The MAC address the module finds in MACAR, written in the order its octets go on the wire (default all zero). See [The MAC address](#the-mac-address). |
 | `--receive-ring-end skip\|fault\|drop\|halt` | What the TOE does with a received packet that does not fit before the end of its receive ring (default `skip`). See [The receive ring end](#the-receive-ring-end). |
 
@@ -154,17 +156,38 @@ The datasheet does not say how soon a SW_RBT write takes effect. Applied at once
 
 ### The virtual LAN
 
-`--forward` connects the module's MAC to a two-port virtual switch. On the other port is a virtual router built from [smoltcp](https://github.com/smoltcp-rs/smoltcp):
+`--forward` or `--forward-udp` connects the module's MAC to a two-port virtual switch. On the other port is a virtual router built from [smoltcp](https://github.com/smoltcp-rs/smoltcp):
 
 | Virtual router | Value |
 | --- | --- |
-| Address | `192.168.0.1/24`, the image's default gateway, hardware address `02-00-00-00-00-01` |
-| DHCP | Leases `192.168.0.100` for 24 hours of simulated time to the first client, with subnet mask, router and DNS server (the router itself). Renewals extend the lease; without one it expires, and forwarding stops until the module leases again. An ACK to a client that already has its address goes to that address; other replies are broadcast. |
-| Services | ARP and ping. Nothing listens on port 53, so the image's DNS queries go unanswered. |
+| Address | `192.168.0.1/24`, the image's default gateway, or the `--lan` address. Hardware address `02-00-00-00-00-01` |
+| DHCP | Leases `192.168.0.100` (host 100 of the `--lan` network) for 24 hours of simulated time to the first client, with subnet mask, router and DNS server (the router itself). Renewals extend the lease; without one it expires, and forwarding stops until the module leases again. An ACK to a client that already has its address goes to that address; other replies are broadcast. |
+| Services | ARP and ping. Nothing listens on port 53, so the image's DNS queries go unanswered. A UDP datagram to a router port that no forward uses gets an ICMP port unreachable, unless it went to a broadcast address. |
 | Uplink | None. Frames for any other address go nowhere, so uploads never leave the host. |
 | Port forwards | Each host connection to a forwarded port becomes a virtual router connection to the module. Each direction closes on its own: a side that has finished sending still receives, and its FIN reaches the other side once the bytes before it have. When either side resets, the router attempts to reset the other. After 30 s without a packet from the module, the router aborts the connection and attempts to reset it. A router socket is freed once the router is done with the host connection and smoltcp is done with the socket. A closed one whose reset is still pending is freed once the reset goes out, or after 1 s of simulated time if it can't, because the module isn't answering ARP. Each forwarded port accepts up to 8 connections per poll. |
+| UDP forwards | See [UDP forwards](#udp-forwards). |
 
 The LAN polls once per millisecond of simulated time and uses the simulated clock for its TCP timers. The run sleeps whenever simulated time gets more than 5 ms ahead of real time, so the firmware's timeouts match the browser's. A run that falls more than 5 ms behind, because it cannot keep up or the computer is busy, carries on from there. It does not run faster than real time to catch up, which would shorten the delays that host programs measure. Each ended connection's line on stderr gives how long it lasted in simulated time, from when the router accepted it until both sides had finished sending or it was reset. "Closed" means the router shut down the write half of its connection to the host after the module's FIN, so the host reads EOF, and queued the host's FIN toward the module. The host's last bytes and its FIN may not have gone out to the module yet, or been acknowledged.
+
+### UDP forwards
+
+`--forward-udp` binds a host UDP socket and relays each datagram that arrives there into the LAN, from the router to the module port: at the module's leased address, or at `255.255.255.255` in a frame to every station with `:broadcast`. Before the module has its lease, the router drops host datagrams and says so on stderr. It also drops one too long for a single Ethernet frame, because it doesn't fragment.
+
+The router sends each host program's datagrams from a router port of its own: the program's own source port, unless another host program already has it, and otherwise a free port from 49152 up. A datagram the module sends to that router port, unicast or broadcast, goes back to that program. It leaves the host from the forward for the module port it came from, so the program sees the module's own port, as it would on a LAN. If the module answers from a port with no forward, the relay opens a host socket on that port at the same host address, or on a free port if that one is taken, and the program's datagrams to it go to that module port. A program's router port is freed after 120 s of simulated time with no datagram either way. Each host socket hands the router at most 32 datagrams per poll.
+
+The image answers a Search with a broadcast to the request's source port (see the [UDP reference](ObserverIP-UDP-Reference.md#asix-discovery)), so the CLI's discovery works through `--forward-udp` alone. The CLI also sends its Upgrade request to the address inside that reply, and gives its own address to the module as the TFTP server. To run it against the simulator, the virtual LAN has to be reachable at its own addresses from the host. On macOS, mirror it on `198.18.0.0/24` with two loopback aliases, which last until the next restart:
+
+```sh
+sudo ifconfig lo0 alias 198.18.0.1/32
+sudo ifconfig lo0 alias 198.18.0.100/32
+target/release/observerip-sim run WH26x2_v4.6.2_0xB064B0E2.bin --mac 00-0E-C6-00-00-01 \
+    --lan 198.18.0.1/24 \
+    --forward-udp 198.18.0.100:25122:25122:broadcast \
+    --forward-udp 198.18.0.100:25124:25124
+observerip discover --broadcast 198.18.0.100
+```
+
+Never point the CLI at the default `192.168.0.100` from the host: that address may belong to a device on a real LAN.
 
 ### What the image does
 
@@ -270,6 +293,8 @@ OBSERVERIP_FIRMWARE=/path/to/WH26x2_v4.6.2_0xB064B0E2.bin \
 | `firmware_boot` | Executes the main-loop back edge and verifies a UART interrupt trace. Cold and warm CLI boots at 25, 50, and 100 MHz reach service initialization, accept saved configuration on the second boot, and preserve the loaded firmware bytes. After a watchdog reset at 25 and 100 MHz, the image reboots once and returns to its main loop with the watchdog armed and WTRF clear. |
 | `ucsim_lockstep` | From the firmware's FLAT entry, compares PC, the active R0–R7 bank, A, B, SP, both DPTRs, and PSW excluding parity against µCsim 0.9.9's DS390F model after each of 169,357 instructions. Compares internal RAM and xDATA at the handoff, then checks the simulator's jump to `0x02D8EC`. |
 | `ucsim_differential` | 40 seeds of random instruction sequences match µCsim step by step |
+| `asix_udp` | An in-process boot with `--mac 00-0E-C6-00-00-01` answers each Search, unicast or broadcast and from source port 25120 or 40000, with one broadcast from port 25122 to the request's source port. Its payload equals `tests/fixtures/search-reply-4.6.2.bin`, which the CLI's own tests also read. |
+| `asix_cli` | The workspace's `observerip` CLI against an `observerip-sim run` on the `198.18.0.0/24` mirror (needs the two host addresses above; on Linux, add them to `lo` in a network namespace of your own, such as `unshare -rn`). `discover` prints `00:0E:C6:00:00:01`, `198.18.0.100` and an empty name. `update` sends its 164-byte request, the image answers it with identifier 0x06 to port 25125, reboots by software and comes back up, and the CLI hears no TFTP read request, because the built-in shim has no loader. The `update` case binds UDP 69 on `198.18.0.1`, which macOS allows only to root, and fails with instructions otherwise. To run it there, build the CLI and the test binary as yourself, then run only the test binary as root with `OBSERVERIP_CLI` naming the CLI, so that no Cargo runs as root. |
 | `livedata` | A cold boot with `--forward 127.0.0.1:0:80` and `--mac` takes the DHCP lease under that address and serves the whole of `/livedata.htm`, ending in `</html>`, with the `CurrTime` field. `img/1.jpg`, `axcss0.css` and `axjs0.js` match the image's own bytes, and ten 1200-byte requests are each served whole. An in-process run stores frames that the image ignores until a 1200-byte request cannot fit before the end of the receive ring. With `skip`, the TOE writes a skip record and the page is served whole. With `fault`, the run stops at that request. Two more in-process runs filter the TCP segments the router sends the image, so each shows one trigger of the stop after a watchdog reset (see [Open questions](#open-questions)). In the first, the reset comes while three clients keep requesting the page. After it, only segments of connections the image has not seen reach it. The image reboots once. Right after the reboot, before the run goes on, the test opens one more connection, so the router always has a connection the image has not seen to forward while the image waits for DHCP. The rebooted image takes only those connections' SYNs and stops at a TCP transmit record of length 0 before its DHCP request completes. No page is served from a connection accepted after the reset. In the second, the test holds the router's FIN on a page's connection back from the image, then resets it while that FIN awaits acknowledgment. Only the FIN's retransmissions reach the rebooted image, and the run stops the same way. A synthetic program, which needs no image, checks that the in-process harness keeps the console output and the reset of a step that faults between LAN polls. |
 
 The lockstep tests need `ucsim_51` from SDCC. The [µCsim probe](ObserverIP-uCsim-POC.md) reports 169,358 instructions because µCsim counts the breakpoint hit as an instruction.

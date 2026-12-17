@@ -1,0 +1,251 @@
+//! The stock image on a [`Machine`] and a [`VirtualLan`] in this process, for
+//! tests that put frames on the module's wire themselves and read what the
+//! module sends. Unlike a `--forward` run it does not keep to real time: no
+//! host program waits on it.
+
+#![allow(
+    dead_code,
+    reason = "each integration test binary uses a different subset"
+)]
+
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::time::Duration;
+
+use observerip_sim::board::{Board, Reset, SystemClock};
+use observerip_sim::boot::BootRegion;
+use observerip_sim::image::FirmwareImage;
+use observerip_sim::machine::Machine;
+use observerip_sim::net::{self, DEFAULT_LEASE, ROUTER_MAC, VirtualLan};
+use observerip_sim::periph::mac::Delivery;
+use smoltcp::phy::ChecksumCapabilities;
+use smoltcp::wire::{
+    EthernetAddress, EthernetFrame, EthernetProtocol, EthernetRepr, IpAddress, IpProtocol,
+    Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr,
+};
+
+/// The console line the image prints once its services are up.
+pub const READY: &str = "init_parameter_rf31 OK!";
+
+/// A vendor-style address (ASIX's `00-0E-C6` prefix) for the module.
+pub const MODULE_MAC: [u8; 6] = [0x00, 0x0E, 0xC6, 0x00, 0x00, 0x01];
+
+/// A frame the module sent, and when, on the station's clock.
+#[derive(Debug, Clone)]
+pub struct Sent {
+    pub at: Duration,
+    pub frame: Vec<u8>,
+}
+
+/// A UDP datagram in an Ethernet frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Datagram {
+    pub ethernet_destination: EthernetAddress,
+    pub source: SocketAddrV4,
+    pub destination: SocketAddrV4,
+    pub payload: Vec<u8>,
+}
+
+impl Datagram {
+    /// The UDP datagram `frame` carries, if it is an untagged IPv4 UDP frame.
+    pub fn parse(frame: &[u8]) -> Option<Self> {
+        let ethernet = EthernetFrame::new_checked(frame).ok()?;
+        (ethernet.ethertype() == EthernetProtocol::Ipv4).then_some(())?;
+        let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
+        (ip.next_header() == IpProtocol::Udp).then_some(())?;
+        let udp = UdpPacket::new_checked(ip.payload()).ok()?;
+        Some(Self {
+            ethernet_destination: ethernet.dst_addr(),
+            source: SocketAddrV4::new(ip.src_addr(), udp.src_port()),
+            destination: SocketAddrV4::new(ip.dst_addr(), udp.dst_port()),
+            payload: udp.payload().to_vec(),
+        })
+    }
+
+    /// An Ethernet frame from the router carrying `payload`, padded to the
+    /// minimum frame length.
+    pub fn frame(
+        ethernet_destination: EthernetAddress,
+        source: SocketAddrV4,
+        destination: SocketAddrV4,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let udp = UdpRepr {
+            src_port: source.port(),
+            dst_port: destination.port(),
+        };
+        let ip = Ipv4Repr {
+            src_addr: *source.ip(),
+            dst_addr: *destination.ip(),
+            next_header: IpProtocol::Udp,
+            payload_len: udp.header_len() + payload.len(),
+            hop_limit: 64,
+        };
+        let ethernet = EthernetRepr {
+            src_addr: EthernetAddress(ROUTER_MAC),
+            dst_addr: ethernet_destination,
+            ethertype: EthernetProtocol::Ipv4,
+        };
+        let checksums = ChecksumCapabilities::default();
+        let len = ethernet.buffer_len() + ip.buffer_len() + udp.header_len() + payload.len();
+        let mut buffer = vec![0; len.max(60)];
+        let mut frame = EthernetFrame::new_unchecked(&mut buffer[..]);
+        ethernet.emit(&mut frame);
+        let mut packet = Ipv4Packet::new_unchecked(frame.payload_mut());
+        ip.emit(&mut packet, &checksums);
+        udp.emit(
+            &mut UdpPacket::new_unchecked(packet.payload_mut()),
+            &IpAddress::Ipv4(*source.ip()),
+            &IpAddress::Ipv4(*destination.ip()),
+            payload.len(),
+            |buffer| buffer.copy_from_slice(payload),
+            &checksums,
+        );
+        buffer
+    }
+}
+
+/// The module's side of the wire, recording what the module sends.
+struct Tap<'a> {
+    board: &'a mut Board,
+    sent: &'a mut Vec<Sent>,
+    now: Duration,
+}
+
+impl net::Station for Tap<'_> {
+    fn take_transmitted_frames(&mut self) -> Vec<Vec<u8>> {
+        let frames = self.board.take_transmitted_frames();
+        let now = self.now;
+        self.sent.extend(frames.iter().map(|frame| Sent {
+            at: now,
+            frame: frame.clone(),
+        }));
+        frames
+    }
+
+    fn receive_frame(&mut self, frame: &[u8]) -> Delivery {
+        self.board.receive_frame(frame)
+    }
+}
+
+pub struct Station {
+    pub machine: Machine,
+    pub lan: VirtualLan,
+    next_poll: u64,
+    pub console: String,
+    pub resets: Vec<(Duration, Reset)>,
+    pub sent: Vec<Sent>,
+}
+
+impl Station {
+    pub const CLOCK: SystemClock = SystemClock::Mhz100;
+    /// Clocks per millisecond of simulated time, the LAN's poll interval.
+    const POLL_CLOCKS: u64 = 100_000;
+    /// Simulated time the image may take to boot and lease its address.
+    pub const BOOT_LIMIT: Duration = Duration::from_secs(30);
+
+    /// Boots `image` with the built-in shim and `mac` in MACAR on a LAN with
+    /// the default lease, until its services are up and it holds the lease.
+    pub fn boot(image: &FirmwareImage, mac: [u8; 6]) -> Self {
+        let mut board = Board::new(
+            image.flash_contents(&BootRegion::Synthetic.bytes()),
+            Self::CLOCK,
+        );
+        board.set_mac_address(mac);
+        let mut station = Self {
+            machine: Machine::new(board),
+            lan: VirtualLan::new(DEFAULT_LEASE),
+            next_poll: 0,
+            console: String::new(),
+            resets: Vec::new(),
+            sent: Vec::new(),
+        };
+        station.run_until("services and lease", Self::BOOT_LIMIT, |station| {
+            station.console.contains(READY) && station.lan.leased_address().is_some()
+        });
+        station
+    }
+
+    /// The module's leased address.
+    pub fn address(&self) -> Ipv4Addr {
+        self.lan
+            .leased_address()
+            .expect("the module holds its lease")
+    }
+
+    /// Simulated time since power-on.
+    pub fn now(&self) -> Duration {
+        Duration::from_nanos(self.machine.cpu().clocks() * 1_000_000_000 / Self::CLOCK.hz())
+    }
+
+    /// Runs one step, polling the LAN once per millisecond of simulated time.
+    pub fn step(&mut self) {
+        let result = self.machine.step();
+        if let Some(reset) = self.machine.take_reset() {
+            self.resets.push((self.now(), reset));
+        }
+        if let Err(error) = result {
+            self.drain_console();
+            panic!("{error} {}", self.report());
+        }
+        let clocks = self.machine.cpu().clocks();
+        if clocks < self.next_poll {
+            return;
+        }
+        self.next_poll = clocks + Self::POLL_CLOCKS;
+        let now = self.now();
+        let mut tap = Tap {
+            board: self.machine.board_mut(),
+            sent: &mut self.sent,
+            now,
+        };
+        self.lan.poll(now, &mut tap);
+        self.lan.take_events();
+        self.drain_console();
+    }
+
+    fn drain_console(&mut self) {
+        let output = self.machine.board_mut().uart0_mut().take_output();
+        self.console.push_str(&String::from_utf8_lossy(&output));
+    }
+
+    /// Runs for `duration` of simulated time.
+    pub fn run_for(&mut self, duration: Duration) {
+        let end = self.now() + duration;
+        while self.now() < end {
+            self.step();
+        }
+    }
+
+    /// Runs until `done`, failing after `limit` of simulated time.
+    pub fn run_until(&mut self, what: &str, limit: Duration, mut done: impl FnMut(&Self) -> bool) {
+        let end = self.now() + limit;
+        while !done(self) {
+            assert!(self.now() < end, "no {what} {}", self.report());
+            self.step();
+        }
+    }
+
+    /// Offers `frame` to the module's MAC.
+    pub fn inject(&mut self, frame: &[u8]) -> Delivery {
+        self.machine.board_mut().receive_frame(frame)
+    }
+
+    /// The UDP datagrams the module sent since `since`.
+    pub fn datagrams_since(&self, since: Duration) -> Vec<Datagram> {
+        self.sent
+            .iter()
+            .filter(|sent| sent.at >= since)
+            .filter_map(|sent| Datagram::parse(&sent.frame))
+            .collect()
+    }
+
+    /// What happened so far, for a failure message.
+    pub fn report(&self) -> String {
+        format!(
+            "after {:?}; resets {:?}; console:\n{}",
+            self.now(),
+            self.resets,
+            self.console
+        )
+    }
+}
