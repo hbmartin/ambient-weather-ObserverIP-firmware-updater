@@ -27,6 +27,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -53,6 +54,10 @@ const CLI_LIMIT: Duration = Duration::from_secs(90);
 /// How long the CLI may keep running once the peer is done with it.
 const CLI_GRACE: Duration = Duration::from_secs(5);
 const TFTP_PORT: u16 = 69;
+/// The signal [`Child::kill`] sends.
+const SIGKILL: i32 = 9;
+/// How the CLI's stderr ends while it waits for a read request.
+const WAITING: &str = "Waiting for a new read request (Ctrl-C to stop).\n";
 const GUIDANCE: &str = "Confirm the requester is the module you selected before pressing its reset button. After it restarts, run observerip discover and check the firmware version in its web interface.\n";
 
 /// Where the peer and the CLI are, and how to start the CLI.
@@ -135,10 +140,10 @@ fn module(mac: [u8; 6], address: Ipv4Addr, name: &'static str) -> Module {
     Module { mac, address, name }
 }
 
-/// How a CLI run ended.
+/// How a CLI run ended, judged from its reaped status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Termination {
-    /// It exited on its own.
+    /// It exited on its own, or a signal other than the runner's ended it.
     Exited,
     /// The runner killed it, still running [`CLI_GRACE`] after the peer was
     /// done.
@@ -243,16 +248,23 @@ impl Running {
             .is_none()
     }
 
-    /// Kills the child if it is still running, and returns its output and how
-    /// it ended: [`Termination::Exited`] if it had, otherwise `reason`.
+    /// Kills the child if it is still running, reaps it, and returns its
+    /// output and how it ended: `reason` if the runner's SIGKILL ended it,
+    /// otherwise [`Termination::Exited`], also when it exited between the
+    /// check and the kill.
     fn finish(&mut self, reason: Termination) -> (Output, Termination) {
-        let termination = if self.running() {
-            let _ = self.child.kill();
+        let killed = self.running();
+        if killed {
+            // A child that has exited but is not yet reaped takes the signal
+            // without error, so any error here is the runner's own.
+            self.child.kill().expect("killing observerip");
+        }
+        let status = self.child.wait().expect("reaping observerip");
+        let termination = if killed && status.signal() == Some(SIGKILL) {
             reason
         } else {
             Termination::Exited
         };
-        let status = self.child.wait().expect("reaping observerip");
         let join = |reader: &mut Option<JoinHandle<Vec<u8>>>| {
             reader
                 .take()
@@ -788,11 +800,15 @@ fn update_reports_completion_only_after_every_byte_through_an_impaired_link() {
             "seed {seed}: the client received no DATA: {report:?}"
         );
         if !reported {
-            // No session ended with the CLI's exit, and the CLI was still
+            // No session ended with the CLI's exit, and the CLI was back
             // waiting for a read request when the test stopped it.
             assert_eq!(
                 termination,
                 Termination::StoppedAfterPeer,
+                "seed {seed}: {output:?}"
+            );
+            assert!(
+                text(&output.stderr).ends_with(WAITING),
                 "seed {seed}: {output:?}"
             );
             assert_eq!(report.stops.len(), report.sessions.len(), "seed {seed}");
@@ -847,6 +863,11 @@ fn update_serves_a_fresh_request_after_the_last_ack_and_the_drop_are_lost() {
     }
     let relayed = &report.relayed[0];
     assert!(relayed.final_acknowledged, "{relayed:?}");
+    assert_eq!(
+        relayed.lost_error.as_deref(),
+        Some(DROP_SESSION),
+        "the proxy lost the Drop session ERROR"
+    );
     assert_eq!(termination, Termination::Exited);
     let (first, second) = (unresolved.requester, fresh.requester);
     assert_output(
@@ -864,7 +885,8 @@ fn update_serves_a_fresh_request_after_the_last_ack_and_the_drop_are_lost() {
 
 /// A client that writes its file only after it acknowledged the last block,
 /// as U-Boot's driver does, keeps running after the CLI exits, and its file
-/// holds every byte.
+/// holds every byte. The client waits for the CLI's exit before it writes, so
+/// the write comes after it on every run.
 #[test]
 #[ignore = "runs curl and binds UDP 69: run as root on macOS, or on Linux under scripts/netns-run.sh"]
 fn update_waits_for_a_client_that_writes_after_its_last_ack() {
@@ -880,7 +902,7 @@ fn update_waits_for_a_client_that_writes_after_its_last_ack() {
         &network,
         vec![module(TARGET, network.peer, "Backyard")],
         Script::Client {
-            command: r#"curl --disable --silent --show-error --output part "tftp://$1:$2/peer-request.bin" && sleep 2 && mv part "$3""#.to_owned(),
+            command: r#"curl --disable --noproxy '*' --silent --show-error --output part "tftp://$1:$2/peer-request.bin" && while [ ! -e "$4" ]; do sleep 0.05; done && mv part "$3""#.to_owned(),
             directory: run_directory(),
             relay: true,
             limit: Duration::from_secs(30),
@@ -903,20 +925,22 @@ fn update_waits_for_a_client_that_writes_after_its_last_ack() {
 
 /// TFTP clients by name, as `sh -c` commands run in a directory of their
 /// own: `$1` is the server's address, `$2` its port and `$3` the file to
-/// write, a plain name in that directory. curl starts with `--disable`, so
-/// that no `.curlrc` changes what it asks for.
+/// write, a plain name in that directory; `$4` names a file that appears once
+/// the CLI has exited. curl starts with `--disable`, so that no `.curlrc`
+/// changes what it asks for, then `--noproxy '*'`, so that no proxy variable
+/// sends it elsewhere.
 const CLIENTS: &[(&str, &str)] = &[
     (
         "curl",
-        r#"curl --disable --silent --show-error --output "$3" "tftp://$1:$2/peer-request.bin""#,
+        r#"curl --disable --noproxy '*' --silent --show-error --output "$3" "tftp://$1:$2/peer-request.bin""#,
     ),
     (
         "curl-no-options",
-        r#"curl --disable --silent --show-error --tftp-no-options --output "$3" "tftp://$1:$2/peer-request.bin""#,
+        r#"curl --disable --noproxy '*' --silent --show-error --tftp-no-options --output "$3" "tftp://$1:$2/peer-request.bin""#,
     ),
     (
         "curl-blksize-1024",
-        r#"curl --disable --silent --show-error --tftp-blksize 1024 --output "$3" "tftp://$1:$2/peer-request.bin""#,
+        r#"curl --disable --noproxy '*' --silent --show-error --tftp-blksize 1024 --output "$3" "tftp://$1:$2/peer-request.bin""#,
     ),
     (
         "tftp-hpa",
@@ -961,9 +985,40 @@ const CLIENTS: &[(&str, &str)] = &[
 enum Asks {
     /// No TFTP options at all.
     Nothing,
-    /// At least these options (RFC 2347), in any order: a value of `None`
-    /// takes any value.
-    AtLeast(&'static [(&'static str, Option<&'static str>)]),
+    /// At least these options (RFC 2347), in any order.
+    AtLeast(&'static [(&'static str, Value)]),
+}
+
+/// The value an option must carry.
+#[derive(Clone, Copy, Debug)]
+enum Value {
+    Exact(&'static str),
+    /// A whole number of seconds from 1 to 255, in decimal (RFC 2349).
+    Seconds,
+}
+
+impl Value {
+    fn accepts(self, sent: &str) -> bool {
+        match self {
+            Self::Exact(value) => sent == value,
+            Self::Seconds => {
+                !sent.is_empty()
+                    && sent.bytes().all(|byte| byte.is_ascii_digit())
+                    && sent
+                        .parse::<u16>()
+                        .is_ok_and(|seconds| (1..=255).contains(&seconds))
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Value {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exact(value) => formatter.write_str(value),
+            Self::Seconds => formatter.write_str("1 to 255 seconds"),
+        }
+    }
 }
 
 impl Asks {
@@ -976,11 +1031,11 @@ impl Asks {
                 let missing: Vec<String> = required
                     .iter()
                     .filter(|(option, value)| {
-                        !options.iter().any(|(name, sent)| {
-                            name == option && value.is_none_or(|value| sent == value)
-                        })
+                        !options
+                            .iter()
+                            .any(|(name, sent)| name == option && value.accepts(sent))
                     })
-                    .map(|(option, value)| format!("{option}={}", value.unwrap_or("any")))
+                    .map(|(option, value)| format!("{option}={value}"))
                     .collect();
                 (!missing.is_empty())
                     .then(|| format!("options {options:?}, missing {}", missing.join(", ")))
@@ -996,45 +1051,55 @@ fn expected_options(client: &str) -> Option<Asks> {
     match client {
         "curl-no-options" | "tftp-hpa" | "atftp" => Some(Asks::Nothing),
         "curl" => Some(Asks::AtLeast(&[
-            ("tsize", Some("0")),
-            ("blksize", Some("512")),
-            ("timeout", None),
+            ("tsize", Value::Exact("0")),
+            ("blksize", Value::Exact("512")),
+            ("timeout", Value::Seconds),
         ])),
         "curl-blksize-1024" => Some(Asks::AtLeast(&[
-            ("tsize", Some("0")),
-            ("blksize", Some("1024")),
-            ("timeout", None),
+            ("tsize", Value::Exact("0")),
+            ("blksize", Value::Exact("1024")),
+            ("timeout", Value::Seconds),
         ])),
-        "atftp-blksize-1024" => Some(Asks::AtLeast(&[("blksize", Some("1024"))])),
-        "atftp-tsize" | "busybox" => Some(Asks::AtLeast(&[("tsize", Some("0"))])),
+        "atftp-blksize-1024" => Some(Asks::AtLeast(&[("blksize", Value::Exact("1024"))])),
+        "atftp-tsize" | "busybox" => Some(Asks::AtLeast(&[("tsize", Value::Exact("0"))])),
         "busybox-blksize-1024" => Some(Asks::AtLeast(&[
-            ("blksize", Some("1024")),
-            ("tsize", Some("0")),
+            ("blksize", Value::Exact("1024")),
+            ("tsize", Value::Exact("0")),
         ])),
         _ => None,
     }
 }
 
-/// The options in a read request, as name and value pairs.
-fn request_options(request: &[u8]) -> Vec<(String, String)> {
-    let fields: Vec<String> = request
-        .get(2..)
-        .unwrap_or_default()
+/// The options in a read request (RFC 2347), as name and value pairs, with
+/// the names in lowercase: option names are case-insensitive.
+///
+/// # Errors
+///
+/// A request that is not a read request, does not end with a NUL, or names
+/// an option without a value.
+fn request_options(request: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let body = request
+        .strip_prefix(&[0, 1])
+        .ok_or_else(|| format!("not a read request: {request:02x?}"))?;
+    let body = body
+        .strip_suffix(&[0])
+        .ok_or_else(|| format!("no final NUL: {request:02x?}"))?;
+    let fields: Vec<String> = body
         .split(|&byte| byte == 0)
         .map(|field| String::from_utf8_lossy(field).into_owned())
         .collect();
-    // Filename, mode, then name and value pairs, before the final NUL.
-    fields
-        .get(2..fields.len().saturating_sub(1))
-        .unwrap_or_default()
-        .chunks(2)
-        .map(|pair| {
-            (
-                pair[0].to_ascii_lowercase(),
-                pair.get(1).cloned().unwrap_or_default(),
-            )
-        })
-        .collect()
+    // The filename and mode, then name and value pairs.
+    let [_, _, options @ ..] = &fields[..] else {
+        return Err(format!("no filename and mode: {request:02x?}"));
+    };
+    let (pairs, dangling) = options.as_chunks::<2>();
+    if let [name] = dangling {
+        return Err(format!("option {name:?} has no value"));
+    }
+    Ok(pairs
+        .iter()
+        .map(|[name, value]| (name.to_ascii_lowercase(), value.clone()))
+        .collect())
 }
 
 /// Runs each TFTP client named in `OBSERVERIP_INTEROP_CLIENTS`, or the command
@@ -1080,9 +1145,9 @@ fn tftp_clients_fetch_every_byte() {
         for len in [IMAGE_LEN, 2 * 512] {
             let Updated {
                 output,
+                termination,
                 report,
                 image,
-                ..
             } = update_image(
                 &network,
                 vec![module(TARGET, network.peer, "Backyard")],
@@ -1100,7 +1165,8 @@ fn tftp_clients_fetch_every_byte() {
             let final_acknowledged = relayed.map(|relayed| relayed.final_acknowledged);
             let options = relayed
                 .and_then(|relayed| relayed.request.as_deref())
-                .map(request_options);
+                .map(request_options)
+                .transpose();
             let reported = text(&output.stdout).starts_with("Transfer complete");
             let fetched = client.bytes.as_deref() == Some(&image[..]);
             let wrote = match &client.bytes {
@@ -1108,10 +1174,14 @@ fn tftp_clients_fetch_every_byte() {
                 Some(bytes) if fetched => format!("every byte ({})", bytes.len()),
                 Some(bytes) => format!("{} bytes, not the image", bytes.len()),
             };
-            let cli = match output.status.code() {
-                Some(0) if reported => "Transfer complete".to_owned(),
-                Some(code) => format!("exit {code}"),
-                None => "still waiting, stopped".to_owned(),
+            let cli = match (termination, output.status.code()) {
+                (Termination::Exited, Some(0)) if reported => "Transfer complete".to_owned(),
+                (Termination::Exited, Some(code)) => format!("exit {code}"),
+                (Termination::Exited, None) => format!("{}", output.status),
+                (Termination::StoppedAfterPeer, _) => {
+                    "still running, stopped after the peer".to_owned()
+                }
+                (Termination::TimedOut, _) => "still running at its limit".to_owned(),
             };
             let exit = client
                 .status
@@ -1124,9 +1194,19 @@ fn tftp_clients_fetch_every_byte() {
                 Some(true) => "seen",
                 Some(false) => "missing",
             };
+            let asked = match &options {
+                Ok(None) => "not relayed".to_owned(),
+                Ok(Some(options)) if options.is_empty() => "none".to_owned(),
+                Ok(Some(options)) => options
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                Err(_) => "malformed".to_owned(),
+            };
             writeln!(
                 table,
-                "{name}\t{len}\t{exit}\t{wrote}\t{last_ack}\t{cli}\t{options:?}"
+                "{name}\t{len}\t{exit}\t{wrote}\t{last_ack}\t{cli}\t{asked}"
             )
             .unwrap();
             if !succeeded {
@@ -1149,10 +1229,20 @@ fn tftp_clients_fetch_every_byte() {
                     "{name}, {len} bytes: the CLI changed its transfer ID"
                 ));
             }
-            if let Some(expected) = expected_options(name)
-                && let Some(mismatch) = expected.mismatch(&options.clone().unwrap_or_default())
-            {
-                failures.push(format!("{name}, {len} bytes: {mismatch}"));
+            match &options {
+                Err(error) => {
+                    failures.push(format!(
+                        "{name}, {len} bytes: a malformed read request: {error}"
+                    ));
+                }
+                Ok(options) => {
+                    if let Some(expected) = expected_options(name)
+                        && let Some(mismatch) =
+                            expected.mismatch(options.as_deref().unwrap_or_default())
+                    {
+                        failures.push(format!("{name}, {len} bytes: {mismatch}"));
+                    }
+                }
             }
             if reported && !fetched {
                 failures.push(format!(
@@ -1172,4 +1262,47 @@ fn tftp_clients_fetch_every_byte() {
     }
     println!("{table}");
     assert!(failures.is_empty(), "{table}\n{failures:#?}");
+}
+
+#[test]
+fn request_options_reads_pairs_in_any_order() {
+    let options =
+        request_options(b"\0\x01f\0octet\0TIMEOUT\x006\0tsize\x000\0blksize\x00512\0").unwrap();
+    assert_eq!(
+        options,
+        [
+            ("timeout".to_owned(), "6".to_owned()),
+            ("tsize".to_owned(), "0".to_owned()),
+            ("blksize".to_owned(), "512".to_owned()),
+        ]
+    );
+    let asks = expected_options("curl").expect("curl's options are known");
+    assert_eq!(asks.mismatch(&options), None);
+    assert_eq!(request_options(b"\0\x01f\0octet\0"), Ok(Vec::new()));
+}
+
+#[test]
+fn request_options_refuses_a_malformed_request() {
+    for request in [
+        &b"\0\x01f\0octet\0blksize\0"[..],
+        b"\0\x01f\0octet\0blksize\x00512",
+        b"\0\x01f\0octet",
+        b"\0\x01f\0",
+        b"\0\x02f\0octet\0",
+        b"\0",
+    ] {
+        assert!(request_options(request).is_err(), "{request:02x?}");
+    }
+}
+
+#[test]
+fn a_timeout_must_be_1_to_255_seconds() {
+    let asks = Asks::AtLeast(&[("timeout", Value::Seconds)]);
+    let with = |value: &str| vec![("timeout".to_owned(), value.to_owned())];
+    for good in ["1", "6", "255"] {
+        assert_eq!(asks.mismatch(&with(good)), None, "{good}");
+    }
+    for bad in ["0", "256", "", "+5", "5s", "-1"] {
+        assert!(asks.mismatch(&with(bad)).is_some(), "{bad:?}");
+    }
 }

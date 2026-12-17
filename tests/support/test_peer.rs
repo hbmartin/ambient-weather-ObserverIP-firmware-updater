@@ -23,7 +23,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::impairment::{Impairment, Observed, Proxy};
-use crate::strict_client::{self, ClientTiming};
+use crate::strict_client::{self, ClientTiming, ServerState};
 
 /// The 4.6.2 image's Search reply, which the peer fills in for each module.
 const SEARCH_REPLY: &[u8] = include_bytes!("../fixtures/search-reply-4.6.2.bin");
@@ -102,8 +102,9 @@ pub enum Script {
         sessions: usize,
         lose_first_end: bool,
     },
-    /// Run a TFTP client: `sh -c COMMAND sh HOST PORT OUTPUT` in `directory`,
-    /// where OUTPUT is a file name in it. With `relay`, the client talks to a
+    /// Run a TFTP client: `sh -c COMMAND sh HOST PORT OUTPUT MARKER` in
+    /// `directory`, where OUTPUT is a file name in it and MARKER a file in it
+    /// that appears once the updater has exited. With `relay`, the client talks to a
     /// recording relay in front of the updater; otherwise to the updater's
     /// port 69. The whole process group is killed after `limit`. A relay
     /// stays after the client exits, until the updater exits too or
@@ -127,6 +128,8 @@ pub enum Stop {
     /// The client had every byte, but in its whole dally the updater neither
     /// exited nor dropped the session: the last ACK may never have arrived.
     Unresolved,
+    /// The updater exited before the client had every byte.
+    UpdaterExited,
 }
 
 /// One read session.
@@ -189,6 +192,17 @@ impl Signals {
 
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// The updater as a strict client sees it.
+    fn server_state(&self) -> ServerState {
+        if self.cancelled() {
+            ServerState::Cancelled
+        } else if self.updater_exited() {
+            ServerState::Exited
+        } else {
+            ServerState::Running
+        }
     }
 
     /// The CLI has exited or the peer was cancelled: waiting for the CLI is
@@ -292,16 +306,18 @@ impl TestPeer {
     }
 
     /// Notes that the CLI has exited, lets the script end on its own, and
-    /// returns what the peer saw. The script is cancelled if it has not
-    /// ended within its limit, which is an error. An error from the upgrade
-    /// thread means the CLI did not do what the script expected.
+    /// returns what the peer saw. A script that has not ended within its limit
+    /// is cancelled, and that is an [`io::ErrorKind::TimedOut`] error whatever
+    /// the threads then return. An error from the upgrade thread means the CLI
+    /// did not do what the script expected.
     pub fn finish(mut self) -> io::Result<Report> {
         self.note_updater_exit();
         let deadline = Instant::now() + self.limit;
         while !self.is_done() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        if !self.is_done() {
+        let timed_out = !self.is_done();
+        if timed_out {
             self.signals.cancel.store(true, Ordering::Relaxed);
         }
         let searches = self
@@ -309,14 +325,24 @@ impl TestPeer {
             .take()
             .expect("running")
             .join()
-            .expect("search thread")?;
-        let mut report = self
+            .expect("search thread");
+        let report = self
             .upgrade
             .take()
             .expect("running")
             .join()
-            .expect("upgrade thread")?;
-        report.searches = searches;
+            .expect("upgrade thread");
+        if timed_out {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "the peer's script did not end within {:?} and was cancelled: {report:?}",
+                    self.limit
+                ),
+            ));
+        }
+        let mut report = report?;
+        report.searches = searches?;
         Ok(report)
     }
 }
@@ -454,7 +480,7 @@ fn take_upgrade(
                     proxy.request,
                     "peer-request.bin",
                     timing,
-                    &|| signals.over(),
+                    &|| signals.server_state(),
                 )?;
                 report.sessions.push(Session {
                     requester: proxy.upstream,
@@ -473,6 +499,10 @@ fn take_upgrade(
                         return Err(io::Error::other(format!(
                             "the updater sent {error:02x?}, not its Drop session ERROR"
                         )));
+                    }
+                    None if fetched.server_exited => {
+                        report.stops.push(Stop::UpdaterExited);
+                        break;
                     }
                     None if !fetched.complete => Stop::GaveUp,
                     // The CLI exited: whether it reported completion is
@@ -530,12 +560,16 @@ fn fetch_once(
 
 /// The file a [`Script::Client`] command writes, in its directory.
 pub const CLIENT_OUTPUT: &str = "fetched.bin";
+/// The file that appears in a [`Script::Client`] command's directory once the
+/// updater has exited.
+pub const UPDATER_EXITED: &str = "updater-exited";
 /// Where a [`Script::Client`] command's stdout and stderr go.
 const CLIENT_LOG: &str = "client.log";
 
 /// Runs `command` until it exits, the peer is cancelled, or `limit` passes.
 /// The CLI's exit does not stop it: a client may write its file after it
-/// acknowledges the last block.
+/// acknowledges the last block. Once the CLI has exited, [`UPDATER_EXITED`]
+/// appears in `directory`, for a command that waits for it.
 fn run_client(
     command: &str,
     server: SocketAddr,
@@ -544,9 +578,12 @@ fn run_client(
     signals: &Signals,
 ) -> io::Result<ClientRun> {
     let output = directory.join(CLIENT_OUTPUT);
-    match fs::remove_file(&output) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
+    let marker = directory.join(UPDATER_EXITED);
+    for stale in [&output, &marker] {
+        match fs::remove_file(stale) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
     }
     let log = File::create(directory.join(CLIENT_LOG))?;
     let mut child = Command::new("sh")
@@ -554,6 +591,7 @@ fn run_client(
         .arg(server.ip().to_string())
         .arg(server.port().to_string())
         .arg(CLIENT_OUTPUT)
+        .arg(UPDATER_EXITED)
         .current_dir(directory)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
@@ -564,7 +602,12 @@ fn run_client(
         .spawn()?;
     let deadline = Instant::now() + limit;
     let mut status = None;
+    let mut marked = false;
     while Instant::now() < deadline && !signals.cancelled() {
+        if !marked && signals.updater_exited() {
+            File::create(&marker)?;
+            marked = true;
+        }
         status = child.try_wait()?;
         if status.is_some() {
             break;
@@ -592,19 +635,25 @@ fn run_client(
 
 /// Sends SIGKILL to process group `group`, describing any failure.
 fn kill_group(group: u32) -> Result<(), String> {
+    kill_group_with("kill", group)
+}
+
+/// [`kill_group`] with `program` in place of `kill`, so that a test can make
+/// it fail without signalling anything.
+fn kill_group_with(program: &str, group: u32) -> Result<(), String> {
     let target = format!("-{group}");
-    match Command::new("kill")
+    match Command::new(program)
         .args(["-KILL", "--", &target])
         .stdin(Stdio::null())
         .output()
     {
         Ok(output) if output.status.success() => Ok(()),
         Ok(output) => Err(format!(
-            "kill -KILL -- {target}: {}: {}",
+            "{program} -KILL -- {target}: {}: {}",
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         )),
-        Err(error) => Err(format!("kill -KILL -- {target}: {error}")),
+        Err(error) => Err(format!("{program} -KILL -- {target}: {error}")),
     }
 }
 
@@ -723,20 +772,62 @@ mod tests {
         assert_eq!(run.cleanup_error, None);
     }
 
+    /// The marker appears once the updater exits, and a client that waits for
+    /// it writes its file only after that.
+    #[test]
+    fn a_client_can_wait_for_the_updater_to_exit() {
+        let signals = Signals::default();
+        let directory = scratch("marker");
+        let started = Instant::now();
+        let run = thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                run_client(
+                    r#"while [ ! -e "$4" ]; do sleep 0.02; done; printf x > "$3""#,
+                    NOWHERE,
+                    &directory,
+                    Duration::from_secs(10),
+                    &signals,
+                )
+            });
+            thread::sleep(Duration::from_millis(300));
+            assert!(!directory.join(CLIENT_OUTPUT).exists(), "it did not wait");
+            signals.updater_exited.store(true, Ordering::Relaxed);
+            client.join().expect("the client thread")
+        })
+        .unwrap();
+        assert!(run.status.is_some_and(|status| status.success()), "{run:?}");
+        assert_eq!(run.bytes.as_deref(), Some(&b"x"[..]));
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(directory.join(UPDATER_EXITED).exists());
+    }
+
     /// A cancel kills the client's whole process group, not only its shell.
+    /// The cancel comes only once the process the shell started is running,
+    /// so a shell killed before it started one proves nothing.
     #[test]
     fn a_cancel_kills_the_client_and_what_it_started() {
         let signals = Signals::default();
-        signals.cancel.store(true, Ordering::Relaxed);
         let directory = scratch("cancel");
+        let ready = directory.join("ready");
         let started = Instant::now();
-        let run = run_client(
-            r#"(sleep 1; printf late > "$3") & sleep 10"#,
-            NOWHERE,
-            &directory,
-            Duration::from_secs(10),
-            &signals,
-        )
+        let run = thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                run_client(
+                    r#"(printf r > ready; sleep 1; printf late > "$3") & sleep 10"#,
+                    NOWHERE,
+                    &directory,
+                    Duration::from_secs(10),
+                    &signals,
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready.exists() {
+                assert!(Instant::now() < deadline, "the client started nothing");
+                thread::sleep(Duration::from_millis(10));
+            }
+            signals.cancel.store(true, Ordering::Relaxed);
+            client.join().expect("the client thread")
+        })
         .unwrap();
         assert!(started.elapsed() < Duration::from_secs(5), "{run:?}");
         assert_eq!(run.status, None);
@@ -748,15 +839,38 @@ mod tests {
         );
     }
 
-    /// A failed group kill says what failed, for the test to report.
+    /// A failed group kill says what failed, for the test to report. The
+    /// stand-ins for `kill` signal nothing, so no process is at risk.
     #[test]
     fn a_failed_group_kill_is_described() {
-        let mut gone = Command::new("true").process_group(0).spawn().unwrap();
-        gone.wait().unwrap();
-        let error = kill_group(gone.id()).unwrap_err();
+        let error = kill_group_with("false", 4_000_000).unwrap_err();
+        assert!(error.starts_with("false -KILL -- -4000000: "), "{error}");
+        let missing = "/nonexistent/observerip-test/kill";
+        let error = kill_group_with(missing, 4_000_000).unwrap_err();
         assert!(
-            error.starts_with(&format!("kill -KILL -- -{}: ", gone.id())),
+            error.starts_with(&format!("{missing} -KILL -- -4000000: ")),
             "{error}"
         );
+    }
+
+    /// A script that runs past its limit is a timeout, even when its thread
+    /// ends cleanly once cancelled.
+    #[test]
+    fn a_script_past_its_limit_is_a_timeout() {
+        let signals = Arc::new(Signals::default());
+        let worker = Arc::clone(&signals);
+        let peer = TestPeer {
+            signals,
+            limit: Duration::from_millis(100),
+            search: Some(thread::spawn(|| Ok(Vec::new()))),
+            upgrade: Some(thread::spawn(move || {
+                while !worker.cancelled() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(Report::default())
+            })),
+        };
+        let error = peer.finish().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     }
 }

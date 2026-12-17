@@ -14,7 +14,8 @@
 //! one socket. A [`Reorder`] holds one datagram back until the next block's
 //! has passed, so that it arrives out of order on every run. A proxy started
 //! with [`Proxy::start_losing_end`] loses every ACK of the last block and the
-//! updater's first ERROR, so that neither side learns how the session ended.
+//! updater's first ERROR, which it records, so that the requester cannot learn
+//! how the session ended. The updater knows: it dropped the session.
 //!
 //! [`Proxy::finish`] relays what already reached the proxy's sockets before
 //! it stops, so that a client may send its last ACK and exit at once.
@@ -95,6 +96,8 @@ pub struct Observed {
     /// Datagrams from the updater whose source was not that of its first
     /// DATA: a change of transfer ID.
     pub transfer_id_changes: usize,
+    /// The ERROR that [`Proxy::start_losing_end`] lost, as the updater sent it.
+    pub lost_error: Option<Vec<u8>>,
 }
 
 pub struct Proxy {
@@ -294,6 +297,7 @@ impl Relay {
                         if self.lose_end && !self.error_lost && bytes.starts_with(&[0, 5]) {
                             self.error_lost = true;
                             self.observed.tally.lost += 1;
+                            self.observed.lost_error = Some(bytes);
                             continue;
                         }
                         if let Some(to) = client {
@@ -506,6 +510,10 @@ mod tests {
         let observed = proxy.finish().unwrap();
         assert!(observed.final_acknowledged);
         assert_eq!(observed.tally.lost, 3);
+        assert_eq!(
+            observed.lost_error.as_deref(),
+            Some(&b"\0\x05\0\0first"[..])
+        );
         transfer
             .set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
