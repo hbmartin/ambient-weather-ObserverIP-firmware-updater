@@ -4,8 +4,8 @@ use std::collections::VecDeque;
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -35,7 +35,8 @@ Usage:
                      [--break ADDR]... [--trace N]
                      [--forward [HOST:]PORT:MODULE_PORT]...
                      [--forward-udp [HOST:]PORT:MODULE_PORT[:broadcast]]...
-                     [--lan ROUTER/PREFIX] [--mac XX-XX-XX-XX-XX-XX]
+                     [--lan ROUTER/PREFIX] [--capture PATH]
+                     [--mac XX-XX-XX-XX-XX-XX]
                      [--receive-ring-end fault|skip|drop|halt]
 
 `run` prints the firmware's UART0 console on stdout and diagnostics on stderr.
@@ -51,12 +52,19 @@ Forwarding needs the module to take that lease: a flash state set to a static
 IP address gets no forwarded connections. With --forward the run keeps to real
 time and has no instruction limit unless --max-instructions sets one.
 --forward-udp relays datagrams sent to HOST:PORT to MODULE_PORT on the module,
-at its leased address or, with :broadcast, at 255.255.255.255. Each host
-program's datagrams leave the router from a port of its own, and what the
-module sends back to that port, unicast or broadcast, returns to the program.
-It also attaches the virtual LAN and keeps the run to real time.
+at its leased address or, with :broadcast, at 255.255.255.255. HOST must be a
+specific address, not a wildcard such as 0.0.0.0. Each host program's
+datagrams leave the router from a port of its own, and what the module sends
+back to that port, unicast or broadcast, returns to the program from the
+forward it sent to, or from another socket on HOST when the module answers
+from another port. It also attaches the virtual LAN and keeps the run to real
+time.
 --lan sets the router's address and prefix (default 192.168.0.1/24). The
-module's lease is the address 100 in that network.
+module's lease is the address 100 in that network, which must lie inside
+10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 198.18.0.0/15.
+--capture writes every frame on the virtual LAN's wire, both ways, to PATH as
+a pcap file, timed by the simulated clock from 0.
+--lan and --capture need --forward or --forward-udp, which attach the LAN.
 Ctrl-C ends a run the way its limit does: it saves the flash state and prints
 the trace and summary. A second Ctrl-C quits at once.
 --mac sets the MAC address the module finds in MACAR (default all zero).
@@ -190,6 +198,9 @@ struct RunOptions {
     forwards: Vec<PortForward>,
     udp_forwards: Vec<UdpForward>,
     lease: Lease,
+    /// Whether `--lan` set the lease.
+    lan_given: bool,
+    capture: Option<PathBuf>,
     mac_address: [u8; 6],
     ring_end: RingEnd,
 }
@@ -250,12 +261,28 @@ impl UdpForward {
         };
         let forward = PortForward::parse(&OsString::from(rest))
             .map_err(|error| error.to_string().replace("--forward ", "--forward-udp "))?;
+        if forward.host.ip().is_unspecified() {
+            return Err(format!(
+                "--forward-udp {ascii}: use a specific host address, not a wildcard: \
+                 the module's answers leave from the address a program reached"
+            )
+            .into());
+        }
         Ok(Self {
             forward,
             destination,
         })
     }
 }
+
+/// The networks `--lan` may use, with the prefix of each: the private ranges
+/// of RFC 1918 and the benchmarking range of RFC 2544.
+const LAN_RANGES: [(Ipv4Addr, u32); 4] = [
+    (Ipv4Addr::new(10, 0, 0, 0), 8),
+    (Ipv4Addr::new(172, 16, 0, 0), 12),
+    (Ipv4Addr::new(192, 168, 0, 0), 16),
+    (Ipv4Addr::new(198, 18, 0, 0), 15),
+];
 
 /// Parses `--lan ROUTER/PREFIX` into the lease of address 100 in that network.
 fn parse_lan(text: &OsString) -> Result<Lease, Box<dyn Error>> {
@@ -283,13 +310,15 @@ fn parse_lan(text: &OsString) -> Result<Lease, Box<dyn Error>> {
     if router_bits == network || router_bits == broadcast || router_bits == module {
         return Err(invalid("the router needs a host address other than 100").into());
     }
-    // 198.18.0.0/15 (RFC 2544); `Ipv4Addr::is_benchmarking` is unstable.
-    let [first, second, ..] = router.octets();
-    let benchmarking = first == 198 && second & 0xFE == 18;
-    if !router.is_private() && !benchmarking {
-        return Err(
-            invalid("use a private (RFC 1918) or benchmarking (198.18.0.0/15) network").into(),
-        );
+    let inside = |&(range, range_prefix): &(Ipv4Addr, u32)| {
+        prefix >= range_prefix && network & (u32::MAX << (32 - range_prefix)) == u32::from(range)
+    };
+    if !LAN_RANGES.iter().any(inside) {
+        return Err(invalid(
+            "the network must lie inside a private (RFC 1918) range, 10.0.0.0/8, \
+             172.16.0.0/12 or 192.168.0.0/16, or the benchmarking range 198.18.0.0/15",
+        )
+        .into());
     }
     Ok(Lease {
         address: Ipv4Addr::from(module),
@@ -312,6 +341,8 @@ impl RunOptions {
             forwards: Vec::new(),
             udp_forwards: Vec::new(),
             lease: DEFAULT_LEASE,
+            lan_given: false,
+            capture: None,
             mac_address: [0; 6],
             ring_end: RingEnd::default(),
         };
@@ -324,7 +355,11 @@ impl RunOptions {
                 }
                 Some("--forward") => options.forwards.push(PortForward::parse(value()?)?),
                 Some("--forward-udp") => options.udp_forwards.push(UdpForward::parse(value()?)?),
-                Some("--lan") => options.lease = parse_lan(value()?)?,
+                Some("--lan") => {
+                    options.lease = parse_lan(value()?)?;
+                    options.lan_given = true;
+                }
+                Some("--capture") => options.capture = Some(PathBuf::from(value()?)),
                 Some("--mac") => options.mac_address = parse_mac_address(value()?)?,
                 Some("--receive-ring-end") => options.ring_end = parse_ring_end(value()?)?,
                 Some("--break") => options
@@ -348,6 +383,19 @@ impl RunOptions {
                 }
                 _ if options.firmware.is_none() => options.firmware = Some(PathBuf::from(arg)),
                 _ => return Err(format!("unexpected argument {}\n{USAGE}", arg.display()).into()),
+            }
+        }
+        if !options.networked() {
+            for (given, option) in [
+                (options.lan_given, "--lan"),
+                (options.capture.is_some(), "--capture"),
+            ] {
+                if given {
+                    return Err(format!(
+                        "{option} needs --forward or --forward-udp, which attach the virtual LAN"
+                    )
+                    .into());
+                }
             }
         }
         Ok(options)
@@ -566,6 +614,12 @@ impl Network {
             return Ok(None);
         }
         let mut lan = VirtualLan::new(options.lease);
+        if let Some(path) = &options.capture {
+            let file = File::create(path)
+                .map_err(|error| format!("creating {}: {error}", path.display()))?;
+            lan.capture(Box::new(BufWriter::new(file)))?;
+            eprintln!("observerip-sim: capturing the wire to {}", path.display());
+        }
         for forward in &options.forwards {
             let listener = TcpListener::bind(forward.host)
                 .map_err(|error| format!("listening on {}: {error}", forward.host))?;
@@ -817,7 +871,14 @@ mod tests {
             parse("0:25124").ok(),
             Some(forward("127.0.0.1:0", 25124, UdpDestination::Module))
         );
-        for invalid in ["25122", "25122:0", "25122:25122:multicast", ":broadcast"] {
+        for invalid in [
+            "25122",
+            "25122:0",
+            "25122:25122:multicast",
+            ":broadcast",
+            "0.0.0.0:25122:25122",
+            "[::]:25122:25122:broadcast",
+        ] {
             let error = parse(invalid).expect_err(invalid).to_string();
             assert!(error.starts_with("--forward-udp "), "{invalid}: {error}");
         }
@@ -848,6 +909,50 @@ mod tests {
         ] {
             assert!(lan(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn a_lan_must_lie_inside_its_range() {
+        let lan = |text: &str| parse_lan(&OsString::from(text));
+        for (widest, wider) in [
+            ("10.0.0.1/8", "10.0.0.1/7"),
+            ("172.16.0.1/12", "172.16.0.1/11"),
+            ("192.168.0.1/16", "192.168.0.1/15"),
+            ("198.18.0.1/15", "198.18.0.1/14"),
+        ] {
+            assert!(lan(widest).is_ok(), "{widest}");
+            let error = lan(wider).expect_err(wider).to_string();
+            assert!(error.contains("must lie inside"), "{wider}: {error}");
+        }
+        // The router's address alone is private, but the network is not.
+        assert!(lan("192.168.0.1/1").is_err());
+        assert!(lan("172.31.255.1/24").is_ok());
+        assert!(lan("172.32.0.1/24").is_err());
+        assert!(lan("198.19.255.1/24").is_ok());
+        assert!(lan("198.20.0.1/24").is_err());
+    }
+
+    #[test]
+    fn lan_and_capture_need_a_forward() {
+        let parse = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            RunOptions::parse(&args)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        let error = parse(&["--lan", "198.18.0.1/24"]).expect_err("no forward");
+        assert!(error.starts_with("--lan needs --forward"), "{error}");
+        let error = parse(&["--capture", "wire.pcap"]).expect_err("no forward");
+        assert!(error.starts_with("--capture needs --forward"), "{error}");
+        let udp = ["--forward-udp", "198.18.0.100:25122:25122"];
+        assert_eq!(
+            parse(&[&["--lan", "198.18.0.1/24"][..], &udp].concat()),
+            Ok(())
+        );
+        assert_eq!(
+            parse(&["--capture", "wire.pcap", "--forward", "8080:80"]),
+            Ok(())
+        );
     }
 
     #[test]

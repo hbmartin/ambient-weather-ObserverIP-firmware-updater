@@ -1,42 +1,54 @@
 //! The workspace's `observerip` CLI against `observerip-sim` running the stock
-//! 4.6.2 image, both as real processes talking over host UDP sockets.
+//! 4.6.2 image, both as real processes talking over host UDP sockets. The
+//! tests require OBSERVERIP_FIRMWARE naming the vendor image. They use the
+//! CLI's fixed ports, so they take turns.
 //!
-//! The simulator's virtual LAN mirrors 198.18.0.0/24 (RFC 2544), so that
-//! nothing reaches a real LAN: its router is 198.18.0.1 and the module leases
-//! 198.18.0.100. The CLI needs both as host addresses, because it sends the
-//! Upgrade trigger to the address in the module's Search reply and gives the
-//! module its own address as the TFTP server. On macOS add them once per boot:
+//! The CLI runs only where it cannot reach a real LAN, as in the workspace's
+//! own CLI tests (`tests/support/isolation.rs`):
 //!
-//! ```text
-//! sudo ifconfig lo0 alias 198.18.0.1/32
-//! sudo ifconfig lo0 alias 198.18.0.100/32
-//! ```
-//!
-//! The tests require OBSERVERIP_FIRMWARE naming the vendor image. They use
-//! the CLI's fixed ports, so they take turns. The update test binds UDP 69 on
-//! 198.18.0.1, as the CLI does on `--host-ip`, which macOS allows only to root.
-//! To run it there, build this test binary and the CLI first, then run the test
-//! binary as root with OBSERVERIP_CLI naming the CLI, so that no Cargo runs as
-//! root.
+//! - Discovery goes through a forward on 127.0.0.1. On macOS the CLI runs in a
+//!   sandbox that lets it send only to loopback. On Linux the test runs under
+//!   `scripts/netns-run.sh`.
+//! - The update test needs the simulator's LAN, 198.18.0.0/24 (RFC 2544), as
+//!   host addresses: the CLI sends the Upgrade request to the module's address
+//!   and gives the module its own address as the TFTP server. It runs only on
+//!   Linux under `scripts/netns-run.sh`, whose namespace has 198.18.0.1 and
+//!   198.18.0.100 on its loopback and lets the CLI bind UDP 69.
 
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use observerip_sim::pcap;
+use smoltcp::wire::{EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, UdpPacket};
+
+#[path = "../../../tests/support/isolation.rs"]
+mod isolation;
 #[path = "support/stock.rs"]
 mod stock;
 
 const ROUTER: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 const MODULE: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 100);
 const MODULE_MAC: &str = "00:0E:C6:00:00:01";
+const SEARCH_PORT: u16 = 25_122;
+const REQUEST_PORT: u16 = 25_124;
+const REPLY_PORT: u16 = 25_125;
+const TFTP_PORT: u16 = 69;
+/// The byte that identifies an ASIX request, and the identifier of the
+/// image's answer to an Upgrade request.
+const MESSAGE_TYPE: usize = 8;
+const UPGRADE_ANSWER: u8 = 0x06;
 /// The console line the image prints once its services are up.
 const READY: &str = "init_parameter_rf31 OK!";
 /// Wall time the simulator may take to boot the image and lease its address.
 const BOOT_LIMIT: Duration = Duration::from_secs(120);
+/// How long the update test watches the wire after the image comes back up.
+const AFTER_REBOOT: Duration = Duration::from_secs(10);
 
 /// One test at a time: they all bind the same host ports.
 fn take_turn() -> MutexGuard<'static, ()> {
@@ -44,18 +56,9 @@ fn take_turn() -> MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Fails unless the mirror's addresses belong to this host.
-fn require_host_addresses() {
-    for address in [ROUTER, MODULE] {
-        if let Err(error) = UdpSocket::bind((address, 0)) {
-            panic!(
-                "{address} is not a host address ({error}). On macOS run:\n  \
-                 sudo ifconfig lo0 alias {ROUTER}/32\n  \
-                 sudo ifconfig lo0 alias {MODULE}/32\n\
-                 On Linux add them to lo in a network namespace of your own (unshare -rn)."
-            );
-        }
-    }
+/// The workspace root, which holds the sandbox profile.
+fn repository() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
 /// The CLI that OBSERVERIP_CLI names, or else one built into a target
@@ -90,12 +93,45 @@ fn cli() -> &'static Path {
     })
 }
 
+/// A command that runs the CLI where it can send only to this host: in a
+/// sandbox on macOS, or directly in the namespace this test checks it runs in
+/// on Linux.
+fn isolated_cli() -> Command {
+    if cfg!(target_os = "macos") {
+        let prefix = isolation::sandbox(&repository(), cli());
+        let mut command = Command::new(&prefix[0]);
+        command.args(&prefix[1..]).arg(cli());
+        command
+    } else {
+        isolation::require_namespace(&[], isolation::COMMAND_INTERFACES);
+        Command::new(cli())
+    }
+}
+
+/// Fails unless this test runs on Linux in the namespace of
+/// `scripts/netns-run.sh`, with the simulator's addresses on its loopback.
+fn require_lan_namespace() {
+    if !cfg!(target_os = "linux") {
+        panic!(
+            "this test needs 198.18.0.1 and 198.18.0.100 as host addresses and UDP 69, which \
+             it gets only on Linux under scripts/netns-run.sh; see docs/ObserverIP-Simulator.md"
+        );
+    }
+    isolation::require_namespace(&[], isolation::COMMAND_INTERFACES);
+    for address in [ROUTER, MODULE] {
+        if let Err(error) = UdpSocket::bind((address, 0)) {
+            panic!("{address} is not a host address ({error}): run under scripts/netns-run.sh");
+        }
+    }
+}
+
 /// A child process whose output threads collect, killed when dropped.
 struct Process {
     name: &'static str,
     child: Child,
     stdout: Arc<Mutex<String>>,
     stderr: Arc<Mutex<String>>,
+    readers: Vec<JoinHandle<()>>,
 }
 
 impl Process {
@@ -106,13 +142,14 @@ impl Process {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap_or_else(|error| panic!("starting {name}: {error}"));
-        let stdout = collect(child.stdout.take().expect("stdout"));
-        let stderr = collect(child.stderr.take().expect("stderr"));
+        let (stdout, stdout_reader) = collect(child.stdout.take().expect("stdout"));
+        let (stderr, stderr_reader) = collect(child.stderr.take().expect("stderr"));
         Self {
             name,
             child,
             stdout,
             stderr,
+            readers: vec![stdout_reader, stderr_reader],
         }
     }
 
@@ -154,13 +191,15 @@ impl Process {
         });
     }
 
-    /// Waits for the process to exit, failing after `limit`.
+    /// Waits for the process to exit, failing after `limit`, and then for its
+    /// output to be read to the end.
     fn exit(&mut self, limit: Duration) -> ExitStatus {
         let end = Instant::now() + limit;
         loop {
             if let Some(status) = self.child.try_wait().expect("polling the child") {
-                // Let the output threads take the last bytes.
-                thread::sleep(Duration::from_millis(50));
+                for reader in self.readers.drain(..) {
+                    reader.join().expect("an output thread");
+                }
                 return status;
             }
             assert!(
@@ -188,13 +227,17 @@ impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
     }
 }
 
-fn collect(stream: impl Read + Send + 'static) -> Arc<Mutex<String>> {
+/// Collects `stream` on a thread, which ends when the stream closes.
+fn collect(stream: impl Read + Send + 'static) -> (Arc<Mutex<String>>, JoinHandle<()>) {
     let text = Arc::new(Mutex::new(String::new()));
     let sink = Arc::clone(&text);
-    thread::spawn(move || {
+    let reader = thread::spawn(move || {
         let mut reader = BufReader::new(stream);
         let mut line = Vec::new();
         while reader
@@ -207,22 +250,26 @@ fn collect(stream: impl Read + Send + 'static) -> Arc<Mutex<String>> {
             line.clear();
         }
     });
-    text
+    (text, reader)
 }
 
-/// The simulator on the 198.18.0.0/24 mirror, booted until the module holds
-/// its lease and its services are up.
-fn simulator(firmware: &Path) -> Process {
-    let mut simulator = Process::spawn(
-        "observerip-sim",
-        Command::new(env!("CARGO_BIN_EXE_observerip-sim"))
-            .arg("run")
-            .arg(firmware)
-            .args(["--lan", &format!("{ROUTER}/24")])
-            .args(["--mac", &MODULE_MAC.replace(':', "-")])
-            .args(["--forward-udp", &format!("{MODULE}:25122:25122:broadcast")])
-            .args(["--forward-udp", &format!("{MODULE}:25124:25124")]),
-    );
+/// The simulator on 198.18.0.0/24 with `forwards`, booted until the module
+/// holds its lease and its services are up, capturing the wire to `capture`
+/// if given.
+fn simulator(firmware: &Path, forwards: &[String], capture: Option<&Path>) -> Process {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_observerip-sim"));
+    command
+        .arg("run")
+        .arg(firmware)
+        .args(["--lan", &format!("{ROUTER}/24")])
+        .args(["--mac", &MODULE_MAC.replace(':', "-")]);
+    for forward in forwards {
+        command.args(["--forward-udp", forward]);
+    }
+    if let Some(capture) = capture {
+        command.arg("--capture").arg(capture);
+    }
+    let mut simulator = Process::spawn("observerip-sim", &mut command);
     simulator.wait_for("lease and services", BOOT_LIMIT, |console, events| {
         console.contains(READY) && events.contains(&format!("leased {MODULE} to"))
     });
@@ -230,16 +277,17 @@ fn simulator(firmware: &Path) -> Process {
 }
 
 #[test]
-#[ignore = "requires OBSERVERIP_FIRMWARE and the 198.18.0.1 and 198.18.0.100 host addresses"]
+#[ignore = "requires OBSERVERIP_FIRMWARE; on Linux run under scripts/netns-run.sh"]
 fn the_cli_discovers_the_simulated_module() {
     let _turn = take_turn();
-    require_host_addresses();
+    let mut discover = isolated_cli();
     let (firmware, _) = stock::firmware();
-    let mut simulator = simulator(&firmware);
+    let forward = format!("127.0.0.1:{SEARCH_PORT}:{SEARCH_PORT}:broadcast");
+    let mut simulator = simulator(&firmware, &[forward], None);
 
     let mut discover = Process::spawn(
         "observerip discover",
-        Command::new(cli()).args(["discover", "--broadcast", &MODULE.to_string()]),
+        discover.args(["discover", "--broadcast", "127.0.0.1"]),
     );
     let status = discover.exit(Duration::from_secs(30));
     assert!(status.success(), "{status} {}", discover.report());
@@ -251,34 +299,76 @@ fn the_cli_discovers_the_simulated_module() {
     );
     assert_eq!(discover.stderr(), "");
 
-    // The Search went to the module as a broadcast, and its broadcast reply
-    // came back. The output thread may still hold the last lines.
+    // Each Search went to the module as a broadcast, and its broadcast reply
+    // came back. The simulator's output thread may still hold the last lines.
+    let search = format!(
+        "observerip-sim: datagram of 9 bytes from 127.0.0.1:25120 to module port {SEARCH_PORT} \
+         as a broadcast\n"
+    );
+    let reply = format!(
+        "observerip-sim: datagram of 193 bytes from module port {SEARCH_PORT} to \
+         127.0.0.1:25120, which the module broadcast\n"
+    );
     let limit = Duration::from_secs(1);
-    simulator.wait_for_stderr("to module port 25122 as a broadcast", limit);
-    simulator.wait_for_stderr(", which the module broadcast", limit);
+    simulator.wait_for_stderr(&search, limit);
+    simulator.wait_for_stderr(&reply, limit);
+    let stderr = simulator.stderr();
+    let relayed: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains(": datagram of") && line.contains("to module port"))
+        .collect();
+    assert!(
+        relayed.iter().all(|line| format!("{line}\n") == search),
+        "only Searches reach the module: {relayed:?}"
+    );
 }
 
-/// Fails unless this process may bind UDP 69 on the router address, as the
-/// CLI does on `--host-ip`. macOS allows that only to root, for any address but
-/// the wildcard.
-fn require_tftp_port() {
-    if let Err(error) = UdpSocket::bind((ROUTER, 69)) {
-        panic!(
-            "binding {ROUTER}:69 failed ({error}). The CLI binds its TFTP listener on \
-             --host-ip like both vendor apps, which on macOS needs root. Run this test \
-             as root, or on Linux in a network namespace of your own (unshare -rn)."
-        );
-    }
+/// A UDP datagram on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Datagram {
+    at: Duration,
+    source: SocketAddrV4,
+    destination: SocketAddrV4,
+    payload: Vec<u8>,
+}
+
+/// The UDP datagrams in the capture at `path`.
+fn captured_datagrams(path: &Path) -> Vec<Datagram> {
+    let file = File::open(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    pcap::read(file)
+        .expect("a capture")
+        .into_iter()
+        .filter_map(|(at, frame)| {
+            let ethernet = EthernetFrame::new_checked(&frame[..]).ok()?;
+            (ethernet.ethertype() == EthernetProtocol::Ipv4).then_some(())?;
+            let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
+            (ip.next_header() == IpProtocol::Udp).then_some(())?;
+            let udp = UdpPacket::new_checked(ip.payload()).ok()?;
+            Some(Datagram {
+                at,
+                source: SocketAddrV4::new(ip.src_addr(), udp.src_port()),
+                destination: SocketAddrV4::new(ip.dst_addr(), udp.dst_port()),
+                payload: udp.payload().to_vec(),
+            })
+        })
+        .collect()
 }
 
 #[test]
-#[ignore = "requires OBSERVERIP_FIRMWARE, the 198.18.0.x host addresses and UDP 69 on 198.18.0.1"]
+#[ignore = "requires OBSERVERIP_FIRMWARE; runs only on Linux under scripts/netns-run.sh"]
 fn the_cli_trigger_reboots_the_simulated_module_without_a_read_request() {
     let _turn = take_turn();
-    require_host_addresses();
-    require_tftp_port();
+    require_lan_namespace();
     let (firmware, _) = stock::firmware();
-    let mut simulator = simulator(&firmware);
+    let directory =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("asix-cli-{}", std::process::id()));
+    fs::create_dir_all(&directory).expect("a run directory");
+    let capture = directory.join("wire.pcap");
+    let forwards = [
+        format!("{MODULE}:{SEARCH_PORT}:{SEARCH_PORT}:broadcast"),
+        format!("{MODULE}:{REQUEST_PORT}:{REQUEST_PORT}"),
+    ];
+    let mut simulator = simulator(&firmware, &forwards, Some(&capture));
 
     let mut update = Process::spawn(
         "observerip update",
@@ -288,35 +378,62 @@ fn the_cli_trigger_reboots_the_simulated_module_without_a_read_request() {
             .arg(&firmware),
     );
     update.wait_for_stderr(
-        &format!("Waiting for the first TFTP read request on {ROUTER}:69"),
+        &format!("Waiting for the first TFTP read request on {ROUTER}:{TFTP_PORT}"),
         Duration::from_secs(30),
     );
-    let limit = Duration::from_secs(10);
     simulator.wait_for_stderr(
-        &format!("datagram of 164 bytes from {ROUTER}:25125 to module port 25124"),
-        limit,
+        "observerip-sim: software reboot after",
+        Duration::from_secs(10),
     );
-    // The image echoes the request with identifier 0x06 to the sender.
-    simulator.wait_for_stderr(
-        &format!("datagram of 164 bytes from module port 25124 to {ROUTER}:25125"),
-        limit,
-    );
-    simulator.wait_for_stderr("observerip-sim: software reboot after", limit);
-
-    // The built-in shim has no loader: the image comes straight back up and
-    // asks nobody for firmware.
+    // The built-in shim has no loader: the image comes straight back up.
     simulator.wait_for("services after the reboot", BOOT_LIMIT, |console, _| {
         console.matches(READY).count() == 2
     });
-    thread::sleep(Duration::from_secs(2));
+    thread::sleep(AFTER_REBOOT);
+
+    // The CLI is still waiting for a read request.
+    assert!(
+        update.child.try_wait().expect("polling").is_none(),
+        "the CLI keeps waiting {}",
+        update.report()
+    );
     assert!(
         !update.stderr().contains("Received a read request"),
         "{}",
         update.report()
     );
+
+    // On the wire, the module answered the CLI's request with the request
+    // itself as type 0x06, and from its boot through the reboot and the time
+    // after, it sent nothing to a TFTP port.
+    let datagrams = captured_datagrams(&capture);
+    let to_module = SocketAddrV4::new(MODULE, REQUEST_PORT);
+    let requests: Vec<&Datagram> = datagrams
+        .iter()
+        .filter(|datagram| datagram.destination == to_module)
+        .collect();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let request = requests[0];
+    assert_eq!(request.source, SocketAddrV4::new(ROUTER, REPLY_PORT));
+    let answers: Vec<&Datagram> = datagrams
+        .iter()
+        .filter(|datagram| datagram.source == to_module)
+        .collect();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    let mut expected = request.payload.clone();
+    expected[MESSAGE_TYPE] = UPGRADE_ANSWER;
+    assert_eq!(answers[0].destination, request.source);
+    assert_eq!(answers[0].payload, expected);
+    let to_tftp: Vec<&Datagram> = datagrams
+        .iter()
+        .filter(|datagram| {
+            *datagram.source.ip() == MODULE && datagram.destination.port() == TFTP_PORT
+        })
+        .collect();
+    assert!(to_tftp.is_empty(), "{to_tftp:?}");
+    let last = datagrams.last().map(|datagram| datagram.at);
     assert!(
-        update.child.try_wait().expect("polling").is_none(),
-        "the CLI keeps waiting {}",
-        update.report()
+        last.is_some_and(|last| last > answers[0].at),
+        "the capture goes on past the answer: {last:?}"
     );
 }
