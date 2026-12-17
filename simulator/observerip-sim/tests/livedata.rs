@@ -1,18 +1,16 @@
 //! Boots the stock 4.6.2 image on the virtual LAN and fetches its live data page
 //! and the files it loads through a forwarded port, and serves a large request
-//! that does not fit before the end of the TOE's receive ring. Two runs pin an
-//! open question: after a watchdog reset, with requests in flight or with a
-//! connection still closing, the rebooted image answers TCP before it has its
-//! lease with a transmit record of length 0, and the run stops there. Requires
-//! OBSERVERIP_FIRMWARE naming the vendor image.
+//! that does not fit before the end of the TOE's receive ring. Two watchdog
+//! tests isolate the TCP segments that lead to a transmit record of length 0
+//! before the rebooted image has its lease. Requires OBSERVERIP_FIRMWARE naming
+//! the vendor image.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::fmt;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,6 +22,9 @@ use observerip_sim::machine::{Machine, StepError};
 use observerip_sim::net::{self, DEFAULT_LEASE, Event, VirtualLan};
 use observerip_sim::periph::mac::Delivery;
 use observerip_sim::periph::toe::RingEnd;
+use smoltcp::wire::{
+    EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, TcpPacket, TcpSeqNumber,
+};
 
 #[path = "support/scratch.rs"]
 mod scratch;
@@ -166,10 +167,13 @@ fn live_data(response: &[u8]) -> Result<String, String> {
 
 /// Starts the simulator on the stock image with a forwarded port, and waits for
 /// the lease and the web server. Returns the forwarded address.
-fn start(directory: &ScratchDir) -> (Simulator, Receiver<String>, Receiver<String>, SocketAddr) {
+fn start(
+    directory: &ScratchDir,
+    firmware_path: &Path,
+) -> (Simulator, Receiver<String>, Receiver<String>, SocketAddr) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_observerip-sim"))
         .arg("run")
-        .arg(firmware().0)
+        .arg(firmware_path)
         .arg("--flash-state")
         .arg(directory.path().join("module.flash"))
         .args(["--forward", "127.0.0.1:0:80", "--mac", STATION])
@@ -220,15 +224,15 @@ fn first_page(address: SocketAddr) -> String {
 #[test]
 #[ignore = "requires OBSERVERIP_FIRMWARE"]
 fn serves_the_live_data_page_through_a_forwarded_port() {
-    let firmware = fs::read(firmware().0).expect("read the firmware");
+    let (firmware_path, image) = firmware();
     let directory = ScratchDir::new("livedata");
-    let (_simulator, _console, _diagnostics, address) = start(&directory);
+    let (_simulator, _console, _diagnostics, address) = start(&directory, &firmware_path);
     first_page(address);
     for (path, offset, len) in ASSETS {
         let response = get(address, path).unwrap_or_else(|error| panic!("{path}: {error}"));
         let body = body(&response).unwrap_or_else(|error| panic!("{path}: {error}"));
         assert!(
-            body == &firmware[offset..offset + len],
+            body == &image.bytes()[offset..offset + len],
             "{path}: {} bytes differ from the image's {len}",
             body.len()
         );
@@ -250,13 +254,10 @@ struct Station {
     next_poll: u64,
     console: String,
     resets: Vec<Reset>,
-    /// Host connections the router has accepted and not yet ended.
-    open: BTreeSet<SocketAddr>,
     /// For each host connection the router accepted, how many resets the
     /// machine had applied by then.
     accepted: BTreeMap<SocketAddr, usize>,
-    /// The last TCP segment the module's MAC took from the router.
-    last_tcp: Option<Vec<u8>>,
+    tcp: TcpTraffic,
     /// RTPR after the last step.
     receive_tail: u16,
     /// Skip records the TOE has written.
@@ -286,9 +287,8 @@ impl Station {
             next_poll: 0,
             console: String::new(),
             resets: Vec::new(),
-            open: BTreeSet::new(),
             accepted: BTreeMap::new(),
-            last_tcp: None,
+            tcp: TcpTraffic::default(),
             receive_tail: 0,
             skip_records: 0,
         };
@@ -347,20 +347,15 @@ impl Station {
         let simulated = self.simulated();
         let mut tap = Tap {
             board: self.machine.board_mut(),
-            last_tcp: &mut self.last_tcp,
+            tcp: &mut self.tcp,
+            resets: self.resets.len(),
+            now: simulated,
         };
         self.lan.poll(simulated, &mut tap);
         for event in self.lan.take_events() {
             eprintln!("{event}");
-            match event {
-                Event::Connected { peer, .. } => {
-                    self.open.insert(peer);
-                    self.accepted.insert(peer, self.resets.len());
-                }
-                Event::Closed { peer, .. } | Event::Reset { peer, .. } => {
-                    self.open.remove(&peer);
-                }
-                _ => {}
+            if let Event::Connected { peer, .. } = event {
+                self.accepted.insert(peer, self.resets.len());
             }
         }
         let output = self.machine.board_mut().uart0_mut().take_output();
@@ -377,9 +372,10 @@ impl Station {
     /// What happened so far, for a failure message.
     fn report(&self) -> String {
         format!(
-            "after {:?}; resets {:?}; console:\n{}",
+            "after {:?}; resets {:?}; TCP offered since the first reset:\n{}console:\n{}",
             self.simulated(),
             self.resets,
+            self.tcp.since_reset(),
             self.console
         )
     }
@@ -396,6 +392,23 @@ impl Station {
             if let Err(error) = self.step() {
                 panic!("{error} before {what} {}", self.report());
             }
+        }
+    }
+
+    /// Runs until the run stops, calling `check` after each step, and fails
+    /// after [`BOOT_TIMEOUT`] of real time.
+    fn run_until_fault(&mut self, mut check: impl FnMut(&Self)) -> StepError {
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "no stop: update the open question in the guide {}",
+                self.report()
+            );
+            if let Err(error) = self.step() {
+                return error;
+            }
+            check(self);
         }
     }
 
@@ -490,10 +503,148 @@ impl Station {
     }
 }
 
-/// The module's side of the wire, which notes the last TCP segment it took.
+/// One direction of a TCP connection: the router's segments to the module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TcpFlow {
+    router: SocketAddrV4,
+    module: SocketAddrV4,
+}
+
+/// What identifies a TCP segment from the router: a retransmission is equal to
+/// the segment it repeats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TcpSegment {
+    flow: TcpFlow,
+    sequence: TcpSeqNumber,
+    syn: bool,
+    fin: bool,
+}
+
+impl TcpSegment {
+    /// The segment `frame` carries, if it is an IPv4 TCP frame.
+    fn from_frame(frame: &[u8]) -> Option<Self> {
+        let ethernet = EthernetFrame::new_checked(frame).ok()?;
+        (ethernet.ethertype() == EthernetProtocol::Ipv4).then_some(())?;
+        let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
+        (ip.next_header() == IpProtocol::Tcp).then_some(())?;
+        let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+        Some(Self {
+            flow: TcpFlow {
+                router: SocketAddrV4::new(ip.src_addr(), tcp.src_port()),
+                module: SocketAddrV4::new(ip.dst_addr(), tcp.dst_port()),
+            },
+            sequence: tcp.seq_number(),
+            syn: tcp.syn(),
+            fin: tcp.fin(),
+        })
+    }
+}
+
+/// A TCP segment the router offered the module, and what became of it.
+#[derive(Debug)]
+struct TcpDelivery {
+    segment: TcpSegment,
+    /// On the station's clock.
+    at: Duration,
+    /// How many resets the machine had applied by then.
+    resets: usize,
+    /// [`Delivery::Dropped`] also when the test's filter held it back.
+    delivery: Delivery,
+}
+
+impl fmt::Display for TcpDelivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let TcpSegment {
+            flow,
+            sequence,
+            syn,
+            fin,
+        } = self.segment;
+        write!(
+            f,
+            "{:?} {} > {} seq {sequence}{}{}: {:?} after {} resets",
+            self.at,
+            flow.router,
+            flow.module,
+            if syn { " SYN" } else { "" },
+            if fin { " FIN" } else { "" },
+            self.delivery,
+            self.resets
+        )
+    }
+}
+
+/// Which of the router's TCP segments the test lets through to the module.
+#[derive(Default)]
+enum TcpFilter {
+    #[default]
+    All,
+    /// Only segments of flows not in the set: connections the module has not
+    /// seen yet.
+    NewConnections(BTreeSet<TcpFlow>),
+    /// Every segment but the FINs of one flow.
+    DropFin(TcpFlow),
+    /// Only this segment and its retransmissions.
+    Only(TcpSegment),
+}
+
+impl TcpFilter {
+    fn allows(&self, segment: TcpSegment) -> bool {
+        match self {
+            Self::All => true,
+            Self::NewConnections(existing) => !existing.contains(&segment.flow),
+            Self::DropFin(flow) => segment.flow != *flow || !segment.fin,
+            Self::Only(expected) => segment == *expected,
+        }
+    }
+}
+
+/// The router's TCP segments to the module, filtered and recorded.
+#[derive(Default)]
+struct TcpTraffic {
+    filter: TcpFilter,
+    deliveries: Vec<TcpDelivery>,
+}
+
+impl TcpTraffic {
+    /// Every flow the router has offered a segment of.
+    fn flows(&self) -> BTreeSet<TcpFlow> {
+        self.deliveries
+            .iter()
+            .map(|item| item.segment.flow)
+            .collect()
+    }
+
+    /// The segments the MAC took after the software reboot that follows a
+    /// watchdog reset.
+    fn accepted_after_reboot(&self) -> impl Iterator<Item = &TcpSegment> {
+        self.deliveries
+            .iter()
+            .filter(|item| item.resets == 2 && item.delivery == Delivery::Accepted)
+            .map(|item| &item.segment)
+    }
+
+    /// The last 16 segments offered since the first reset, one per line.
+    fn since_reset(&self) -> String {
+        let since: Vec<_> = self
+            .deliveries
+            .iter()
+            .filter(|item| item.resets > 0)
+            .collect();
+        since[since.len().saturating_sub(16)..]
+            .iter()
+            .map(|item| format!("{item}\n"))
+            .collect()
+    }
+}
+
+/// The module's side of the wire. The watchdog tests isolate one TCP cause at
+/// a time here while letting the board handle the original Ethernet frames.
 struct Tap<'a> {
     board: &'a mut Board,
-    last_tcp: &'a mut Option<Vec<u8>>,
+    tcp: &'a mut TcpTraffic,
+    resets: usize,
+    now: Duration,
 }
 
 impl net::Station for Tap<'_> {
@@ -502,22 +653,25 @@ impl net::Station for Tap<'_> {
     }
 
     fn receive_frame(&mut self, frame: &[u8]) -> Delivery {
-        let delivery = self.board.receive_frame(frame);
-        if delivery == Delivery::Accepted && tcp_flags(frame).is_some() {
-            *self.last_tcp = Some(frame.to_vec());
+        let Some(segment) = TcpSegment::from_frame(frame) else {
+            return self.board.receive_frame(frame);
+        };
+        let delivery = if self.tcp.filter.allows(segment) {
+            self.board.receive_frame(frame)
+        } else {
+            Delivery::Dropped
+        };
+        // The LAN will offer a paused frame again. Record its final disposition.
+        if delivery != Delivery::Paused {
+            self.tcp.deliveries.push(TcpDelivery {
+                segment,
+                at: self.now,
+                resets: self.resets,
+                delivery,
+            });
         }
         delivery
     }
-}
-
-/// The TCP flags of an IPv4 TCP frame, and its destination port.
-fn tcp_flags(frame: &[u8]) -> Option<(u8, u16)> {
-    if frame.get(12..14)? != [0x08, 0x00] || *frame.get(23)? != 6 {
-        return None;
-    }
-    let tcp = 14 + usize::from(frame.get(14)? & 0x0F) * 4;
-    let port = u16::from_be_bytes([*frame.get(tcp + 2)?, *frame.get(tcp + 3)?]);
-    Some((*frame.get(tcp + 13)?, port))
 }
 
 /// A large request that does not fit before the end of the receive ring. With
@@ -599,9 +753,12 @@ fn assert_empty_transmit(station: &Station, error: &StepError) {
 
 /// A watchdog reset in the middle of page requests leads to one software reboot.
 /// The router still holds the lease, so it forwards new connections while the
-/// rebooted image waits for DHCP. The image answers one with a transmit record of
-/// length 0, which the datasheet leaves open, and the run stops there. If the
-/// image serves the page again instead, the guide's open question has changed.
+/// rebooted image waits for DHCP. From the reset on, only the segments of
+/// connections the image has not seen reach it, so connections from before the
+/// reset cannot be what stops the run. The image answers one of the new
+/// connections' SYNs with a transmit record of length 0, which the datasheet
+/// leaves open, and the run stops there. If the image serves the page again
+/// instead, the guide's open question has changed.
 #[test]
 #[ignore = "requires OBSERVERIP_FIRMWARE"]
 fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
@@ -610,18 +767,15 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
     let (_, image) = firmware();
     let (mut station, address) = Station::boot(&image);
 
-    let stop = Arc::new(AtomicBool::new(false));
     let (served, results) = mpsc::channel();
+    // Each client keeps requesting the page until the station is gone and the
+    // forwarded port refuses it.
     let workers: Vec<_> = (0..CLIENTS)
         .map(|_| {
-            let stop = Arc::clone(&stop);
             let served = served.clone();
             thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
+                while let Ok(mut stream) = TcpStream::connect(address) {
                     // The router knows the request by its address once it accepts it.
-                    let Ok(mut stream) = TcpStream::connect(address) else {
-                        break;
-                    };
                     let Ok(peer) = stream.local_addr() else { break };
                     let whole = exchange(&mut stream, "/livedata.htm", 0)
                         .is_ok_and(|page| live_data(&page).is_ok());
@@ -634,14 +788,12 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
         .collect();
     drop(served);
     let mut whole = 0;
-    station.run_until("pages served under load", |station| {
+    station.run_until("pages served under load", |_| {
         whole += results.try_iter().filter(|&(_, page)| page).count();
-        whole >= SERVED_BEFORE_RESET && !station.open.is_empty()
+        whole >= SERVED_BEFORE_RESET
     });
-    eprintln!(
-        "watchdog reset with {} connections open after {whole} pages",
-        station.open.len()
-    );
+    eprintln!("watchdog reset after {whole} pages");
+    station.tcp.filter = TcpFilter::NewConnections(station.tcp.flows());
     station.machine.reset(Reset::Watchdog);
     station.run_until("reboot", |station| station.resets.len() == 2);
     assert_eq!(station.resets, [Reset::Watchdog, Reset::Reboot]);
@@ -651,16 +803,7 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
     let served_again = |accepted: &BTreeMap<SocketAddr, usize>, (peer, whole)| {
         whole && accepted.get(&peer).is_some_and(|&resets| resets > 0)
     };
-    let deadline = Instant::now() + BOOT_TIMEOUT;
-    let error = loop {
-        assert!(
-            Instant::now() < deadline,
-            "neither a stop nor a page {}",
-            station.report()
-        );
-        if let Err(error) = station.step() {
-            break error;
-        }
+    let error = station.run_until_fault(|station| {
         assert!(
             !results
                 .try_iter()
@@ -668,12 +811,17 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
             "the image served the page again: update the open question in the guide {}",
             station.report()
         );
-    };
+    });
     assert_empty_transmit(&station, &error);
+    let after_reboot: Vec<&TcpSegment> = station.tcp.accepted_after_reboot().collect();
+    assert!(
+        !after_reboot.is_empty() && after_reboot.iter().all(|segment| segment.syn),
+        "the rebooted image took only new connections' SYNs {}",
+        station.report()
+    );
 
     // A client may still hold a page the image sent before it stopped. Closing
     // the LAN ends every read, so each client reports what it got.
-    stop.store(true, Ordering::Relaxed);
     let accepted = std::mem::take(&mut station.accepted);
     drop(station);
     for worker in workers {
@@ -687,29 +835,32 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
     );
 }
 
-/// A watchdog reset while the router is still closing a page's connection. The
-/// router retransmits its FIN to the rebooted image, which answers it before it
-/// has its lease with a transmit record of length 0, as under load, though no
-/// new connection arrives.
+/// A watchdog reset while the router's FIN on a page's connection awaits the
+/// module's acknowledgment. The test holds the FIN back from the image before
+/// the reset, then lets only that FIN's retransmissions through. The rebooted
+/// image answers one before it has its lease with a transmit record of length
+/// 0, as under load, though no new connection arrives.
 #[test]
 #[ignore = "requires OBSERVERIP_FIRMWARE"]
-fn a_reboot_with_a_connection_still_closing_stops_at_an_empty_transmit() {
+fn a_reboot_with_an_unacknowledged_router_fin_stops_at_an_empty_transmit() {
     let (_, image) = firmware();
     let (mut station, address) = Station::boot(&image);
     station.first_page(address);
+    let earlier = station.tcp.flows();
 
     // A host that has the whole page but keeps its side of the connection open.
     let (sender, receiver) = mpsc::channel();
-    let client = thread::spawn(move || -> io::Result<TcpStream> {
-        let mut stream = TcpStream::connect(address)?;
-        let page = exchange(&mut stream, "/livedata.htm", 0)?;
-        let _ = sender.send(page);
-        Ok(stream)
+    thread::spawn(move || {
+        let result = TcpStream::connect(address).and_then(|mut stream| {
+            let page = exchange(&mut stream, "/livedata.htm", 0)?;
+            Ok((stream, page))
+        });
+        let _ = sender.send(result);
     });
     let deadline = Instant::now() + RESPONSE_TIMEOUT;
-    let page = loop {
-        if let Ok(page) = receiver.try_recv() {
-            break page;
+    let (stream, page) = loop {
+        if let Ok(result) = receiver.try_recv() {
+            break result.unwrap_or_else(|error| panic!("{error} {}", station.report()));
         }
         assert!(Instant::now() < deadline, "no page {}", station.report());
         station
@@ -717,29 +868,54 @@ fn a_reboot_with_a_connection_still_closing_stops_at_an_empty_transmit() {
             .unwrap_or_else(|error| panic!("{error} {}", station.report()));
     };
     live_data(&page).unwrap_or_else(|error| panic!("{error}"));
-    station.machine.reset(Reset::Watchdog);
-    // The host's FIN reaches the router only after the reset.
-    drop(client.join().expect("the client").expect("the connection"));
-
-    let deadline = Instant::now() + BOOT_TIMEOUT;
-    let error = loop {
-        assert!(
-            Instant::now() < deadline,
-            "no stop: update the open question in the guide {}",
-            station.report()
-        );
-        if let Err(error) = station.step() {
-            break error;
-        }
+    let page_flows: Vec<TcpFlow> = station
+        .tcp
+        .flows()
+        .difference(&earlier)
+        .filter(|flow| flow.module.port() == 80)
+        .copied()
+        .collect();
+    let [flow] = page_flows[..] else {
+        panic!("not one new connection to port 80: {page_flows:?}");
     };
+
+    // The host's FIN makes the router send its own, which the image never gets.
+    station.tcp.filter = TcpFilter::DropFin(flow);
+    stream.shutdown(Shutdown::Write).expect("the host's FIN");
+    let dropped_fin = |station: &Station| {
+        station.tcp.deliveries.iter().find_map(|item| {
+            (item.segment.flow == flow && item.segment.fin && item.delivery == Delivery::Dropped)
+                .then_some((item.segment, item.at))
+        })
+    };
+    station.run_until("the router's FIN", |station| dropped_fin(station).is_some());
+    let (fin, sent) = dropped_fin(&station).expect("the router's FIN");
+
+    let reset = station.simulated();
+    station.machine.reset(Reset::Watchdog);
+    station.tcp.filter = TcpFilter::Only(fin);
+    let error = station.run_until_fault(|_| {});
     assert_empty_transmit(&station, &error);
-    let (flags, port) = station
-        .last_tcp
-        .as_deref()
-        .and_then(tcp_flags)
-        .expect("a TCP segment from the router");
-    assert!(
-        flags & 0x01 != 0 && port == 80,
-        "the image's last TCP segment was not the router's FIN: flags {flags:#04x}, port {port}"
+    let offered: Vec<Duration> = station
+        .tcp
+        .deliveries
+        .iter()
+        .filter(|item| item.segment == fin)
+        .map(|item| item.at - sent)
+        .collect();
+    eprintln!(
+        "the router offered its FIN at {offered:?} after the first time; the reset came \
+         {:?} after it and the stop {:?} after it",
+        reset - sent,
+        station.simulated() - sent
     );
+    assert!(
+        station
+            .tcp
+            .accepted_after_reboot()
+            .any(|&segment| segment == fin),
+        "the rebooted image never took the FIN's retransmission {}",
+        station.report()
+    );
+    drop(stream);
 }

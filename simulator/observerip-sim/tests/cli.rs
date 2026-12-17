@@ -1,11 +1,19 @@
 //! Offline CLI regressions using small, synthetic flash and boot images.
 
+#[cfg(unix)]
+use std::collections::VecDeque;
+#[cfg(unix)]
+use std::fmt;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+#[cfg(unix)]
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use observerip_sim::board::PROGRAM_SRAM_SIZE;
 use observerip_sim::boot;
@@ -414,24 +422,81 @@ impl Drop for Running {
     }
 }
 
+#[cfg(unix)]
+const STDERR_LINES: usize = 64;
+
+#[cfg(unix)]
+#[derive(Default)]
+struct StderrTail(VecDeque<String>);
+
+#[cfg(unix)]
+impl StderrTail {
+    fn push(&mut self, line: String) {
+        if self.0.len() == STDERR_LINES {
+            self.0.pop_front();
+        }
+        self.0.push_back(line);
+    }
+}
+
+#[cfg(unix)]
+impl fmt::Display for StderrTail {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for line in &self.0 {
+            writeln!(formatter, "{line}")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn time_left(deadline: Instant) -> Result<Duration, RecvTimeoutError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or(RecvTimeoutError::Timeout)
+}
+
+#[cfg(unix)]
+fn recv_stderr_before(
+    lines: &Receiver<String>,
+    deadline: Instant,
+) -> Result<String, RecvTimeoutError> {
+    // A buffered message can satisfy recv_timeout even after its deadline.
+    let result = lines.recv_timeout(time_left(deadline)?);
+    time_left(deadline)?;
+    result
+}
+
 /// Waits until `deadline` for a line that `matches` accepts, failing with the
 /// lines that came instead.
 #[cfg(unix)]
 fn wait_for_line(
-    lines: &std::sync::mpsc::Receiver<String>,
-    deadline: std::time::Instant,
+    lines: &Receiver<String>,
+    deadline: Instant,
     what: &str,
     matches: impl Fn(&str) -> bool,
 ) -> String {
-    let mut seen = Vec::new();
+    let mut seen = StderrTail::default();
     loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        match lines.recv_timeout(left) {
+        match recv_stderr_before(lines, deadline) {
             Ok(line) if matches(&line) => return line,
             Ok(line) => seen.push(line),
-            Err(error) => panic!("no {what} ({error}); stderr:\n{}", seen.join("\n")),
+            Err(error) => panic!("no {what} ({error}); stderr:\n{seen}"),
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_expired_stderr_deadline_rejects_a_buffered_readiness_line() {
+    let (sender, lines) = std::sync::mpsc::sync_channel(1);
+    sender.send("ready".to_owned()).expect("queue readiness");
+    assert_eq!(
+        recv_stderr_before(&lines, Instant::now()),
+        Err(RecvTimeoutError::Timeout)
+    );
+    assert_eq!(lines.try_recv().as_deref(), Ok("ready"));
 }
 
 /// Ctrl-C ends a forwarding run the way its limit would: with the final flash
@@ -442,8 +507,7 @@ fn ctrl_c_saves_the_flash_state_and_prints_the_summary() {
     use std::io::{BufRead as _, BufReader};
     use std::net::{SocketAddr, TcpStream};
     use std::process::Stdio;
-    use std::sync::mpsc::{self, RecvTimeoutError};
-    use std::time::{Duration, Instant};
+    use std::sync::mpsc;
 
     /// How long each stage may take: starting, and ending after Ctrl-C.
     const STAGE: Duration = Duration::from_secs(30);
@@ -455,6 +519,7 @@ fn ctrl_c_saves_the_flash_state_and_prints_the_summary() {
     let state = directory.path().join("module.flash");
     // The fixture loops forever without an instruction limit, so the guard
     // ends the run if the test fails.
+    let deadline = Instant::now() + STAGE;
     let mut run = Running(
         sim()
             .arg("run")
@@ -480,7 +545,6 @@ fn ctrl_c_saves_the_flash_state_and_prints_the_summary() {
         }
     });
 
-    let deadline = Instant::now() + STAGE;
     let first = wait_for_line(&lines, deadline, "forwarded port", |line| {
         line.starts_with("observerip-sim: forwarding ")
     });
@@ -491,7 +555,9 @@ fn ctrl_c_saves_the_flash_state_and_prints_the_summary() {
         .unwrap_or_else(|| panic!("no forwarded address: {first}"));
     // The run accepts connections only after an instruction, and refuses this
     // one because the module has no lease, so the refusal shows the run started.
-    let _connection = TcpStream::connect_timeout(&address, STAGE).expect("connect");
+    let _connection =
+        TcpStream::connect_timeout(&address, time_left(deadline).expect("time left to connect"))
+            .expect("connect");
     wait_for_line(&lines, deadline, "refusal", |line| {
         line.contains("refused connection")
     });
@@ -499,6 +565,7 @@ fn ctrl_c_saves_the_flash_state_and_prints_the_summary() {
         !state.exists(),
         "nothing in flash changed, so nothing saved yet"
     );
+    let deadline = Instant::now() + STAGE;
     let interrupt = Command::new("kill")
         .args(["-INT", &run.0.id().to_string()])
         .status()
@@ -506,33 +573,33 @@ fn ctrl_c_saves_the_flash_state_and_prints_the_summary() {
     assert!(interrupt.success());
 
     // The rest of stderr, up to the run's exit.
-    let deadline = Instant::now() + STAGE;
-    let mut rest = Vec::new();
+    let mut rest = StderrTail::default();
+    let (mut stopped, mut traced, mut summarized) = (false, false, false);
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match lines.recv_timeout(left) {
-            Ok(line) => rest.push(line),
+        match recv_stderr_before(&lines, deadline) {
+            Ok(line) => {
+                stopped |= line.contains("stopped by Ctrl-C");
+                traced |= line.contains("SJMP");
+                summarized |= line.contains(" instructions, ");
+                rest.push(line);
+            }
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
-                panic!("still running after Ctrl-C; stderr:\n{}", rest.join("\n"))
+                panic!("still running after Ctrl-C; stderr:\n{rest}");
             }
         }
     }
-    let rest = rest.join("\n");
     let status = loop {
         if let Some(status) = run.0.try_wait().expect("wait for the run") {
             break status;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the run closed stderr but did not exit"
-        );
-        thread::sleep(Duration::from_millis(10));
+        let left = time_left(deadline).expect("the run closed stderr but did not exit");
+        thread::sleep(left.min(Duration::from_millis(10)));
     };
     assert!(status.success(), "{status}: {rest}");
-    assert!(rest.contains("stopped by Ctrl-C"), "{rest}");
-    assert!(rest.contains("SJMP"), "the trace: {rest}");
-    assert!(rest.contains(" instructions, "), "the summary: {rest}");
+    assert!(stopped, "{rest}");
+    assert!(traced, "the trace: {rest}");
+    assert!(summarized, "the summary: {rest}");
     assert_eq!(
         fs::read(&state).expect("the final save").len(),
         FLASH_SIZE,
