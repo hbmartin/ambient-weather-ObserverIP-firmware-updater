@@ -809,35 +809,20 @@ impl Marks {
     }
 }
 
-/// Checks that the module took the whole POST of `body` to `page` from the
-/// host client at `client`, and then reset that connection itself, and that
-/// the router passed the reset on to the client before its own timeout could
-/// have ended the connection. The two directions of the wire are matched by
-/// both addresses and ports, and the request is read from the router's SYN
-/// on, whichever segments carry it. Only frames the module's MAC accepted
-/// count as reaching the module, and a frame the module sent in the same poll
-/// as one it accepted came first: the LAN takes the module's frames before it
-/// offers the router's.
-fn assert_module_reset(
-    station: &Station,
-    marks: Marks,
-    client: SocketAddr,
-    page: &str,
-    body: &str,
-) {
-    let web = SocketAddrV4::new(station.address(), 80);
-    let request = post_request(page, body);
-    let accepted = segments(
-        station.received[marks.received..]
-            .iter()
-            .filter(|received| received.delivery == Delivery::Accepted)
-            .map(|received| (received.at, &received.frame[..])),
-    );
-    let from_module = segments(
-        station.sent[marks.sent..]
-            .iter()
-            .map(|sent| (sent.at, &sent.frame[..])),
-    );
+/// What the router sent the module at `web` on the one connection the module
+/// accepted, from the router's SYN on up to the module's reset, whichever
+/// segments carried it: `accepted` holds the segments the module took, and
+/// `from_module` the ones it sent.
+///
+/// # Panics
+///
+/// If the module accepted other than one connection, the router opened it
+/// with other than one SYN, or the module did not reset it.
+fn request_before_reset(
+    web: SocketAddrV4,
+    accepted: &[Segment],
+    from_module: &[Segment],
+) -> Vec<u8> {
     // A SYN-ACK sent again is the same connection.
     let connections: Vec<SocketAddrV4> = from_module
         .iter()
@@ -875,8 +860,40 @@ fn assert_module_reset(
             segment.source == router && segment.destination == web && segment.at < reset.at
         })
         .collect();
+    stream(&carried, syn.wrapping_add(1))
+}
+
+/// Checks that the module took the whole POST of `body` to `page` from the
+/// host client at `client`, and then reset that connection itself, and that
+/// the router passed the reset on to the client before its own timeout could
+/// have ended the connection. The two directions of the wire are matched by
+/// both addresses and ports, and the request is read from the router's SYN
+/// on, whichever segments carry it. Only frames the module's MAC accepted
+/// count as reaching the module, and a frame the module sent in the same poll
+/// as one it accepted came first: the LAN takes the module's frames before it
+/// offers the router's.
+fn assert_module_reset(
+    station: &Station,
+    marks: Marks,
+    client: SocketAddr,
+    page: &str,
+    body: &str,
+) {
+    let web = SocketAddrV4::new(station.address(), 80);
+    let request = post_request(page, body);
+    let accepted = segments(
+        station.received[marks.received..]
+            .iter()
+            .filter(|received| received.delivery == Delivery::Accepted)
+            .map(|received| (received.at, &received.frame[..])),
+    );
+    let from_module = segments(
+        station.sent[marks.sent..]
+            .iter()
+            .map(|sent| (sent.at, &sent.frame[..])),
+    );
     assert_eq!(
-        String::from_utf8_lossy(&stream(&carried, syn.wrapping_add(1))),
+        String::from_utf8_lossy(&request_before_reset(web, &accepted, &from_module)),
         request,
         "the module took the whole request to {page}, with both fields, before its reset"
     );
@@ -896,6 +913,61 @@ fn assert_module_reset(
         reason.contains("module") && *lasted < CONNECTION_TIMEOUT,
         "the router reset {client} before its timeout could have: {:?}",
         resets[0]
+    );
+}
+
+/// A POST split inside its request line is read whole from the router's
+/// SYN on, a segment sent again counts once, and what reached the module
+/// after its reset does not count. The segments are made up, so no firmware
+/// is needed.
+#[test]
+fn a_post_split_inside_its_request_line_is_read_whole() {
+    let web = SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 100), 80);
+    let router = SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 1), 49_152);
+    let request = post_request(LIVE_DATA_PAGE, POSTED_FIELDS);
+    let (start, rest) = request.as_bytes().split_at(2);
+    assert_eq!(start, b"PO", "split inside the method");
+    let segment = |at: u64, source, destination, seq: u32, payload: &[u8]| Segment {
+        at: Duration::from_millis(at),
+        source,
+        destination,
+        seq,
+        syn: false,
+        ack: true,
+        rst: false,
+        payload: payload.to_vec(),
+    };
+    let end = 1_001 + u32::try_from(request.len()).expect("short");
+    let accepted = [
+        Segment {
+            syn: true,
+            ack: false,
+            ..segment(1, router, web, 1_000, b"")
+        },
+        segment(3, router, web, 1_001, start),
+        segment(4, router, web, 1_003, rest),
+        segment(5, router, web, 1_001, start),
+        segment(7, router, web, end, b"late"),
+    ];
+    let from_module = [
+        Segment {
+            syn: true,
+            ..segment(2, web, router, 5_000, b"")
+        },
+        Segment {
+            rst: true,
+            ..segment(6, web, router, 5_001, b"")
+        },
+    ];
+    assert!(
+        !accepted
+            .iter()
+            .any(|segment| segment.payload.starts_with(b"POST ")),
+        "no segment carries the method whole"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&request_before_reset(web, &accepted, &from_module)),
+        request
     );
 }
 
