@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use observerip_sim::board::PROGRAM_SRAM_SIZE;
 use observerip_sim::boot;
 use observerip_sim::image::{ENTRY_ADDRESS, ERASED, FLASH_SIZE, LOAD_ADDRESS};
+use observerip_sim::pcap;
 
 #[path = "support/scratch.rs"]
 mod scratch;
@@ -186,7 +187,40 @@ fn a_run_that_cannot_start_leaves_no_capture() {
     let state = directory.path().join("module.flash");
     let (output, diagnostics) = run(&["--flash-state".into(), state.into()]);
     assert!(output.status.success(), "{diagnostics}");
-    assert!(capture.exists(), "{diagnostics}");
+    let file = fs::File::open(&capture).expect("the capture");
+    pcap::read_complete(file).unwrap_or_else(|error| panic!("{error}: {diagnostics}"));
+}
+
+/// A capture file that cannot take its header stops the run before it starts
+/// and is removed. With the file size limit at 0 and SIGXFSZ ignored, the
+/// first write to the file fails with EFBIG, even one of a few bytes that a
+/// buffer would otherwise hold until the first poll, which a run of no
+/// instructions never reaches.
+#[cfg(unix)]
+#[test]
+fn a_capture_that_cannot_take_its_header_stops_the_run() {
+    let directory = ScratchDir::new("capture-full");
+    let firmware = firmware(&directory, 0x30);
+    let capture = directory.path().join("wire.pcap");
+    let (output, diagnostics) = diag(
+        Command::new("sh")
+            .args(["-c", r#"trap "" XFSZ; ulimit -f 0; exec "$@""#, "sh"])
+            .arg(env!("CARGO_BIN_EXE_observerip-sim"))
+            .arg("run")
+            .arg(&firmware)
+            .args(["--forward-udp", "127.0.0.1:0:25122"])
+            .args(["--max-instructions", "0", "--capture"])
+            .arg(&capture),
+    );
+    assert!(!output.status.success(), "{diagnostics}");
+    assert!(
+        diagnostics.contains("capturing the wire to"),
+        "{diagnostics}"
+    );
+    assert!(
+        !capture.exists(),
+        "the capture was left behind: {diagnostics}"
+    );
 }
 
 #[test]

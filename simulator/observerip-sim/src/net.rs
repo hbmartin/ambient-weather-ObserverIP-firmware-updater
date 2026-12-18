@@ -54,10 +54,13 @@ const LOCAL_PORTS: RangeInclusive<u16> = 49_152..=65_535;
 /// Connections each forwarded port accepts per poll, so that a busy listener
 /// still leaves the poll time for the connections already open.
 const ACCEPT_BUDGET: usize = 8;
-/// How long, on the station's clock, a forwarded connection may go without
-/// the module's acknowledgment before the router aborts it. A connection that
-/// ends sooner with [`Event::Reset`] for "the module reset it or stopped
-/// answering" was reset by the module.
+/// The router's TCP timeout for a forwarded connection, on the station's
+/// clock. smoltcp aborts the connection when the module sends nothing for this
+/// long while the router is connecting or has data the module has not
+/// acknowledged; an idle connection never times out. The router reports that
+/// abort with the same [`Event::Reset`] reason as a reset the module sends, so
+/// a connection reset after less than this was not timed out. Whether the
+/// module sent a reset only the wire shows.
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a closed router socket may wait to send its reset before the router
 /// frees it anyway. smoltcp sends the reset only once it knows the module's
@@ -141,7 +144,8 @@ pub enum Event {
         /// On the station's clock, from when the router accepted the host's
         /// connection until it ended.
         lasted: Duration,
-        /// Which side ended it.
+        /// Which side ended it. A reset from the module and the router's
+        /// [`CONNECTION_TIMEOUT`] give the same reason.
         reason: &'static str,
     },
     /// A host program's connection could not be forwarded.
@@ -497,13 +501,18 @@ impl VirtualLan {
     /// Writes every frame on the wire from now on to `out` as a pcap file,
     /// timed by the station's clock: the station's frames as the router takes
     /// them, and the router's as the station takes them. A write that fails
-    /// stops the capture with [`Event::CaptureFailed`].
+    /// stops the capture with [`Event::CaptureFailed`]. The file header is
+    /// flushed before this returns, so a file that cannot take it fails here,
+    /// not on the first poll, which a run may never reach.
     ///
     /// # Errors
     ///
-    /// Returns the error from writing the file header.
+    /// Returns the error from writing or flushing the file header. The LAN
+    /// then captures nothing.
     pub fn capture(&mut self, out: Box<dyn Write + Send>) -> io::Result<()> {
-        self.capture = Some(pcap::Writer::new(out)?);
+        let mut capture = pcap::Writer::new(out)?;
+        capture.flush()?;
+        self.capture = Some(capture);
         Ok(())
     }
 
@@ -1858,6 +1867,21 @@ mod tests {
         }
     }
 
+    /// A file that takes every write but cannot flush, as one past its size
+    /// limit does once a buffer in front of it writes through.
+    #[derive(Clone, Default)]
+    struct Unflushable(Shared);
+
+    impl Write for Unflushable {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("the file is full"))
+        }
+    }
+
     /// The UDP source and destination ports and payload of an Ethernet frame.
     fn udp_of(frame: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
         let ethernet = EthernetFrame::new_checked(frame).ok()?;
@@ -1900,6 +1924,33 @@ mod tests {
         assert!(
             records.iter().all(|(at, _)| (started..=ended).contains(at)),
             "{started:?}..={ended:?}"
+        );
+    }
+
+    /// A capture whose header cannot be flushed is refused at once, and the
+    /// LAN captures nothing afterwards, so it reports no failure later.
+    #[test]
+    fn a_capture_whose_header_cannot_be_flushed_is_refused() {
+        let mut setup = Setup::leased(Behavior::Silent);
+        let out = Unflushable::default();
+        let error = setup
+            .lan
+            .capture(Box::new(out.clone()))
+            .expect_err("the header cannot be flushed");
+        assert_eq!(error.to_string(), "the file is full");
+        let header = out.0.0.lock().expect("lock").len();
+        assert_eq!(header, 24, "only the header was written");
+
+        let (client, forward) = udp_forward(&mut setup, ECHO_PORT, UdpDestination::Module);
+        client.send_to(b"hello", forward).expect("send");
+        receive_datagram(&mut setup, &client);
+        assert_eq!(out.0.0.lock().expect("lock").len(), header);
+        let events = setup.lan.take_events();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::CaptureFailed { .. })),
+            "{events:?}"
         );
     }
 

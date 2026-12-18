@@ -326,6 +326,8 @@ fn serve_through_proxy(
             resend: SCALED_RESEND * 3 / 2,
             give_up: SCALED_RESEND * 12,
             dally: SCALED_RESEND * 3,
+            // The in-process server never exits under the client.
+            drain: Duration::ZERO,
         };
         let fetched =
             strict_client::fetch(&client, proxy.request, "image.bin", client_timing, &|| {

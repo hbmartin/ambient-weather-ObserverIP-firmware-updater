@@ -81,7 +81,24 @@ impl<W: Write> Writer<W> {
 /// or with a record whose header no writer could have written: longer than
 /// the file's snapshot length or than the frame it came from, or with a
 /// microsecond count of a second or more.
-pub fn read(mut input: impl Read) -> io::Result<Vec<(Duration, Vec<u8>)>> {
+pub fn read(input: impl Read) -> io::Result<Vec<(Duration, Vec<u8>)>> {
+    read_records(input, false)
+}
+
+/// Reads every record of a pcap file that a [`Writer`] has finished writing,
+/// as [`read`] does, but refuses one that ends inside a record.
+///
+/// # Errors
+///
+/// As [`read`], and [`io::ErrorKind::InvalidData`] for bytes after the last
+/// whole record.
+pub fn read_complete(input: impl Read) -> io::Result<Vec<(Duration, Vec<u8>)>> {
+    read_records(input, true)
+}
+
+/// The records of a pcap file. With `complete`, bytes after the last whole
+/// record are an error; otherwise they are a record still being written.
+fn read_records(mut input: impl Read, complete: bool) -> io::Result<Vec<(Duration, Vec<u8>)>> {
     let mut bytes = Vec::new();
     input.read_to_end(&mut bytes)?;
     let word = |at: usize| {
@@ -127,6 +144,12 @@ pub fn read(mut input: impl Read) -> io::Result<Vec<(Duration, Vec<u8>)>> {
         records.push((time, frame.to_vec()));
         at = start + frame.len();
     }
+    if complete && at != bytes.len() {
+        return Err(invalid(&format!(
+            "the file ends inside a record, {} bytes after the last whole one",
+            bytes.len() - at
+        )));
+    }
     Ok(records)
 }
 
@@ -148,8 +171,17 @@ mod tests {
             read(&bytes[..]).expect("read"),
             [(first, vec![1; 60]), (second, vec![2; 1514])]
         );
-        // A record cut short is left out.
+        // A record cut short is left out, unless the file is finished.
         assert_eq!(read(&bytes[..bytes.len() - 1]).expect("read").len(), 1);
+        assert_eq!(read_complete(&bytes[..]).expect("read").len(), 2);
+        assert_eq!(read_complete(&bytes[..24]).expect("only a header"), []);
+        for end in [bytes.len() - 1, 24 + 16 + 60 + 15, 24 + 1] {
+            assert_eq!(
+                read_complete(&bytes[..end]).expect_err("cut short").kind(),
+                io::ErrorKind::InvalidData,
+                "{end}"
+            );
+        }
         assert_eq!(
             read(&bytes[1..]).expect_err("no header").kind(),
             io::ErrorKind::InvalidData

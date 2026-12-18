@@ -326,7 +326,7 @@ impl UdpRelay {
             })
         };
         let free = |host: &HostSocket| {
-            !host.forward && host.address.ip() == via.ip() && serves(host) && !taken(host.address)
+            !host.forward && same_host(host.address, via) && serves(host) && !taken(host.address)
         };
         let found = self
             .sockets
@@ -349,8 +349,8 @@ impl UdpRelay {
         now: Duration,
         events: &mut Vec<Event>,
     ) -> Option<usize> {
-        let opened = UdpSocket::bind((via.ip(), module_port))
-            .or_else(|_| UdpSocket::bind((via.ip(), 0)))
+        let opened = UdpSocket::bind(on_port(via, module_port))
+            .or_else(|_| UdpSocket::bind(on_port(via, 0)))
             .and_then(|socket| {
                 socket.set_nonblocking(true)?;
                 let address = socket.local_addr()?;
@@ -370,7 +370,7 @@ impl UdpRelay {
             }
             Err(error) => {
                 events.push(Event::UdpFailed {
-                    address: SocketAddr::new(via.ip(), module_port),
+                    address: on_port(via, module_port),
                     error: error.to_string(),
                 });
                 None
@@ -421,9 +421,28 @@ impl UdpRelay {
     }
 }
 
+/// `address` on `port`. An IPv6 address keeps its interface scope and flow
+/// label, without which a link-local address cannot be bound.
+fn on_port(address: SocketAddr, port: u16) -> SocketAddr {
+    let mut address = address;
+    address.set_port(port);
+    address
+}
+
+/// Whether `a` and `b` are on the same host address, whatever their ports:
+/// the same IP and, for IPv6, the same interface scope, since one link-local
+/// address can be on several interfaces.
+fn same_host(a: SocketAddr, b: SocketAddr) -> bool {
+    match (a, b) {
+        (SocketAddr::V6(a), SocketAddr::V6(b)) => a.ip() == b.ip() && a.scope_id() == b.scope_id(),
+        _ => a.ip() == b.ip(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddrV6;
 
     fn peer(text: &str) -> SocketAddr {
         text.parse().expect("address")
@@ -461,6 +480,85 @@ mod tests {
             .router_port;
         assert_eq!(first, 25_120);
         assert_eq!(second, *LOCAL_PORTS.start());
+    }
+
+    #[test]
+    fn an_address_keeps_its_interface_scope_on_another_port() {
+        let link_local = "fe80::1".parse().expect("address");
+        let scoped = SocketAddr::V6(SocketAddrV6::new(link_local, 5_000, 7, 3));
+        let SocketAddr::V6(moved) = on_port(scoped, 25_124) else {
+            panic!("still IPv6");
+        };
+        assert_eq!(
+            (moved.port(), moved.scope_id(), moved.flowinfo()),
+            (25_124, 3, 7)
+        );
+        assert!(same_host(scoped, on_port(scoped, 0)));
+        let other_interface = SocketAddr::V6(SocketAddrV6::new(link_local, 5_000, 7, 4));
+        assert!(!same_host(scoped, other_interface));
+        assert!(same_host(peer("127.0.0.1:1"), peer("127.0.0.1:2")));
+        assert!(!same_host(peer("127.0.0.1:1"), peer("127.0.0.2:1")));
+        assert!(!same_host(peer("127.0.0.1:1"), peer("[::1]:1")));
+    }
+
+    /// The interface scope of `fe80::1` on `lo0`, which macOS gives every
+    /// host.
+    #[cfg(target_os = "macos")]
+    fn loopback_link_local_scope() -> u32 {
+        let output = std::process::Command::new("ifconfig")
+            .arg("lo0")
+            .output()
+            .expect("running ifconfig");
+        let listing = String::from_utf8_lossy(&output.stdout);
+        listing
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("inet6 fe80::1%lo0 "))
+            .find_map(|rest| {
+                let mut words = rest.split_whitespace();
+                words.find(|word| *word == "scopeid")?;
+                u32::from_str_radix(words.next()?.strip_prefix("0x")?, 16).ok()
+            })
+            .unwrap_or_else(|| panic!("lo0 has no fe80::1: {listing}"))
+    }
+
+    /// A socket the relay opens beside a forward on a link-local address is
+    /// bound on the forward's interface, and another program reuses it: an
+    /// address without its scope cannot be bound, and matches no socket.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_alternate_beside_a_link_local_forward_keeps_its_interface() {
+        let scope = loopback_link_local_scope();
+        let link_local = "fe80::1".parse().expect("address");
+        let forward = UdpSocket::bind(SocketAddrV6::new(link_local, 0, 0, scope))
+            .expect("binding fe80::1 on lo0");
+        let via = forward.local_addr().expect("address");
+        let mut relay = UdpRelay::new(Ipv4Addr::new(192, 0, 2, 254));
+        let mut sockets = SocketSet::new(Vec::new());
+        relay
+            .forward(forward, 25_122, UdpDestination::Module)
+            .expect("forward");
+        let mut events = Vec::new();
+        let program = |port| SocketAddr::V6(SocketAddrV6::new(link_local, port, 0, scope));
+        relay
+            .mapping(&mut sockets, program(25_120), via)
+            .expect("a free port");
+        let opened = relay
+            .host_socket(0, 25_124, Duration::ZERO, &mut events)
+            .expect("opened");
+        assert!(events.is_empty(), "{events:?}");
+        let SocketAddr::V6(alternate) = relay.sockets[opened].address else {
+            panic!("an IPv6 alternate");
+        };
+        assert_eq!((*alternate.ip(), alternate.scope_id()), (link_local, scope));
+        relay
+            .mapping(&mut sockets, program(25_121), via)
+            .expect("a free port");
+        assert_eq!(
+            relay.host_socket(1, 25_124, Duration::ZERO, &mut events),
+            Some(opened),
+            "another program's exchange reuses it"
+        );
+        assert_eq!(relay.sockets.len(), 2);
     }
 
     #[test]

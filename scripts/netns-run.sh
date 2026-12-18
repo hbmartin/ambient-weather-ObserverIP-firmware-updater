@@ -20,10 +20,11 @@
 #
 # The command's namespace has the test peer's end of the link, 198.18.1.1/24,
 # and the simulator mirror's 198.18.0.1 and 198.18.0.100 on lo. The CLI's
-# namespace has 198.18.1.2/24. The tests check both namespaces before they
-# run the CLI, resolving the link's namespace IDs with util-linux lsns, and
-# enter the CLI's namespace with nsenter --net through a handle they hold to
-# the namespace they checked. The command gets:
+# namespace has 198.18.1.2/24. Both are owned by the user namespace this
+# script makes. The tests check both namespaces before they run the CLI,
+# resolving the link's namespace IDs and the namespaces' owner with util-linux
+# lsns (2.38 or later), and enter the CLI's namespace with nsenter --net
+# through a handle they hold to the namespace they checked. The command gets:
 #
 #   OBSERVERIP_NETNS_PEER       198.18.1.1
 #   OBSERVERIP_NETNS_HOST_IP    198.18.1.2

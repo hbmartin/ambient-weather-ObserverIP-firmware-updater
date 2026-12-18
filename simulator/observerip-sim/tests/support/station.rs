@@ -36,6 +36,15 @@ pub struct Sent {
     pub frame: Vec<u8>,
 }
 
+/// A frame offered to the module's MAC, when, on the station's clock, and what
+/// the MAC did with it. A frame the MAC paused is offered, and recorded, again.
+#[derive(Debug, Clone)]
+pub struct Received {
+    pub at: Duration,
+    pub frame: Vec<u8>,
+    pub delivery: Delivery,
+}
+
 /// A UDP datagram in an Ethernet frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Datagram {
@@ -108,7 +117,7 @@ impl Datagram {
 struct Tap<'a> {
     board: &'a mut Board,
     sent: &'a mut Vec<Sent>,
-    received: &'a mut Vec<Sent>,
+    received: &'a mut Vec<Received>,
     now: Duration,
 }
 
@@ -124,11 +133,13 @@ impl net::Station for Tap<'_> {
     }
 
     fn receive_frame(&mut self, frame: &[u8]) -> Delivery {
-        self.received.push(Sent {
+        let delivery = self.board.receive_frame(frame);
+        self.received.push(Received {
             at: self.now,
             frame: frame.to_vec(),
+            delivery,
         });
-        self.board.receive_frame(frame)
+        delivery
     }
 }
 
@@ -140,8 +151,9 @@ pub struct Station {
     pub resets: Vec<(Duration, Reset)>,
     /// The frames the module sent.
     pub sent: Vec<Sent>,
-    /// The frames offered to the module's MAC: the router's and injected ones.
-    pub received: Vec<Sent>,
+    /// The frames offered to the module's MAC, the router's and injected ones,
+    /// and what it did with each.
+    pub received: Vec<Received>,
     /// What the LAN reported, in order.
     pub events: Vec<Event>,
 }
@@ -240,11 +252,13 @@ impl Station {
 
     /// Offers `frame` to the module's MAC.
     pub fn inject(&mut self, frame: &[u8]) -> Delivery {
-        self.received.push(Sent {
+        let delivery = self.machine.board_mut().receive_frame(frame);
+        self.received.push(Received {
             at: self.now(),
             frame: frame.to_vec(),
+            delivery,
         });
-        self.machine.board_mut().receive_frame(frame)
+        delivery
     }
 
     /// The UDP datagrams the module sent since `since`.

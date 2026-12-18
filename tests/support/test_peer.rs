@@ -264,7 +264,9 @@ impl TestPeer {
         // has exited.
         let limit = match &script {
             Script::Client { limit, .. } => *limit + SETTLE_LIMIT,
-            Script::Impaired { timing, .. } => timing.give_up.max(timing.dally) + POLL * 10,
+            Script::Impaired { timing, .. } => {
+                timing.give_up.max(timing.dally) + timing.drain + POLL * 10
+            }
             Script::Fetch | Script::Abort { .. } | Script::Stall { .. } => STEP_LIMIT,
         };
         let search_socket = bind(search_bind, SEARCH_PORT)?;
@@ -569,7 +571,9 @@ const CLIENT_LOG: &str = "client.log";
 /// Runs `command` until it exits, the peer is cancelled, or `limit` passes.
 /// The CLI's exit does not stop it: a client may write its file after it
 /// acknowledges the last block. Once the CLI has exited, [`UPDATER_EXITED`]
-/// appears in `directory`, for a command that waits for it.
+/// appears in `directory`, for a command that waits for it. Whatever ends
+/// the run, including an error, the command's process group is stopped and
+/// the command reaped before this returns.
 fn run_client(
     command: &str,
     server: SocketAddr,
@@ -603,14 +607,30 @@ fn run_client(
     let deadline = Instant::now() + limit;
     let mut status = None;
     let mut marked = false;
+    // An error here must not leave the command running: it ends the wait,
+    // and is returned once the command is stopped and reaped.
+    let mut failed = None;
     while Instant::now() < deadline && !signals.cancelled() {
         if !marked && signals.updater_exited() {
-            File::create(&marker)?;
+            if let Err(error) = File::create(&marker) {
+                failed = Some(io::Error::new(
+                    error.kind(),
+                    format!("creating {}: {error}", marker.display()),
+                ));
+                break;
+            }
             marked = true;
         }
-        status = child.try_wait()?;
-        if status.is_some() {
-            break;
+        match child.try_wait() {
+            Ok(None) => {}
+            Ok(exited) => {
+                status = exited;
+                break;
+            }
+            Err(error) => {
+                failed = Some(error);
+                break;
+            }
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -625,6 +645,9 @@ fn run_client(
         }
     }
     child.wait()?;
+    if let Some(error) = failed {
+        return Err(error);
+    }
     Ok(ClientRun {
         status,
         output: fs::read_to_string(directory.join(CLIENT_LOG)).unwrap_or_default(),
@@ -772,24 +795,40 @@ mod tests {
         assert_eq!(run.cleanup_error, None);
     }
 
-    /// The marker appears once the updater exits, and a client that waits for
-    /// it writes its file only after that.
+    /// How long the tests give `run_client` to act on a signal: several of
+    /// its polls.
+    const SEVERAL_POLLS: Duration = Duration::from_millis(200);
+
+    /// Waits until `path` exists, failing after 5 s.
+    fn wait_for(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "no {}", path.display());
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The marker appears once the updater exits, not before, and a client
+    /// that waits for it writes its file only after that. The client is
+    /// known to be running, and `run_client` polling, before the updater
+    /// exits, so a marker made too early would be seen.
     #[test]
     fn a_client_can_wait_for_the_updater_to_exit() {
         let signals = Signals::default();
         let directory = scratch("marker");
-        let started = Instant::now();
         let run = thread::scope(|scope| {
             let client = scope.spawn(|| {
                 run_client(
-                    r#"while [ ! -e "$4" ]; do sleep 0.02; done; printf x > "$3""#,
+                    r#"printf r > ready; while [ ! -e "$4" ]; do sleep 0.02; done; printf x > "$3""#,
                     NOWHERE,
                     &directory,
                     Duration::from_secs(10),
                     &signals,
                 )
             });
-            thread::sleep(Duration::from_millis(300));
+            wait_for(&directory.join("ready"));
+            thread::sleep(SEVERAL_POLLS);
+            assert!(!directory.join(UPDATER_EXITED).exists(), "an early marker");
             assert!(!directory.join(CLIENT_OUTPUT).exists(), "it did not wait");
             signals.updater_exited.store(true, Ordering::Relaxed);
             client.join().expect("the client thread")
@@ -797,34 +836,30 @@ mod tests {
         .unwrap();
         assert!(run.status.is_some_and(|status| status.success()), "{run:?}");
         assert_eq!(run.bytes.as_deref(), Some(&b"x"[..]));
-        assert!(started.elapsed() >= Duration::from_millis(300));
         assert!(directory.join(UPDATER_EXITED).exists());
     }
 
     /// A cancel kills the client's whole process group, not only its shell.
     /// The cancel comes only once the process the shell started is running,
-    /// so a shell killed before it started one proves nothing.
+    /// so a shell killed before it started one proves nothing, and that
+    /// process writes only once the test releases it, after `run_client`
+    /// has returned: it can write only if it outlived the kill.
     #[test]
     fn a_cancel_kills_the_client_and_what_it_started() {
         let signals = Signals::default();
         let directory = scratch("cancel");
-        let ready = directory.join("ready");
         let started = Instant::now();
         let run = thread::scope(|scope| {
             let client = scope.spawn(|| {
                 run_client(
-                    r#"(printf r > ready; sleep 1; printf late > "$3") & sleep 10"#,
+                    r#"(printf r > ready; while [ ! -e release ]; do sleep 0.02; done; printf late > "$3") & sleep 10"#,
                     NOWHERE,
                     &directory,
                     Duration::from_secs(10),
                     &signals,
                 )
             });
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !ready.exists() {
-                assert!(Instant::now() < deadline, "the client started nothing");
-                thread::sleep(Duration::from_millis(10));
-            }
+            wait_for(&directory.join("ready"));
             signals.cancel.store(true, Ordering::Relaxed);
             client.join().expect("the client thread")
         })
@@ -832,11 +867,51 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5), "{run:?}");
         assert_eq!(run.status, None);
         assert_eq!(run.cleanup_error, None);
-        thread::sleep(Duration::from_millis(1_500));
+        assert_released_writes_nothing(&directory);
+    }
+
+    /// Releases the process a test's client left waiting for `release`, and
+    /// checks that it writes nothing: it was stopped with its group.
+    fn assert_released_writes_nothing(directory: &Path) {
+        File::create(directory.join("release")).unwrap();
+        thread::sleep(SEVERAL_POLLS * 5);
         assert!(
             !directory.join(CLIENT_OUTPUT).exists(),
             "a process the client started outlived it"
         );
+    }
+
+    /// An error while the client runs, here from making the marker, stops
+    /// the client's whole group and reaps it before it is returned.
+    #[test]
+    fn an_error_while_the_client_runs_still_stops_it() {
+        let signals = Signals::default();
+        let directory = scratch("marker-error");
+        let started = Instant::now();
+        let result = thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                run_client(
+                    r#"mkdir "$4"; (printf r > ready; while [ ! -e release ]; do sleep 0.02; done; printf late > "$3") & sleep 10"#,
+                    NOWHERE,
+                    &directory,
+                    Duration::from_secs(10),
+                    &signals,
+                )
+            });
+            wait_for(&directory.join("ready"));
+            signals.updater_exited.store(true, Ordering::Relaxed);
+            client.join().expect("the client thread")
+        });
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().starts_with(&format!(
+                "creating {}: ",
+                directory.join(UPDATER_EXITED).display()
+            )),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "{error}");
+        assert_released_writes_nothing(&directory);
     }
 
     /// A failed group kill says what failed, for the test to report. The

@@ -140,7 +140,8 @@ fn module(mac: [u8; 6], address: Ipv4Addr, name: &'static str) -> Module {
     Module { mac, address, name }
 }
 
-/// How a CLI run ended, judged from its reaped status.
+/// How a CLI run ended, judged from its reaped status. A CLI still running at
+/// its limit fails the test instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Termination {
     /// It exited on its own, or a signal other than the runner's ended it.
@@ -148,8 +149,15 @@ enum Termination {
     /// The runner killed it, still running [`CLI_GRACE`] after the peer was
     /// done.
     StoppedAfterPeer,
-    /// The runner killed it, still running at its limit.
-    TimedOut,
+}
+
+/// How a child that [`Running::finish`] reaped had ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    /// On its own, or by a signal other than the runner's.
+    Exited,
+    /// By the runner's SIGKILL.
+    Killed,
 }
 
 /// Runs the CLI with `args` under the network's wrapper, failing if it runs
@@ -180,8 +188,10 @@ fn observerip_within(
     run_cli(command.args(args), limit, args, peer)
 }
 
-/// Runs `command` until it exits, failing past `limit`, or until
-/// [`CLI_GRACE`] after `peer` is done, and tells `peer` when it has exited.
+/// Runs `command` until it exits, or until [`CLI_GRACE`] after `peer` is
+/// done, and tells `peer` when it has exited. Fails if the runner had to kill
+/// it at `limit`, which the CLI reaches only when the peer has hung: a CLI
+/// that exited on its own by then counts as exited.
 fn run_cli(
     command: &mut Command,
     limit: Duration,
@@ -193,20 +203,28 @@ fn run_cli(
     let mut peer_done = None;
     let ended = loop {
         if !child.running() {
-            break child.finish(Termination::Exited);
+            break (child.finish().0, Termination::Exited);
         }
         let now = Instant::now();
         if peer.is_some_and(TestPeer::is_done) {
             let since = *peer_done.get_or_insert(now);
             if now > since + CLI_GRACE {
-                break child.finish(Termination::StoppedAfterPeer);
+                let (output, ended) = child.finish();
+                let termination = match ended {
+                    Ended::Killed => Termination::StoppedAfterPeer,
+                    Ended::Exited => Termination::Exited,
+                };
+                break (output, termination);
             }
         }
         if now > deadline {
-            panic!(
-                "observerip {args:?} ran past {limit:?}: {:?}",
-                child.finish(Termination::TimedOut)
+            let (output, ended) = child.finish();
+            assert_eq!(
+                ended,
+                Ended::Exited,
+                "observerip {args:?} ran past {limit:?}: {output:?}"
             );
+            break (output, Termination::Exited);
         }
         thread::sleep(Duration::from_millis(20));
     };
@@ -249,10 +267,9 @@ impl Running {
     }
 
     /// Kills the child if it is still running, reaps it, and returns its
-    /// output and how it ended: `reason` if the runner's SIGKILL ended it,
-    /// otherwise [`Termination::Exited`], also when it exited between the
-    /// check and the kill.
-    fn finish(&mut self, reason: Termination) -> (Output, Termination) {
+    /// output and how it ended: [`Ended::Killed`] only if the runner's
+    /// SIGKILL ended it, not when it exited between the check and the kill.
+    fn finish(&mut self) -> (Output, Ended) {
         let killed = self.running();
         if killed {
             // A child that has exited but is not yet reaped takes the signal
@@ -260,10 +277,10 @@ impl Running {
             self.child.kill().expect("killing observerip");
         }
         let status = self.child.wait().expect("reaping observerip");
-        let termination = if killed && status.signal() == Some(SIGKILL) {
-            reason
+        let ended = if killed && status.signal() == Some(SIGKILL) {
+            Ended::Killed
         } else {
-            Termination::Exited
+            Ended::Exited
         };
         let join = |reader: &mut Option<JoinHandle<Vec<u8>>>| {
             reader
@@ -276,7 +293,7 @@ impl Running {
             stdout: join(&mut self.stdout),
             stderr: join(&mut self.stderr),
         };
-        (output, termination)
+        (output, ended)
     }
 }
 
@@ -749,10 +766,15 @@ const LATE_LINK: Impairment = Impairment {
 /// updater's budget for the last block, five 2 s timers, plus [`LATE_LINK`]'s
 /// longest delay and a margin: the client stays until the updater exits or
 /// drops the session, unless both its last ACKs and the Drop session are lost.
+/// Its drain covers [`LATE_LINK`]'s longest delay and a margin, so that a Drop
+/// session the relay still holds when the updater exits is read.
 const STRICT_TIMING: ClientTiming = ClientTiming {
     resend: Duration::from_secs(3),
     give_up: Duration::from_secs(12),
     dally: Duration::from_secs(13),
+    drain: LATE_LINK
+        .longest_delay
+        .saturating_add(Duration::from_millis(500)),
 };
 
 /// The CLI may say "Transfer complete" only when the requester has every byte,
@@ -1070,36 +1092,101 @@ fn expected_options(client: &str) -> Option<Asks> {
     }
 }
 
-/// The options in a read request (RFC 2347), as name and value pairs, with
-/// the names in lowercase: option names are case-insensitive.
+/// The file every named client asks for.
+const REQUESTED_FILE: &str = "peer-request.bin";
+/// The longest read request RFC 2347 allows, options included.
+const LONGEST_REQUEST: usize = 512;
+
+/// A well-formed read request (RFC 1350) with its options (RFC 2347).
+#[derive(Debug, PartialEq, Eq)]
+struct ReadRequest {
+    filename: String,
+    mode: String,
+    /// Name and value pairs, the names in lowercase: option names are
+    /// case-insensitive.
+    options: Vec<(String, String)>,
+}
+
+/// Reads `request` as a read request. The updater serves its image whatever
+/// a request names or asks for, so a client that sends a malformed one could
+/// still fetch every byte: the matrix must catch it here.
 ///
 /// # Errors
 ///
-/// A request that is not a read request, does not end with a NUL, or names
-/// an option without a value.
-fn request_options(request: &[u8]) -> Result<Vec<(String, String)>, String> {
+/// A request that is not a read request, is longer than
+/// [`LONGEST_REQUEST`], does not end with a NUL, has a field that is not
+/// printable ASCII, an empty filename or mode, or an option without a name
+/// or value, or that names an option twice, in any case.
+fn parse_read_request(request: &[u8]) -> Result<ReadRequest, String> {
+    if request.len() > LONGEST_REQUEST {
+        return Err(format!(
+            "{} bytes, more than {LONGEST_REQUEST}",
+            request.len()
+        ));
+    }
     let body = request
         .strip_prefix(&[0, 1])
         .ok_or_else(|| format!("not a read request: {request:02x?}"))?;
     let body = body
         .strip_suffix(&[0])
         .ok_or_else(|| format!("no final NUL: {request:02x?}"))?;
-    let fields: Vec<String> = body
+    let fields = body
         .split(|&byte| byte == 0)
-        .map(|field| String::from_utf8_lossy(field).into_owned())
-        .collect();
-    // The filename and mode, then name and value pairs.
-    let [_, _, options @ ..] = &fields[..] else {
+        .map(|field| {
+            if field
+                .iter()
+                .all(|byte| byte.is_ascii() && !byte.is_ascii_control())
+            {
+                Ok(String::from_utf8_lossy(field).into_owned())
+            } else {
+                Err(format!("a field that is not printable ASCII: {field:02x?}"))
+            }
+        })
+        .collect::<Result<Vec<String>, String>>()?;
+    let [filename, mode, options @ ..] = &fields[..] else {
         return Err(format!("no filename and mode: {request:02x?}"));
     };
+    if filename.is_empty() || mode.is_empty() {
+        return Err(format!(
+            "filename {filename:?} and mode {mode:?}: neither may be empty"
+        ));
+    }
     let (pairs, dangling) = options.as_chunks::<2>();
     if let [name] = dangling {
         return Err(format!("option {name:?} has no value"));
     }
-    Ok(pairs
-        .iter()
-        .map(|[name, value]| (name.to_ascii_lowercase(), value.clone()))
-        .collect())
+    let mut parsed: Vec<(String, String)> = Vec::new();
+    for [name, value] in pairs {
+        if name.is_empty() || value.is_empty() {
+            return Err(format!(
+                "option {name:?} with value {value:?}: neither may be empty"
+            ));
+        }
+        let name = name.to_ascii_lowercase();
+        if parsed.iter().any(|(seen, _)| *seen == name) {
+            return Err(format!("option {name:?} more than once"));
+        }
+        parsed.push((name, value.clone()));
+    }
+    Ok(ReadRequest {
+        filename: filename.clone(),
+        mode: mode.clone(),
+        options: parsed,
+    })
+}
+
+/// What is wrong with the read request a named client sent, if anything: it
+/// must ask for [`REQUESTED_FILE`] in octet mode, the binary transfer every
+/// named client is set up for.
+fn request_mismatch(request: &ReadRequest) -> Option<String> {
+    if request.filename != REQUESTED_FILE {
+        return Some(format!(
+            "asked for {:?}, not {REQUESTED_FILE:?}",
+            request.filename
+        ));
+    }
+    (!request.mode.eq_ignore_ascii_case("octet"))
+        .then(|| format!("asked in mode {:?}, not octet", request.mode))
 }
 
 /// Runs each TFTP client named in `OBSERVERIP_INTEROP_CLIENTS`, or the command
@@ -1163,9 +1250,9 @@ fn tftp_clients_fetch_every_byte() {
             let client = report.client.as_ref().expect("the client ran");
             let relayed = report.relayed.first();
             let final_acknowledged = relayed.map(|relayed| relayed.final_acknowledged);
-            let options = relayed
+            let request = relayed
                 .and_then(|relayed| relayed.request.as_deref())
-                .map(request_options)
+                .map(parse_read_request)
                 .transpose();
             let reported = text(&output.stdout).starts_with("Transfer complete");
             let fetched = client.bytes.as_deref() == Some(&image[..]);
@@ -1181,7 +1268,6 @@ fn tftp_clients_fetch_every_byte() {
                 (Termination::StoppedAfterPeer, _) => {
                     "still running, stopped after the peer".to_owned()
                 }
-                (Termination::TimedOut, _) => "still running at its limit".to_owned(),
             };
             let exit = client
                 .status
@@ -1194,10 +1280,11 @@ fn tftp_clients_fetch_every_byte() {
                 Some(true) => "seen",
                 Some(false) => "missing",
             };
-            let asked = match &options {
+            let asked = match &request {
                 Ok(None) => "not relayed".to_owned(),
-                Ok(Some(options)) if options.is_empty() => "none".to_owned(),
-                Ok(Some(options)) => options
+                Ok(Some(request)) if request.options.is_empty() => "none".to_owned(),
+                Ok(Some(request)) => request
+                    .options
                     .iter()
                     .map(|(name, value)| format!("{name}={value}"))
                     .collect::<Vec<_>>()
@@ -1229,16 +1316,21 @@ fn tftp_clients_fetch_every_byte() {
                     "{name}, {len} bytes: the CLI changed its transfer ID"
                 ));
             }
-            match &options {
+            match &request {
                 Err(error) => {
                     failures.push(format!(
                         "{name}, {len} bytes: a malformed read request: {error}"
                     ));
                 }
-                Ok(options) => {
+                Ok(request) => {
+                    if let Some(mismatch) = request.as_ref().and_then(request_mismatch) {
+                        failures.push(format!("{name}, {len} bytes: {mismatch}"));
+                    }
+                    let options = request
+                        .as_ref()
+                        .map_or(&[][..], |request| &request.options[..]);
                     if let Some(expected) = expected_options(name)
-                        && let Some(mismatch) =
-                            expected.mismatch(options.as_deref().unwrap_or_default())
+                        && let Some(mismatch) = expected.mismatch(options)
                     {
                         failures.push(format!("{name}, {len} bytes: {mismatch}"));
                     }
@@ -1265,11 +1357,15 @@ fn tftp_clients_fetch_every_byte() {
 }
 
 #[test]
-fn request_options_reads_pairs_in_any_order() {
-    let options =
-        request_options(b"\0\x01f\0octet\0TIMEOUT\x006\0tsize\x000\0blksize\x00512\0").unwrap();
+fn parse_read_request_reads_pairs_in_any_order() {
+    let request = parse_read_request(
+        b"\0\x01peer-request.bin\0OCTET\0TIMEOUT\x006\0tsize\x000\0blksize\x00512\0",
+    )
+    .unwrap();
+    assert_eq!(request.filename, REQUESTED_FILE);
+    assert_eq!(request_mismatch(&request), None);
     assert_eq!(
-        options,
+        request.options,
         [
             ("timeout".to_owned(), "6".to_owned()),
             ("tsize".to_owned(), "0".to_owned()),
@@ -1277,12 +1373,36 @@ fn request_options_reads_pairs_in_any_order() {
         ]
     );
     let asks = expected_options("curl").expect("curl's options are known");
-    assert_eq!(asks.mismatch(&options), None);
-    assert_eq!(request_options(b"\0\x01f\0octet\0"), Ok(Vec::new()));
+    assert_eq!(asks.mismatch(&request.options), None);
+    assert_eq!(
+        parse_read_request(b"\0\x01f\0octet\0").map(|request| request.options),
+        Ok(Vec::new())
+    );
+}
+
+/// A well-formed option the matrix does not expect is still accepted.
+#[test]
+fn parse_read_request_accepts_an_extra_option() {
+    let request =
+        parse_read_request(b"\0\x01peer-request.bin\0octet\0tsize\x000\0blksize\x00512\0timeout\x006\0windowsize\x004\0")
+            .unwrap();
+    let asks = expected_options("curl").expect("curl's options are known");
+    assert_eq!(asks.mismatch(&request.options), None);
 }
 
 #[test]
-fn request_options_refuses_a_malformed_request() {
+fn parse_read_request_refuses_a_malformed_request() {
+    // A request with one option, whose name is `len` bytes long.
+    let with_name = |len: usize| {
+        let mut request = b"\0\x01f\0octet\0".to_vec();
+        request.resize(request.len() + len, b'x');
+        request.extend_from_slice(b"\x001\0");
+        request
+    };
+    let longest = with_name(499);
+    assert_eq!(longest.len(), LONGEST_REQUEST);
+    assert!(parse_read_request(&longest).is_ok(), "512 bytes");
+    let too_long = with_name(500);
     for request in [
         &b"\0\x01f\0octet\0blksize\0"[..],
         b"\0\x01f\0octet\0blksize\x00512",
@@ -1290,8 +1410,27 @@ fn request_options_refuses_a_malformed_request() {
         b"\0\x01f\0",
         b"\0\x02f\0octet\0",
         b"\0",
+        b"\0\x01f\0\0",
+        b"\0\x01\0octet\0",
+        b"\0\x01f\0octet\0blksize\0\xc3\xa9\0",
+        b"\0\x01f\0octet\0bl\x07ksize\x00512\0",
+        b"\0\x01f\0octet\0\x00512\0",
+        b"\0\x01f\0octet\0blksize\0\0",
+        b"\0\x01f\0octet\0timeout\x00256\0TIMEOUT\x006\0",
+        &too_long,
     ] {
-        assert!(request_options(request).is_err(), "{request:02x?}");
+        assert!(parse_read_request(request).is_err(), "{request:02x?}");
+    }
+}
+
+/// A client must ask for the file it was told to fetch, in octet mode.
+#[test]
+fn a_named_client_must_ask_for_its_file_in_octet_mode() {
+    let request = |bytes: &[u8]| parse_read_request(bytes).unwrap();
+    assert!(request_mismatch(&request(b"\0\x01other.bin\0octet\0")).is_some());
+    assert!(request_mismatch(&request(b"\0\x01peer-request.bin\0netascii\0")).is_some());
+    for (name, command) in CLIENTS {
+        assert!(command.contains(REQUESTED_FILE), "{name}");
     }
 }
 
