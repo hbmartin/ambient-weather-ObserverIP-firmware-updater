@@ -891,8 +891,8 @@ mod tests {
     /// The stand-in's UDP ports. Like the 4.6.2 image, it answers on
     /// [`ANNOUNCE_PORT`] with a broadcast to the sender's port, and on
     /// [`ECHO_PORT`] with the same bytes to the sender. A datagram to
-    /// [`ECHO_PORT`] that starts with [`FROM_OTHER`] is answered from
-    /// [`OTHER_PORT`] instead.
+    /// [`ECHO_PORT`] that starts with [`FROM_OTHER`] is answered from its
+    /// other port instead, [`OTHER_PORT`] unless the test picks one.
     const ANNOUNCE_PORT: u16 = 25_122;
     const ECHO_PORT: u16 = 25_124;
     const OTHER_PORT: u16 = 40_001;
@@ -937,8 +937,10 @@ mod tests {
         paused: bool,
         /// Every frame the router delivered.
         heard: Vec<Vec<u8>>,
-        /// UDP sockets on [`ANNOUNCE_PORT`], [`ECHO_PORT`] and [`OTHER_PORT`].
+        /// UDP sockets on [`ANNOUNCE_PORT`], [`ECHO_PORT`] and `other_port`.
         udp: [SocketHandle; 3],
+        /// The port it answers [`FROM_OTHER`] datagrams from.
+        other_port: u16,
         /// Each datagram the UDP sockets received: the port, the sender and
         /// the bytes.
         datagrams: Vec<(u16, IpEndpoint, Vec<u8>)>,
@@ -946,6 +948,11 @@ mod tests {
 
     impl Module {
         fn new(behavior: Behavior) -> Self {
+            Self::with_other_port(behavior, OTHER_PORT)
+        }
+
+        /// A stand-in that answers [`FROM_OTHER`] datagrams from `other_port`.
+        fn with_other_port(behavior: Behavior, other_port: u16) -> Self {
             let mut wire = Wire::default();
             let config = Config::new(HardwareAddress::Ethernet(EthernetAddress(MODULE_MAC)));
             let interface = Interface::new(config, &mut wire, Instant::ZERO);
@@ -957,7 +964,7 @@ mod tests {
             );
             http.listen(80).expect("listen");
             let http = sockets.add(http);
-            let udp = [ANNOUNCE_PORT, ECHO_PORT, OTHER_PORT].map(|port| {
+            let udp = [ANNOUNCE_PORT, ECHO_PORT, other_port].map(|port| {
                 let buffer =
                     || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0; 4096]);
                 let mut socket = udp::Socket::new(buffer(), buffer());
@@ -977,6 +984,7 @@ mod tests {
                 paused: false,
                 heard: Vec::new(),
                 udp,
+                other_port,
                 datagrams: Vec::new(),
             }
         }
@@ -987,7 +995,7 @@ mod tests {
             for (handle, port) in [
                 (announce, ANNOUNCE_PORT),
                 (echo, ECHO_PORT),
-                (other, OTHER_PORT),
+                (other, self.other_port),
             ] {
                 while let Ok((data, meta)) = self.sockets.get_mut::<udp::Socket>(handle).recv() {
                     let (data, sender) = (data.to_vec(), meta.endpoint);
@@ -1104,13 +1112,18 @@ mod tests {
 
     impl Setup {
         fn new(behavior: Behavior) -> Self {
+            Self::with_module(Module::new(behavior))
+        }
+
+        /// A setup with `module` as its stand-in.
+        fn with_module(module: Module) -> Self {
             let mut lan = VirtualLan::new(DEFAULT_LEASE);
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
             let address = listener.local_addr().expect("address");
             lan.forward(listener, 80).expect("forward");
             Self {
                 lan,
-                module: Module::new(behavior),
+                module,
                 clock: Duration::ZERO,
                 address,
             }
@@ -1118,7 +1131,12 @@ mod tests {
 
         /// A setup whose module already holds its lease.
         fn leased(behavior: Behavior) -> Self {
-            let mut setup = Self::new(behavior);
+            Self::leased_with(Module::new(behavior))
+        }
+
+        /// A setup whose stand-in, `module`, already holds its lease.
+        fn leased_with(module: Module) -> Self {
+            let mut setup = Self::with_module(module);
             assert!(setup.run(20_000, |lan, _| lan.leased_address().is_some()));
             setup.lan.take_events();
             setup
@@ -2070,6 +2088,51 @@ mod tests {
                 assert_eq!(b_again, b_router, "B keeps its router port");
             }
         }
+    }
+
+    /// Forward B is on the host port that is also its module port, P, as the
+    /// asix_cli tests' forwards are. The module answers a datagram to forward
+    /// A from P. B holds host port P, so the relay opens its socket for P on
+    /// another host port. A reply through it keeps A's router port, and the
+    /// program's datagrams to B keep a router port of their own.
+    #[test]
+    fn an_answer_leaves_from_another_host_port_when_a_forward_holds_the_module_port() {
+        let b_socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let b = b_socket.local_addr().expect("address");
+        let port = b.port();
+        let mut setup = Setup::leased_with(Module::with_other_port(Behavior::Silent, port));
+        let (client, a) = udp_forward(&mut setup, ECHO_PORT, UdpDestination::Module);
+        setup
+            .lan
+            .forward_udp(b_socket, port, UdpDestination::Module)
+            .expect("forward");
+
+        client.send_to(b"other, by A", a).expect("send");
+        let (data, from) = receive_datagram(&mut setup, &client);
+        assert_eq!(data, b"other, by A");
+        assert_eq!(from.ip(), b.ip());
+        assert_ne!(from.port(), port, "B holds host port {port}");
+        let events = setup.lan.take_events();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::UdpFailed { .. })),
+            "{events:?}"
+        );
+        let a_router = router_port(&setup.module, ECHO_PORT, b"other, by A").expect("heard");
+        client.send_to(b"reply", from).expect("send");
+        assert_eq!(
+            run_until_heard(&mut setup, port, b"reply"),
+            a_router,
+            "the reply keeps A's router port"
+        );
+
+        client.send_to(b"to B", b).expect("send");
+        assert_ne!(
+            run_until_heard(&mut setup, port, b"to B"),
+            a_router,
+            "B's own router port"
+        );
     }
 
     #[test]

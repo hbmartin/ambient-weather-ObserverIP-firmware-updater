@@ -1,5 +1,4 @@
 use std::fs::{self, DirBuilder};
-use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -37,13 +36,10 @@ impl Drop for ScratchDir {
     /// its files to show what went wrong, and its path is printed.
     fn drop(&mut self) {
         if std::thread::panicking() {
-            // eprintln! panics if stderr fails, which would abort the test
-            // binary during the unwind: a lost note is better.
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "kept {} for the failing test",
-                self.0.display()
-            );
+            // eprintln!, not a write to stderr itself: libtest captures what
+            // the macro prints, into a buffer that cannot fail, and shows it in
+            // the failing test's report. A direct write skips the capture.
+            eprintln!("kept {} for the failing test", self.0.display());
             return;
         }
         let _ = fs::remove_dir_all(&self.0);
