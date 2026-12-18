@@ -81,10 +81,12 @@ receiving (halt).
 --router-ack-delay sets the router's delayed-acknowledgment timer for data the
 module sends on forwarded TCP connections, in milliseconds of simulated time
 (default 10, smoltcp's own; at most 4294967295). The router can still
-acknowledge sooner: with data or a window update of its own, or at once when
-more than one full segment is unacknowledged. 0 turns the timer off, so the
-router acknowledges whenever it next handles the wire, once for all the
-segments that arrived since it last did. It needs --forward.
+acknowledge sooner: with data or a window update of its own, at once when it
+holds more than one maximum segment size of unacknowledged data, however many
+segments brought it, and at once for a segment that arrives out of order or
+fills a gap. 0 turns the timer off, so the router acknowledges in-order data
+whenever it next handles the wire, once for all the contiguous data that
+arrived since it last did. It needs --forward.
 
 `upgrade-shim` writes a new flash state with the current built-in shim, for a state
 saved with an earlier one (before the FARM reset fix or the watchdog reset handling).";
