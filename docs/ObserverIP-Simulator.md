@@ -30,7 +30,7 @@ observerip-sim: connection from 127.0.0.1:52144 to module port 80
 observerip-sim: connection from 127.0.0.1:52144 closed after 516 ms of simulated time
 ```
 
-The image asks for its lease about 6 s after reset and starts its web server shortly after. A connection that arrives before the lease is closed at once. A connection that the module resets, or that stops getting answers, ends with a reset on the host side too, and its stderr line says `reset` instead of `closed`. The firmware marks the end of an HTML page only by closing the connection, so a cut-off page must not look like a whole one.
+The image asks for its lease about 6 s after reset and starts its web server about 12.4 s after reset. A connection that arrives before the lease is closed at once. A connection that the module resets, or that stops getting answers, ends with a reset on the host side too, and its stderr line says `reset` instead of `closed`. The firmware marks the end of an HTML page only by closing the connection, so a cut-off page must not look like a whole one.
 
 ### Upgrade an older flash state
 
@@ -147,7 +147,7 @@ A watchdog reset sets WDCON.WTRF and keeps EWT enabled, while software resets pr
 
 ### Watchdog recovery
 
-The 4.6.2 image turns a watchdog reset into a software reboot. At `0x03FFA0`, CPU initialization (called from `0x02D9AB`) tests WTRF. If it is set, the image writes CSREPR.SW_RBT at `0x03FFA3` and clears WTRF at `0x03FFA6`. The image arms the watchdog only afterwards, at `0x02DA7C`: CKCON.WD = 11 (2^26 clocks), EWT set, EWDI clear. Its main loop restarts the watchdog at `0x02DD4A`, and that call also clears WDIF and WTRF (`0x04FDEA`). Its other reboot requests go through the SW_RBT helper at `0x00606F`, which has eight call sites.
+The 4.6.2 image turns a watchdog reset into a software reboot. At `0x03FFA0`, CPU initialization (called from `0x02D9AB`) tests WTRF. If it is set, the image writes CSREPR.SW_RBT at `0x03FFA3` and clears WTRF at `0x03FFA6`. The image arms the watchdog only afterwards, at `0x02DA7C`: CKCON.WD = 11 (2^26 clocks), EWT set, EWDI clear. Its main loop restarts the watchdog at `0x02DD4A`, and that call also clears WDIF and WTRF (`0x04FDEA`). Its other reboot requests go through the SW_RBT helper at `0x00606F`, which has eight call sites. Three of them are traced: the [Automatic Restart](#automatic-restart) at `0x0493A9` and `0x0493D4`, and the HTTP TIMEOUT reboot at `0x00F38C`, which follows only a first Live Data response after boot that stays unfinished for 15 s (see [the Live Data investigation](ObserverIP-Live-Data-Stall-Investigation.md#two-ways-the-image-reboots-itself)).
 
 Reaching the WTRF check takes about 2.28 million clocks from reset in the simulator, at 25, 50 and 100 MHz alike. The 32 KiB xDATA clear at `0x009A6C` alone takes 1,348,960. A watchdog reset leaves EWT set and returns CKCON to `0x07`, so the watchdog sets WDIF again 131,072 clocks later and resets the CPU 512 clocks after that (§4.9.3, CKCON). With nothing turning the watchdog reset off, the image is reset again inside its xDATA clear, every time. Its recovery can work only if the watchdog reset is off when it starts. The image's own entry code doesn't touch the watchdog, so whatever runs before it must turn it off. On hardware that is the vendor boot loader, whose handling is unknown. The shim clears EWT when WTRF is set, which is the least the image needs. It keeps WTRF so the image can see it.
 
@@ -195,6 +195,12 @@ Never point the CLI at the default `192.168.0.100` from the host: that address m
 The image drives the TOE in transparent mode: whole Ethernet frames pass through, its own uIP stack handles ARP and TCP, and the TOE checks and inserts the checksums (`TL2CR = 0xAA`, `TL4CR = 0x0B`). Its Buffer Descriptor Page is at xDATA `0x5700`, with a 24-page receive ring at `0x5800–0x6FFF` and a 16-page transmit ring at `0x7000–0x7FFF`. The main loop at `0x04683A` dequeues received packets until the receive ring is empty (`0x0354C9`). Sending a packet waits for TL4CMR.SP to clear, then sets it again (`0x04E371`). The INT4 handler at `0x04996D` reads PISS1R and services the link (`0x04F53F`) and TOE (`0x04F060`) events.
 
 The image's web server serves four connections at a time. While four are open, it accepts a further connection and then resets it without a response. Through the virtual router, the host program sees the connection close instead.
+
+The image keeps one flight of TCP data unacknowledged at a time, and copies each segment byte by byte out of flash (`0x03AB21`), so a Live Data page takes about 34 round trips and about 0.2 s of the module's time. See [Why 4.6.2 serves Live Data slowly](ObserverIP-Live-Data-Stall-Investigation.md#why-462-serves-live-data-slowly).
+
+### Automatic Restart
+
+The virtual LAN reaches no upload server, so the image's Automatic Restart reboots the module about 20 minutes after power-on, at 1,212.8 s of simulated time. Once a second, the routine at `0x049347` checks how long the upload server has been silent. After 20 minutes without a response, or none in the 20 minutes since power-on, it prints `Info:<The server did not respond for more than 20 minute>` or `Info:<No server overresponse was received 20 minutes after power-on>` and requests a software reboot (`0x0493A9`, `0x0493D4`). The web server is back about 12.4 s later. A new connection forwarded to the rebooted image before it has its lease again stops the run, as described in [Open questions](#open-questions) under transmit records of length 0, so keep host programs from connecting during that window.
 
 ### The MAC address
 
@@ -272,13 +278,13 @@ The same sweep against the other ring-end behaviors in the simulator:
 | `drop` | 2 requests fail and 2 take up to 7.5 s, waiting for other traffic to move RTPR past the ring's end |
 | `halt` | The module stops answering in round 2, and watchdog resets follow |
 
-Times differ between the two columns for reasons other than the CPU. The module's peer is macOS on a real LAN in one column and the virtual router in the other, and the two acknowledge the module's segments at different speeds. The clock speed makes only a small difference to the simulator's medians: the first byte takes 19, 18 and 17 ms, and the whole page 556, 539 and 521 ms, at 25, 50 and 100 MHz. Those differences are far smaller than the gap to the real module, so these timings do not settle the [system clock](#board-facts).
+Times differ between the two columns for reasons other than the CPU. The module's peer is macOS on a real LAN in one column and the virtual router in the other. A later packet capture from the same Mac over Wi-Fi found that its Wi-Fi went quiet for about 100 ms a few times during each load, and that each round trip over it took several milliseconds longer than through the virtual router (see [Live Data loads captured on 18 December](ObserverIP-Live-Data-Stall-Investigation.md#live-data-loads-captured-on-18-december)). The clock speed makes only a small difference to the simulator's medians: the first byte takes 19, 18 and 17 ms, and the whole page 556, 539 and 521 ms, at 25, 50 and 100 MHz. Those differences are far smaller than the gap to the real module, so these timings do not settle the [system clock](#board-facts). They are small because the image sets the flash wait states for each clock so that a program byte always takes 80 ns, and most of a page's time is flash fetches and waiting for acknowledgments.
 
 ## Board facts
 
 | Fact | Model | Evidence |
 | --- | --- | --- |
-| System clock | 100 MHz | `docs/DEVICE.md` reports the 100 MHz part. The image supports all three settings. It reads CSREPR.SCS at `0x03FEF5`, `0x03FF40`, `0x043677` and `0x04D986`. From it the image derives:<br>• CKCON and WTST (WTST = 1 only at 100 MHz)<br>• the clock in MHz, at xDATA `0x4720` (`0x04A40C`), which scales its timer constants (`0x04A460`, `0x0476FE`)<br>• the I²C prescaler<br>CSREPR.SCS reports the SYSCK_SEL pins (p.100), but the image neither prints nor serves it, and page timing doesn't reveal it, so the board's setting is not confirmed. |
+| System clock | 100 MHz | `docs/DEVICE.md` reports the 100 MHz part. The image supports all three settings. It reads CSREPR.SCS at `0x03FEF5`, `0x03FF40`, `0x043677` and `0x04D986`. From it the image derives:<br>• CKCON = 1, and the program-memory wait states WTST. With CSREPR.4 (PMS) clear, as here, WTST is 1, 3 and 7 at 25, 50 and 100 MHz (`0x03FF75`, `0x03FF66`, `0x03FF57`, through the table at `0x03FF4A`), so a program byte takes 80 ns at each clock. With PMS set, WTST would be 0, 0 and 1 (`0x03FF2A`, `0x03FF1B`, `0x03FF0C`).<br>• the clock in MHz, at xDATA `0x4720` (`0x04A40C`), which scales its timer constants (`0x04A460`, `0x0476FE`)<br>• the I²C prescaler<br>CSREPR.SCS reports the SYSCK_SEL pins (p.100), but the image neither prints nor serves it, and page timing doesn't reveal it, so the board's setting is not confirmed. |
 | PMS (external program SRAM) | 0 | `docs/DEVICE.md`: no memory outside the chip |
 | ICD (boot-time I2C EEPROM) | 1, disabled | No EEPROM is loaded at boot, so TSIAR and TSMR read 0 and MACAR holds `--mac`. A real module starts the image with its MAC address in MACAR, which the EEPROM or the vendor boot loader puts there. |
 
