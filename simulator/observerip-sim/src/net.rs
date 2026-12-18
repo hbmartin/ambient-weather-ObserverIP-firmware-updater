@@ -64,12 +64,18 @@ const ACCEPT_BUDGET: usize = 8;
 /// reason as a reset the module sends. Whether the module sent a reset only
 /// the wire shows.
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long the router waits before acknowledging data the module sends on a
+/// The router's delayed-acknowledgment timer for data the module sends on a
 /// forwarded connection, unless [`VirtualLan::set_router_ack_delay`] changes
-/// it: smoltcp's own default. A real client may acknowledge sooner or later,
-/// and the 4.6.2 image sends a page one flight at a time, so its pages take
-/// longer the later each acknowledgment comes.
+/// it: smoltcp's own default. The timer starts when data arrives that the
+/// router has not acknowledged, and the router acknowledges when it runs out,
+/// unless it sends something sooner: data or a window update of its own, or an
+/// acknowledgment at once because more than one full segment is
+/// unacknowledged. One acknowledgment covers every segment it has by then.
 pub const DEFAULT_ROUTER_ACK_DELAY: Duration = Duration::from_millis(10);
+/// The longest delayed-acknowledgment timer the router takes, `u32::MAX`
+/// milliseconds (about 49.7 days). smoltcp converts the timer to microseconds
+/// and adds it to its clock without checking for overflow.
+pub const MAX_ROUTER_ACK_DELAY: Duration = Duration::from_millis(u32::MAX as u64);
 /// How long a closed router socket may wait to send its reset before the router
 /// frees it anyway. smoltcp sends the reset only once it knows the module's
 /// hardware address, which it forgets 60 s after the module last sent it a
@@ -399,6 +405,23 @@ enum Ending {
 }
 
 /// The virtual LAN: the router, its DHCP server and the forwarded ports.
+/// A router acknowledgment delay longer than [`MAX_ROUTER_ACK_DELAY`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouterAckDelayTooLong(pub Duration);
+
+impl fmt::Display for RouterAckDelayTooLong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "a router acknowledgment delay of {:?} is longer than the longest, {} ms",
+            self.0,
+            MAX_ROUTER_ACK_DELAY.as_millis()
+        )
+    }
+}
+
+impl std::error::Error for RouterAckDelayTooLong {}
+
 pub struct VirtualLan {
     dhcp: DhcpServer,
     wire: Wire,
@@ -473,12 +496,25 @@ impl VirtualLan {
         }
     }
 
-    /// Sets how long the router waits before acknowledging data the module
-    /// sends on forwarded TCP connections, for connections opened from now on.
-    /// `None` acknowledges each segment at the next poll. The default is
-    /// [`DEFAULT_ROUTER_ACK_DELAY`].
-    pub fn set_router_ack_delay(&mut self, delay: Option<Duration>) {
+    /// Sets the router's delayed-acknowledgment timer for data the module sends
+    /// on forwarded TCP connections, for connections opened from now on (see
+    /// [`DEFAULT_ROUTER_ACK_DELAY`], the default). `None` turns the timer off:
+    /// the router then acknowledges whenever it next handles the wire, once for
+    /// all the segments that arrived since it last did.
+    ///
+    /// # Errors
+    ///
+    /// A delay longer than [`MAX_ROUTER_ACK_DELAY`], which leaves the setting
+    /// as it was.
+    pub fn set_router_ack_delay(
+        &mut self,
+        delay: Option<Duration>,
+    ) -> Result<(), RouterAckDelayTooLong> {
+        if let Some(delay) = delay.filter(|&delay| delay > MAX_ROUTER_ACK_DELAY) {
+            return Err(RouterAckDelayTooLong(delay));
+        }
         self.router_ack_delay = delay;
+        Ok(())
     }
 
     /// Forwards connections that `listener` accepts to `module_port` on the
@@ -1452,13 +1488,16 @@ mod tests {
     ) -> (Option<NetDuration>, Option<NetDuration>) {
         let mut setup = Setup::leased(Behavior::Silent);
         if let Some(delay) = set {
-            setup.lan.set_router_ack_delay(delay);
+            setup
+                .lan
+                .set_router_ack_delay(delay)
+                .expect("a valid delay");
         }
         let _client = TcpStream::connect(setup.address).expect("connect");
         assert!(setup.run(5_000, |lan, _| !lan.connections.is_empty()));
         let socket = setup.lan.connections[0].socket;
         let opened = setup.lan.sockets.get::<tcp::Socket>(socket).ack_delay();
-        setup.lan.set_router_ack_delay(then);
+        setup.lan.set_router_ack_delay(then).expect("a valid delay");
         let later = setup.lan.sockets.get::<tcp::Socket>(socket).ack_delay();
         (opened, later)
     }
@@ -1483,6 +1522,43 @@ mod tests {
                 Some(NetDuration::from(forty)),
                 Some(NetDuration::from(forty))
             )
+        );
+    }
+
+    #[test]
+    fn the_router_takes_ack_delays_up_to_the_longest() {
+        let mut lan = VirtualLan::new(DEFAULT_LEASE);
+        lan.set_router_ack_delay(Some(MAX_ROUTER_ACK_DELAY))
+            .expect("the longest");
+        let longer = MAX_ROUTER_ACK_DELAY + Duration::from_millis(1);
+        assert_eq!(
+            lan.set_router_ack_delay(Some(longer)),
+            Err(RouterAckDelayTooLong(longer))
+        );
+        assert_eq!(
+            lan.router_ack_delay,
+            Some(MAX_ROUTER_ACK_DELAY),
+            "unchanged"
+        );
+        assert!(lan.set_router_ack_delay(Some(Duration::MAX)).is_err());
+    }
+
+    #[test]
+    fn a_connection_with_the_longest_ack_delay_relays_the_answer() {
+        let mut setup = Setup::leased(Behavior::Answer);
+        setup
+            .lan
+            .set_router_ack_delay(Some(MAX_ROUTER_ACK_DELAY))
+            .expect("the longest");
+        let mut client = TcpStream::connect(setup.address).expect("connect");
+        client.write_all(REQUEST).expect("request");
+        let (response, ended) = setup.read_to_end(&mut client);
+        ended.expect("a clean end");
+        assert_eq!(response, RESPONSE);
+        let socket = setup.lan.connections[0].socket;
+        assert_eq!(
+            setup.lan.sockets.get::<tcp::Socket>(socket).ack_delay(),
+            Some(NetDuration::from(MAX_ROUTER_ACK_DELAY))
         );
     }
 

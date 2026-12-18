@@ -69,7 +69,7 @@ The real receiver took 0.86–0.88 s from a Mac, and 31–37 ms to its first byt
 
 | Condition in the simulator | Live Data time |
 | --- | ---: |
-| Baseline: the router acknowledges each segment after 10 ms | 0.51–0.52 s |
+| Baseline: the router's delayed-acknowledgment timer is 10 ms | 0.51–0.52 s |
 | Every acknowledgment takes 40 ms | 1.37–1.38 s |
 | Every acknowledgment takes 100 ms | 3.11–3.12 s |
 | Acknowledgments of segments without PSH take 100 ms | 0.77 s |
@@ -99,12 +99,16 @@ Both end in a software reboot, through the CSREPR.SW_RBT helper at `0x00606f`. T
 - The countdown drops by one each second at `0x0402ad` until it reaches 0.
 - When any connection in state 6 ends (callback event 0), a countdown that is not 0 is set to −1, which stops it for good. A countdown of 0 instead prints `Info:<HTTP TIMEOUT> AX11000_SoftReset ... ...` at `0x00f37a` and reboots 0.5 s later, at `0x00f38c`. Despite its name, this is a software reboot.
 
+In the simulator, a connection whose page the module had finished sending ended, for this check, only once the client closed its side too. A client that kept its side open after the page brought no event 0 for at least 20 s, so it neither stopped the countdown nor triggered the reboot. Closing it brought event 0 about 1 ms later.
+
 So the module reboots when its first Live Data response after a boot is still unfinished 15 s after it started sending, no other Live Data connection has ended in that time, and then a Live Data connection ends. The connection that triggers it is served whole. In the simulator, a client that disappeared 0.2 s into the first Live Data page left the countdown at 0 from 27.3 s. A later Live Data read at 32.5 s got the whole page in 518 ms, and the module rebooted at 33.5 s.
 
 A client that gives up also ends its connection, whether it closes it or resets it, even with the page unfinished. In the simulator, the module's segments on the first Live Data connection after boot were dropped from 0.2 s, so the page stalled. The client then gave up 3, 14 or 20 s after its request, once by closing and once by resetting:
 
 - **At 3 and 14 s:** the countdown stopped for good. A Live Data read 5 s later got the whole page, and the module did not reboot.
 - **At 20 s:** the countdown had reached 0 14.8 s after the module started sending. The client's own close or reset printed `HTTP TIMEOUT`, and the module rebooted about 0.5 s later.
+
+The ignored `livedata_tcp` tests read the countdown itself, with the module's segments on that connection lost for good. It read 12 when a client closed after 3 s and 5 when one reset after 10 s, and −1 within 100 ms of the router passing the FIN or reset on. When a test run withheld that FIN or reset from the module, the countdown kept running, and a Live Data connection that ended after it reached 0 rebooted the module.
 
 The countdown reaches 0 between 14 and 15 s after it is armed, depending on where its once-a-second tick falls. So a client avoids this reboot by giving up within about 14 s of its request. That limit counts from the request, not from the last byte received: a client that waits 15 s after its last byte always gives up too late.
 
