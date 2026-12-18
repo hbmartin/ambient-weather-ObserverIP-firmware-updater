@@ -15,7 +15,7 @@
 //!   Linux under `scripts/netns-run.sh`, whose namespace has 198.18.0.1 and
 //!   198.18.0.100 on its loopback and lets the CLI bind UDP 69.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -31,8 +31,12 @@ use smoltcp::wire::{
 
 #[path = "../../../tests/support/isolation.rs"]
 mod isolation;
+#[path = "support/scratch.rs"]
+mod scratch;
 #[path = "support/stock.rs"]
 mod stock;
+
+use scratch::ScratchDir;
 
 const ROUTER: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 const MODULE: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 100);
@@ -58,6 +62,8 @@ const HOST_ADDRESS: std::ops::Range<usize> = 0x20..0x24;
 const FILE_NAME: std::ops::Range<usize> = 0x24..0xA4;
 /// What the simulator prints when it can no longer write the capture.
 const CAPTURE_FAILED: &str = "capturing the wire stopped";
+/// What the simulator prints when Ctrl-C ends its run.
+const STOPPED: &str = "observerip-sim: stopped by Ctrl-C\n";
 /// The console line the image prints once its services are up.
 const READY: &str = "init_parameter_rf31 OK!";
 /// Wall time the simulator may take to boot the image and lease its address.
@@ -251,6 +257,24 @@ impl Drop for Process {
     }
 }
 
+/// Stops the simulator as Ctrl-C does, waits for it to exit and for its output
+/// to be read to the end, and checks that it ended its run cleanly and never
+/// stopped capturing, so that the capture file is complete.
+fn stop_with_ctrl_c(simulator: &mut Process) {
+    let pid = simulator.child.id().to_string();
+    let sent = Command::new("kill")
+        .args(["-INT", &pid])
+        .status()
+        .expect("running kill");
+    assert!(sent.success(), "kill -INT {pid}: {sent}");
+    let status = simulator.exit(Duration::from_secs(10));
+    let report = simulator.report();
+    assert!(status.success(), "{status} {report}");
+    let stderr = simulator.stderr();
+    assert!(stderr.contains(STOPPED), "{report}");
+    assert!(!stderr.contains(CAPTURE_FAILED), "{report}");
+}
+
 /// Collects `stream` on a thread, which ends when the stream closes.
 fn collect(stream: impl Read + Send + 'static) -> (Arc<Mutex<String>>, JoinHandle<()>) {
     let text = Arc::new(Mutex::new(String::new()));
@@ -300,9 +324,15 @@ fn the_cli_discovers_the_simulated_module() {
     let _turn = take_turn();
     let mut discover = isolated_cli();
     let (firmware, _) = stock::firmware();
-    let capture = run_directory("discover").join("wire.pcap");
-    let forward = format!("127.0.0.1:{SEARCH_PORT}:{SEARCH_PORT}:broadcast");
-    let mut simulator = simulator(&firmware, &[forward], Some(&capture));
+    let directory = ScratchDir::new("asix-cli-discover");
+    let capture = directory.path().join("wire.pcap");
+    // A forward for each port the image takes requests on, so that anything
+    // the CLI sent to either would reach the module, and the capture.
+    let forwards = [
+        format!("127.0.0.1:{SEARCH_PORT}:{SEARCH_PORT}:broadcast"),
+        format!("127.0.0.1:{REQUEST_PORT}:{REQUEST_PORT}"),
+    ];
+    let mut simulator = simulator(&firmware, &forwards, Some(&capture));
 
     let mut discover = Process::spawn(
         "observerip discover",
@@ -318,8 +348,24 @@ fn the_cli_discovers_the_simulated_module() {
     );
     assert_eq!(discover.stderr(), "");
 
+    // Once the module has answered all three Searches, the simulator stops,
+    // and the test reads its whole output and the finished capture.
+    let is_reply = |datagram: &Datagram| {
+        datagram.from_module
+            && datagram.source.port() == SEARCH_PORT
+            && datagram.destination.port() == DISCOVERY_PORT
+    };
+    wait_for_capture(&simulator, &capture, |datagrams| {
+        datagrams
+            .iter()
+            .filter(|datagram| is_reply(datagram))
+            .count()
+            >= 3
+    });
+    stop_with_ctrl_c(&mut simulator);
+
     // Each Search went to the module as a broadcast, and its broadcast reply
-    // came back. The simulator's output thread may still hold the last lines.
+    // came back.
     let search = format!(
         "observerip-sim: datagram of 9 bytes from 127.0.0.1:25120 to module port {SEARCH_PORT} \
          as a broadcast\n"
@@ -328,10 +374,9 @@ fn the_cli_discovers_the_simulated_module() {
         "observerip-sim: datagram of 193 bytes from module port {SEARCH_PORT} to \
          127.0.0.1:25120, which the module broadcast\n"
     );
-    let limit = Duration::from_secs(1);
-    simulator.wait_for_stderr(&search, limit);
-    simulator.wait_for_stderr(&reply, limit);
     let stderr = simulator.stderr();
+    assert!(stderr.contains(&search), "{}", simulator.report());
+    assert!(stderr.contains(&reply), "{}", simulator.report());
     let relayed: Vec<&str> = stderr
         .lines()
         .filter(|line| line.contains(": datagram of") && line.contains("to module port"))
@@ -345,18 +390,7 @@ fn the_cli_discovers_the_simulated_module() {
     // `ASIXXISA\0`, and the module's three replies to its discovery port.
     let is_search =
         |datagram: &Datagram| !datagram.from_module && datagram.destination.port() == SEARCH_PORT;
-    let is_reply = |datagram: &Datagram| {
-        datagram.from_module
-            && datagram.source.port() == SEARCH_PORT
-            && datagram.destination.port() == DISCOVERY_PORT
-    };
-    let datagrams = wait_for_capture(&simulator, &capture, |datagrams| {
-        datagrams
-            .iter()
-            .filter(|datagram| is_reply(datagram))
-            .count()
-            >= 3
-    });
+    let datagrams = captured_datagrams(&capture);
     let searches: Vec<&Datagram> = datagrams.iter().filter(|d| is_search(d)).collect();
     assert_eq!(searches.len(), 3, "{searches:?}");
     for search in &searches {
@@ -374,20 +408,6 @@ fn the_cli_discovers_the_simulated_module() {
         "only the Searches: {to_asix_ports:?}"
     );
     assert_eq!(datagrams.iter().filter(|d| is_reply(d)).count(), 3);
-}
-
-/// A fresh directory for one test's files.
-fn run_directory(name: &str) -> PathBuf {
-    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("asix-cli-{name}-{}", std::process::id()));
-    match fs::remove_dir_all(&directory) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            panic!("clearing {}: {error}", directory.display())
-        }
-        _ => {}
-    }
-    fs::create_dir_all(&directory).expect("a run directory");
-    directory
 }
 
 /// Reads the capture at `path` until `done` holds for its datagrams, failing
@@ -469,9 +489,8 @@ fn expected_request(firmware: &Path) -> Vec<u8> {
 
 /// Sends Searches from a socket of the test's own until the capture holds a
 /// reply to one of them `span` or more, on the station's clock, after the
-/// reply to the first. Returns the capture's datagrams and the time of that
-/// last reply.
-fn probe_until(simulator: &Process, capture: &Path, span: Duration) -> (Vec<Datagram>, Duration) {
+/// reply to the first. Returns the time of that last reply.
+fn probe_until(simulator: &Process, capture: &Path, span: Duration) -> Duration {
     let probe = UdpSocket::bind((ROUTER, 0)).expect("a probe socket");
     let port = probe.local_addr().expect("the probe's address").port();
     let end = Instant::now() + AFTER_REBOOT_LIMIT;
@@ -506,7 +525,7 @@ fn probe_until(simulator: &Process, capture: &Path, span: Duration) -> (Vec<Data
         };
         let first = *first.get_or_insert(earliest);
         if latest >= first + span {
-            return (datagrams, latest);
+            return latest;
         }
     }
 }
@@ -517,7 +536,8 @@ fn the_cli_trigger_reboots_the_simulated_module_without_a_read_request() {
     let _turn = take_turn();
     require_lan_namespace();
     let (firmware, _) = stock::firmware();
-    let capture = run_directory("update").join("wire.pcap");
+    let directory = ScratchDir::new("asix-cli-update");
+    let capture = directory.path().join("wire.pcap");
     let forwards = [
         format!("{MODULE}:{SEARCH_PORT}:{SEARCH_PORT}:broadcast"),
         format!("{MODULE}:{REQUEST_PORT}:{REQUEST_PORT}"),
@@ -545,7 +565,7 @@ fn the_cli_trigger_reboots_the_simulated_module_without_a_read_request() {
     });
     // The capture must cover AFTER_REBOOT of the station's clock after the
     // image came back up, flushed to the file.
-    let (datagrams, end) = probe_until(&simulator, &capture, AFTER_REBOOT);
+    let end = probe_until(&simulator, &capture, AFTER_REBOOT);
 
     // The CLI is still waiting for a read request.
     assert!(
@@ -559,9 +579,19 @@ fn the_cli_trigger_reboots_the_simulated_module_without_a_read_request() {
         update.report()
     );
 
+    // The simulator stops, and the test reads the finished capture, which
+    // holds the probe's last reply.
+    stop_with_ctrl_c(&mut simulator);
+    let datagrams = captured_datagrams(&capture);
+    assert!(
+        datagrams.iter().any(|datagram| datagram.at >= end),
+        "the finished capture ends before {end:?}"
+    );
+
     // On the wire, the CLI's request was the fixture's, and the module
-    // answered with it as type 0x06. From its boot through the reboot and
-    // the probe's last reply, it sent nothing to a TFTP port.
+    // answered with it as type 0x06. From its boot through the reboot, the
+    // probe's last reply and until the simulator stopped, it sent nothing to
+    // a TFTP port.
     let to_module = SocketAddrV4::new(MODULE, REQUEST_PORT);
     let requests: Vec<&Datagram> = datagrams
         .iter()
@@ -583,9 +613,7 @@ fn the_cli_trigger_reboots_the_simulated_module_without_a_read_request() {
     assert_eq!(answers[0].payload, answer);
     let to_tftp: Vec<&Datagram> = datagrams
         .iter()
-        .filter(|datagram| {
-            datagram.from_module && datagram.at <= end && datagram.destination.port() == TFTP_PORT
-        })
+        .filter(|datagram| datagram.from_module && datagram.destination.port() == TFTP_PORT)
         .collect();
     assert!(to_tftp.is_empty(), "{to_tftp:?}");
 }

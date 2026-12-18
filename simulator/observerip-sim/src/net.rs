@@ -1984,20 +1984,41 @@ mod tests {
         );
     }
 
+    /// The module answers a datagram to forward A from the module port of
+    /// forward B. The answer leaves from a socket the relay opened, not from
+    /// B, so that a reply through it keeps A's router port and the program's
+    /// datagrams to B keep a router port of their own, whether it sent to B
+    /// first or only afterwards.
     #[test]
-    fn a_reply_through_the_forward_for_the_answering_port_keeps_its_router_port() {
-        let mut setup = Setup::leased(Behavior::Silent);
-        let (client, forward) = udp_forward(&mut setup, ECHO_PORT, UdpDestination::Module);
-        let (_, other) = udp_forward(&mut setup, OTHER_PORT, UdpDestination::Module);
-        client
-            .send_to(b"other, by a forward", forward)
-            .expect("send");
-        let (_, from) = receive_datagram(&mut setup, &client);
-        assert_eq!(from, other, "the forward for module port {OTHER_PORT}");
-        let router = router_port(&setup.module, ECHO_PORT, b"other, by a forward").expect("heard");
+    fn a_forward_for_the_answering_port_keeps_its_own_router_port() {
+        for b_first in [false, true] {
+            let mut setup = Setup::leased(Behavior::Silent);
+            let (client, a) = udp_forward(&mut setup, ECHO_PORT, UdpDestination::Module);
+            let (_, b) = udp_forward(&mut setup, OTHER_PORT, UdpDestination::Module);
+            let to_b = |setup: &mut Setup, data: &[u8]| {
+                client.send_to(data, b).expect("send");
+                run_until_heard(setup, OTHER_PORT, data)
+            };
+            let b_router = b_first.then(|| to_b(&mut setup, b"to B, first"));
 
-        client.send_to(b"reply", from).expect("send");
-        assert_eq!(run_until_heard(&mut setup, OTHER_PORT, b"reply"), router);
+            client.send_to(b"other, by A", a).expect("send");
+            let (_, from) = receive_datagram(&mut setup, &client);
+            assert_ne!(from, b, "B first: {b_first}: not forward B");
+            assert_eq!(from.ip(), b.ip());
+            let a_router = router_port(&setup.module, ECHO_PORT, b"other, by A").expect("heard");
+            client.send_to(b"reply", from).expect("send");
+            assert_eq!(
+                run_until_heard(&mut setup, OTHER_PORT, b"reply"),
+                a_router,
+                "B first: {b_first}: the reply keeps A's router port"
+            );
+
+            let b_again = to_b(&mut setup, b"to B");
+            assert_ne!(b_again, a_router, "B first: {b_first}: B's own router port");
+            if let Some(b_router) = b_router {
+                assert_eq!(b_again, b_router, "B keeps its router port");
+            }
+        }
     }
 
     #[test]
