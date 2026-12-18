@@ -63,9 +63,12 @@ struct HostSocket {
     address: SocketAddr,
     module_port: u16,
     destination: UdpDestination,
-    /// Whether the user asked for it, rather than the relay opening it to carry
-    /// the module's datagrams from a port with no forward. The relay closes a
-    /// socket it opened after [`MAPPING_TIMEOUT`] unused.
+    /// Whether the user asked for it. Otherwise the relay opened it to carry
+    /// the module's datagrams to a program from another port than the one the
+    /// program's forward relays to, even when a forward relays to that port: a
+    /// forward the user asked for carries answers only to the programs that
+    /// sent to it. The relay closes a socket it opened after
+    /// [`MAPPING_TIMEOUT`] unused.
     forward: bool,
     /// The last datagram either way, on the station's clock.
     last_used: Duration,
