@@ -113,12 +113,35 @@ impl Datagram {
     }
 }
 
+/// Which way a frame crosses the module's wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// From the module to the router.
+    FromModule,
+    /// From the router to the module.
+    ToModule,
+}
+
+/// Decides, for a frame on the wire and the station's clock, whether the frame
+/// goes on: `false` loses it.
+pub type WireFilter = Box<dyn FnMut(Direction, &[u8], Duration) -> bool>;
+
 /// The module's side of the wire, recording what crosses it either way.
 struct Tap<'a> {
     board: &'a mut Board,
     sent: &'a mut Vec<Sent>,
     received: &'a mut Vec<Received>,
+    filter: &'a mut Option<WireFilter>,
     now: Duration,
+}
+
+impl Tap<'_> {
+    fn passes(&mut self, direction: Direction, frame: &[u8]) -> bool {
+        let now = self.now;
+        self.filter
+            .as_mut()
+            .is_none_or(|filter| filter(direction, frame, now))
+    }
 }
 
 impl net::Station for Tap<'_> {
@@ -130,9 +153,16 @@ impl net::Station for Tap<'_> {
             frame: frame.clone(),
         }));
         frames
+            .into_iter()
+            .filter(|frame| self.passes(Direction::FromModule, frame))
+            .collect()
     }
 
     fn receive_frame(&mut self, frame: &[u8]) -> Delivery {
+        if !self.passes(Direction::ToModule, frame) {
+            // Lost on the wire: the router's side has handed it over.
+            return Delivery::Accepted;
+        }
         let delivery = self.board.receive_frame(frame);
         self.received.push(Received {
             at: self.now,
@@ -149,13 +179,14 @@ pub struct Station {
     next_poll: u64,
     pub console: String,
     pub resets: Vec<(Duration, Reset)>,
-    /// The frames the module sent.
+    /// The frames the module sent, those the wire filter lost included.
     pub sent: Vec<Sent>,
     /// The frames offered to the module's MAC, the router's and injected ones,
     /// and what it did with each.
     pub received: Vec<Received>,
     /// What the LAN reported, in order.
     pub events: Vec<Event>,
+    filter: Option<WireFilter>,
 }
 
 impl Station {
@@ -182,6 +213,7 @@ impl Station {
             sent: Vec::new(),
             received: Vec::new(),
             events: Vec::new(),
+            filter: None,
         };
         station.run_until("services and lease", Self::BOOT_LIMIT, |station| {
             station.console.contains(READY) && station.lan.leased_address().is_some()
@@ -198,7 +230,21 @@ impl Station {
 
     /// Simulated time since power-on.
     pub fn now(&self) -> Duration {
-        Duration::from_nanos(self.machine.cpu().clocks() * 1_000_000_000 / Self::CLOCK.hz())
+        // In u128: clocks times 10^9 passes u64 after about 184 s at 100 MHz.
+        let nanos =
+            u128::from(self.machine.cpu().clocks()) * 1_000_000_000 / u128::from(Self::CLOCK.hz());
+        Duration::from_nanos(u64::try_from(nanos).expect("under 584 years"))
+    }
+
+    /// Passes every frame on the wire through `filter` from now on, which loses
+    /// those it returns `false` for. Frames the module sends are recorded in
+    /// [`Station::sent`] either way, and frames to the module only if they
+    /// pass.
+    pub fn set_wire_filter(
+        &mut self,
+        filter: impl FnMut(Direction, &[u8], Duration) -> bool + 'static,
+    ) {
+        self.filter = Some(Box::new(filter));
     }
 
     /// Runs one step, polling the LAN once per millisecond of simulated time.
@@ -221,6 +267,7 @@ impl Station {
             board: self.machine.board_mut(),
             sent: &mut self.sent,
             received: &mut self.received,
+            filter: &mut self.filter,
             now,
         };
         self.lan.poll(now, &mut tap);

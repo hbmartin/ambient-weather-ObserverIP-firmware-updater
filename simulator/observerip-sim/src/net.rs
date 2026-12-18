@@ -64,6 +64,12 @@ const ACCEPT_BUDGET: usize = 8;
 /// reason as a reset the module sends. Whether the module sent a reset only
 /// the wire shows.
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the router waits before acknowledging data the module sends on a
+/// forwarded connection, unless [`VirtualLan::set_router_ack_delay`] changes
+/// it: smoltcp's own default. A real client may acknowledge sooner or later,
+/// and the 4.6.2 image sends a page one flight at a time, so its pages take
+/// longer the later each acknowledgment comes.
+pub const DEFAULT_ROUTER_ACK_DELAY: Duration = Duration::from_millis(10);
 /// How long a closed router socket may wait to send its reset before the router
 /// frees it anyway. smoltcp sends the reset only once it knows the module's
 /// hardware address, which it forgets 60 s after the module last sent it a
@@ -408,6 +414,8 @@ pub struct VirtualLan {
     now: Duration,
     /// Where every frame on the wire goes, both ways.
     capture: Option<pcap::Writer<Box<dyn Write + Send>>>,
+    /// The acknowledgment delay of forwarded connections opened from now on.
+    router_ack_delay: Option<Duration>,
 }
 
 impl fmt::Debug for VirtualLan {
@@ -418,6 +426,7 @@ impl fmt::Debug for VirtualLan {
             .field("connections", &self.connections.len())
             .field("udp_forwards", &self.udp.forwards())
             .field("capturing", &self.capture.is_some())
+            .field("router_ack_delay", &self.router_ack_delay)
             .finish_non_exhaustive()
     }
 }
@@ -460,7 +469,16 @@ impl VirtualLan {
             events: Vec::new(),
             now: Duration::ZERO,
             capture: None,
+            router_ack_delay: Some(DEFAULT_ROUTER_ACK_DELAY),
         }
+    }
+
+    /// Sets how long the router waits before acknowledging data the module
+    /// sends on forwarded TCP connections, for connections opened from now on.
+    /// `None` acknowledges each segment at the next poll. The default is
+    /// [`DEFAULT_ROUTER_ACK_DELAY`].
+    pub fn set_router_ack_delay(&mut self, delay: Option<Duration>) {
+        self.router_ack_delay = delay;
     }
 
     /// Forwards connections that `listener` accepts to `module_port` on the
@@ -661,6 +679,7 @@ impl VirtualLan {
             tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER]),
         );
         socket.set_timeout(Some(NetDuration::from(CONNECTION_TIMEOUT)));
+        socket.set_ack_delay(self.router_ack_delay.map(NetDuration::from));
         let remote = (IpAddress::Ipv4(address), module_port);
         if socket
             .connect(self.interface.context(), remote, local_port)
@@ -1423,6 +1442,48 @@ mod tests {
             let socket = lan.sockets.get::<tcp::Socket>(connection.socket);
             socket.state() == tcp::State::Established && socket.send_queue() == 0
         })
+    }
+
+    /// The acknowledgment delay of the router socket of a connection opened
+    /// after `set`, and of the same socket after `then` is set.
+    fn router_ack_delays(
+        set: Option<Option<Duration>>,
+        then: Option<Duration>,
+    ) -> (Option<NetDuration>, Option<NetDuration>) {
+        let mut setup = Setup::leased(Behavior::Silent);
+        if let Some(delay) = set {
+            setup.lan.set_router_ack_delay(delay);
+        }
+        let _client = TcpStream::connect(setup.address).expect("connect");
+        assert!(setup.run(5_000, |lan, _| !lan.connections.is_empty()));
+        let socket = setup.lan.connections[0].socket;
+        let opened = setup.lan.sockets.get::<tcp::Socket>(socket).ack_delay();
+        setup.lan.set_router_ack_delay(then);
+        let later = setup.lan.sockets.get::<tcp::Socket>(socket).ack_delay();
+        (opened, later)
+    }
+
+    #[test]
+    fn the_router_ack_delay_applies_to_connections_opened_after_it_is_set() {
+        let fresh = tcp::Socket::new(
+            tcp::SocketBuffer::new(Vec::new()),
+            tcp::SocketBuffer::new(Vec::new()),
+        );
+        let default = Some(NetDuration::from(DEFAULT_ROUTER_ACK_DELAY));
+        assert_eq!(fresh.ack_delay(), default, "smoltcp's own default");
+
+        let (opened, later) = router_ack_delays(None, None);
+        assert_eq!(opened, default);
+        assert_eq!(later, default, "an open connection keeps its delay");
+        assert_eq!(router_ack_delays(Some(None), None).0, None);
+        let forty = Duration::from_millis(40);
+        assert_eq!(
+            router_ack_delays(Some(Some(forty)), None),
+            (
+                Some(NetDuration::from(forty)),
+                Some(NetDuration::from(forty))
+            )
+        );
     }
 
     /// The test speaking for the module, which it sends no further frames to:

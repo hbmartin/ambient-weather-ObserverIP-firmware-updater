@@ -38,6 +38,7 @@ Usage:
                      [--lan ROUTER/PREFIX] [--capture PATH]
                      [--mac XX-XX-XX-XX-XX-XX]
                      [--receive-ring-end fault|skip|drop|halt]
+                     [--router-ack-delay MS]
 
 `run` prints the firmware's UART0 console on stdout and diagnostics on stderr.
 Flash starts as the boot region (the built-in shim, or --boot-image) followed
@@ -77,6 +78,10 @@ not fit before the end of its ring while TL4CR.ERCB is clear, which the
 datasheet leaves open: write a skip record and wrap (skip, the default, which
 matches a real module), stop the run (fault), drop the packet (drop), or stop
 receiving (halt).
+--router-ack-delay sets how many milliseconds of simulated time the router
+waits before acknowledging data the module sends on forwarded TCP connections
+(default 10, smoltcp's own). 0 acknowledges each segment at once. It needs
+--forward.
 
 `upgrade-shim` writes a new flash state with the current built-in shim, for a state
 saved with an earlier one (before the FARM reset fix or the watchdog reset handling).";
@@ -207,6 +212,9 @@ struct RunOptions {
     capture: Option<PathBuf>,
     mac_address: [u8; 6],
     ring_end: RingEnd,
+    /// The router's acknowledgment delay, if `--router-ack-delay` set it:
+    /// `None` inside for at once.
+    router_ack_delay: Option<Option<Duration>>,
 }
 
 /// A `--forward` option: a host address and the module port it leads to.
@@ -349,6 +357,7 @@ impl RunOptions {
             capture: None,
             mac_address: [0; 6],
             ring_end: RingEnd::default(),
+            router_ack_delay: None,
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -366,6 +375,11 @@ impl RunOptions {
                 Some("--capture") => options.capture = Some(PathBuf::from(value()?)),
                 Some("--mac") => options.mac_address = parse_mac_address(value()?)?,
                 Some("--receive-ring-end") => options.ring_end = parse_ring_end(value()?)?,
+                Some("--router-ack-delay") => {
+                    let millis = parse_number(value()?)?;
+                    options.router_ack_delay =
+                        Some((millis > 0).then(|| Duration::from_millis(millis)));
+                }
                 Some("--break") => options
                     .breakpoints
                     .push(u32::try_from(parse_number(value()?)?)?),
@@ -388,6 +402,11 @@ impl RunOptions {
                 _ if options.firmware.is_none() => options.firmware = Some(PathBuf::from(arg)),
                 _ => return Err(format!("unexpected argument {}\n{USAGE}", arg.display()).into()),
             }
+        }
+        if options.router_ack_delay.is_some() && options.forwards.is_empty() {
+            return Err(
+                "--router-ack-delay needs --forward, whose TCP connections it delays".into(),
+            );
         }
         if !options.networked() {
             for (given, option) in [
@@ -695,6 +714,9 @@ impl Network {
             return Ok(None);
         }
         let mut lan = VirtualLan::new(options.lease);
+        if let Some(delay) = options.router_ack_delay {
+            lan.set_router_ack_delay(delay);
+        }
         // Every forward is bound before the capture is created, so that a run
         // that cannot start leaves no capture behind.
         for forward in &options.forwards {
@@ -1041,6 +1063,41 @@ mod tests {
             parse(&["--capture", "wire.pcap", "--forward", "8080:80"]),
             Ok(())
         );
+    }
+
+    #[test]
+    fn the_router_ack_delay_takes_milliseconds_and_needs_a_tcp_forward() {
+        let parse = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            RunOptions::parse(&args)
+                .map(|options| options.router_ack_delay)
+                .map_err(|error| error.to_string())
+        };
+        let forward = ["--forward", "8080:80"];
+        assert_eq!(parse(&forward), Ok(None));
+        assert_eq!(
+            parse(&[&["--router-ack-delay", "0"][..], &forward].concat()),
+            Ok(Some(None))
+        );
+        assert_eq!(
+            parse(&[&["--router-ack-delay", "40"][..], &forward].concat()),
+            Ok(Some(Some(Duration::from_millis(40))))
+        );
+        for args in [
+            &["--router-ack-delay", "0"][..],
+            &[
+                "--router-ack-delay",
+                "0",
+                "--forward-udp",
+                "198.18.0.100:25122:25122",
+            ],
+        ] {
+            let error = parse(args).expect_err("no TCP forward");
+            assert!(
+                error.starts_with("--router-ack-delay needs --forward"),
+                "{error}"
+            );
+        }
     }
 
     /// What `Network::open` says for `args`, or `None` if it opened.
