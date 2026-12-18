@@ -53,7 +53,9 @@ The image keeps one flight of data unacknowledged at a time. It sends each store
  455 PA   … value="
 ```
 
-Each page took 59 data segments and 17,657 bytes to deliver a 13,679-byte response, and waited for 34 acknowledgments. Three of the segments, 3,978 bytes, were repeats. The image sends the second half of a flight again whenever the client has acknowledged the first half on its own before the second half goes out. With the router's acknowledgment delays of 10, 40 and 100 ms, only the three 1,456-byte segments were acknowledged on their own, so each page had three repeats. A client that acknowledges at once gets more (see [The receiver's own time](#the-receivers-own-time)). On the real receiver, the 4.5.8 response arrived in 85 socket reads, 35 of them smaller than 32 bytes, which separate flights for short values would produce. The 4.5.8 image was not simulated.
+Each page took 59 data segments and 17,657 bytes to deliver a 13,679-byte response, and waited for 34 acknowledgments. Three of the segments, 3,978 bytes, were repeats. The image sends the second half of a flight again whenever the client sends an acknowledgment that covers the first half but not the second, whether it arrives before or after the second half goes out. With the router's acknowledgment delays of 10, 40 and 100 ms, only the three 1,456-byte segments got such an acknowledgment, so each page had three repeats.
+
+A client that acknowledges at once gets more. With smoltcp's acknowledgment delay turned off in the router, each page had 23–27 repeats, 6.6 KB of repeated bytes, yet took only 0.37 s, because the waits for acknowledgments almost vanished. When the router acknowledged at once but each acknowledgment reached the module 2 or 5 ms later, a page took 0.39–0.40 s or 0.46–0.47 s, with the same repeats. Across the baseline and these four runs, all 511 second halves that got an acknowledgment of the first half alone were sent again, and none of the other 133 were. On the real receiver, the 4.5.8 response arrived in 85 socket reads, 35 of them smaller than 32 bytes, which separate flights for short values would produce. The 4.5.8 image was not simulated.
 
 ### Where the time goes
 
@@ -61,7 +63,7 @@ A page took 0.51–0.52 s in the simulator. About 310 ms of that was waiting for
 
 The flash sets that speed, not the clock. With its program in flash (CSREPR.4 clear), the image sets WTST to 7, 3 or 1 at 100, 50 or 25 MHz (`0x03ff57`, `0x03ff66`, `0x03ff75`, through the table at `0x03ff4a`), so a program byte takes 80 ns at every clock. The wait before a 1,456-byte segment was 23 ms at 100 MHz and 25 ms at 25 MHz.
 
-The real receiver took 0.86–0.88 s from a Mac, and 31–37 ms to its first byte, against 0.51–0.52 s and 13–19 ms in the simulator. Those measurements did not record which of the Mac's interfaces they used. A later capture over the Mac's Wi-Fi accounted for most of a similar difference: gaps in the Mac's Wi-Fi, and more repeated segments (see [Live Data loads captured on 18 December](#live-data-loads-captured-on-18-december)).
+The real receiver took 0.86–0.88 s from a Mac, and 31–37 ms to its first byte, against 0.51–0.52 s and 13–19 ms in the simulator. Those measurements did not record which of the Mac's interfaces they used. A later capture over the Mac's Wi-Fi accounted for most of a similar difference: gaps and slower round trips in the Mac's Wi-Fi (see [Live Data loads captured on 18 December](#live-data-loads-captured-on-18-december)).
 
 ### What makes a load much slower
 
@@ -131,9 +133,11 @@ The Mac's AWDL interface, which AirDrop and Continuity features use, was active.
 
 ### The receiver's own time
 
-The Mac acknowledged each segment within 0.1 ms at the median, sooner than the simulator's router, which waits 10 ms. The receiver sent a full-size segment 24–30 ms after the acknowledgment of the one before, against 23 ms in the simulator, so it copies at the same speed. Its first byte came a median 37 ms after the Mac's connection request, against 13–19 ms in the simulator. That difference is not explained.
+The Mac acknowledged each segment within 0.1 ms at the median, sooner than the simulator's router, which waits 10 ms. The receiver sent a full-size segment 24–30 ms after the Mac acknowledged the one before, a round trip included, against 23 ms in the simulator, so it copies at about the same speed. Its first byte came a median 37 ms after the Mac's connection request, against 13–19 ms in the simulator. That difference is not explained.
 
-Most of the rest of the gap to the simulator's 0.52 s is repeated segments. The receiver sends the second half of a flight again whenever the client has acknowledged the first half on its own before the second half goes out. In the capture, that happened in all 458 flights whose first half was acknowledged alone, and in one of the other 2,806. The Mac acknowledges at once, so it acknowledges a first half alone whenever copying the second half takes longer than the round trip. Each page had a median of 7 repeats, between 4 and 12, against 3 in the simulator. Each repeat costs another copy, 24 ms for a full-size remainder. The capture shows only a correlation: the simulator has not yet been run with a router that acknowledges at once.
+The [repeat rule](#how-the-image-sends-the-page) holds on the real receiver too. All 459 second halves whose first half got an acknowledgment of its own were sent again, and none of the other 2,805 were. The Mac sent such an acknowledgment in 14% of flights, so each page had a median of 7 repeats, between 4 and 12. They were mostly short: a median of 1,693 repeated bytes per page, against 3,978 in the simulator. So repeats do not explain why the real receiver is slower.
+
+The Wi-Fi round trip probably does. The Mac waited a median of 6.8 ms from its acknowledgment to the receiver's next short segment, against 1–2 ms in the simulator, and 17% of those waits took more than 10 ms. A page takes about 40 round trips. A few milliseconds on each, plus the delays under 80 ms that the gap count above leaves in, would account for most of the remaining 0.2 s. The capture cannot separate the receiver's time from the network's, so this is an estimate.
 
 ## What happened before the upgrade
 
@@ -252,5 +256,7 @@ I used **Rizin 0.9.1** to cross-check the raw initializer, new-connection scan, 
 The 18 December study ran the 4.6.2 image in `observerip-sim` through its library, from a scratch harness that is not in this repository. The harness polled the virtual LAN once per millisecond of simulated time and kept to real time once the module had its lease, as `observerip-sim run --forward` does. It ran the 20-minute case without pacing until shortly before the reboot. The baseline, the acknowledgment delays and the concurrent requests ran at least three times each, and repeats differed by at most 60 ms. Each loss case and the `HTTP TIMEOUT` reboot ran once. The Automatic Restart came at 1,212.8 s in both of its runs. The [simulator report](ObserverIP-Simulator.md) describes the hardware model and what it leaves out.
 
 The 18 December packet capture used tcpdump 4.99.7 on the Mac's Wi-Fi interface, filtered to the receiver's IP and MAC addresses, so it also recorded the receiver's ARP and DHCP broadcasts. The read-only requests were `curl` GETs of `/livedata.htm` with no query and a 60 s timeout. A script that is not in this repository split the capture into connections. It measured each one's timing, repeated segments and gaps, and it counted the Wi-Fi gaps as waits of more than 80 ms.
+
+The runs with immediate acknowledgments used a scratch copy of the simulator, in which the router's TCP socket had smoltcp's acknowledgment delay turned off. Each run fetched five pages. The run at 0 ms ran twice, and a control run of the same copy with the delay left on matched the baseline.
 
 The incident measurement was on the live receiver. The attribution is static and comparative. The most useful missing evidence is an incident-time view of request ACKs, concurrent sessions, and whether response data left the receiver before the client timed out.
