@@ -583,14 +583,26 @@ fn create_capture(path: &Path, flash_state: Option<&Path>) -> Result<File, Box<d
         ),
     };
     drop(file);
-    remove_capture(path);
-    Err(refused.into())
+    Err(refuse_capture(path, refused))
 }
 
-/// Removes a capture the run created but cannot use. The error that stopped
-/// the run matters more than one from the removal.
-fn remove_capture(path: &Path) {
-    let _ = fs::remove_file(path);
+/// `error`, which stops the run, after removing the capture at `path`, which
+/// the run created but cannot use.
+fn refuse_capture(path: &Path, error: String) -> Box<dyn Error> {
+    with_removal(error, path, fs::remove_file(path)).into()
+}
+
+/// `error`, followed by how removing the capture at `path` failed, if it did:
+/// the file is still there, and a run with the same `--capture` will refuse
+/// it. A file already gone counts as removed.
+fn with_removal(error: String, path: &Path, removal: io::Result<()>) -> String {
+    match removal {
+        Err(removal) if removal.kind() != io::ErrorKind::NotFound => format!(
+            "{error}; {} is left behind: removing it failed: {removal}",
+            path.display()
+        ),
+        _ => error,
+    }
 }
 
 /// Whether `other` names `file`, which was opened at `path`.
@@ -716,8 +728,10 @@ impl Network {
         if let Some(path) = &options.capture {
             let file = create_capture(path, options.flash_state.as_deref())?;
             if let Err(error) = lan.capture(Box::new(BufWriter::new(file))) {
-                remove_capture(path);
-                return Err(format!("capturing the wire to {}: {error}", path.display()).into());
+                return Err(refuse_capture(
+                    path,
+                    format!("capturing the wire to {}: {error}", path.display()),
+                ));
             }
             eprintln!("observerip-sim: capturing the wire to {}", path.display());
         }
@@ -1092,6 +1106,22 @@ mod tests {
         assert!(!capture.exists(), "the refused capture was left behind");
         assert_eq!(open(&directory.path().join("module.flash")), None);
         assert!(capture.exists());
+    }
+
+    /// A capture that cannot be removed is named in the error, after the
+    /// error that stopped the run.
+    #[test]
+    fn a_capture_left_behind_is_reported() {
+        let path = Path::new("wire.pcap");
+        let stopped = || "stopped".to_owned();
+        assert_eq!(with_removal(stopped(), path, Ok(())), "stopped");
+        let gone = io::Error::from(io::ErrorKind::NotFound);
+        assert_eq!(with_removal(stopped(), path, Err(gone)), "stopped");
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            with_removal(stopped(), path, Err(denied)),
+            "stopped; wire.pcap is left behind: removing it failed: permission denied"
+        );
     }
 
     #[test]

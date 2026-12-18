@@ -10,9 +10,10 @@
 //!   only through the handle it checked.
 //! - On macOS the CLI runs under `sandbox-exec` with
 //!   `scripts/localhost-only.sb`, which lets it send only to 127.0.0.1.
-//!   [`sandbox`] checks once, with this test binary as a one-shot sender, that
-//!   the sandbox refuses a send to 127.0.0.2, which the kernel keeps on this
-//!   host anyway, while it allows the same send to 127.0.0.1.
+//!   [`sandbox`] checks once, with this test binary as a one-shot sender that
+//!   acts only on an argument of its own, that the sandbox refuses a send to
+//!   127.0.0.2, which the kernel keeps on this host anyway, while it allows
+//!   the same send to 127.0.0.1.
 //!
 //! Other systems have neither, so the tests that need them fail there.
 
@@ -26,7 +27,7 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
-use std::process::{self, Command, ExitStatus, Stdio};
+use std::process::{self, Command, Stdio};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -69,8 +70,9 @@ fn enter(namespace: &File) -> Vec<String> {
 /// Fails unless this test runs in the namespace pair of `scripts/netns-run.sh`:
 /// this namespace has only loopback and `peer0`, the CLI's has only loopback
 /// and `cli0`, the two are the ends of one veth link whose namespace IDs name
-/// each other's namespace, the namespaces differ but share this user
-/// namespace, and neither has a default route in any routing table.
+/// each other's namespace, the namespaces differ but are both owned by this
+/// process's user namespace, and neither has a default route in any routing
+/// table.
 ///
 /// # Panics
 ///
@@ -87,25 +89,10 @@ pub fn require_isolated_pair() -> IsolatedPair {
             .unwrap_or_else(|error| panic!("{}: {path} ({error})", guidance()))
             .ino()
     };
-    let user = |path: &str| {
-        fs::read_link(path)
-            .unwrap_or_else(|error| panic!("{}: {path} ({error})", guidance()))
-            .to_string_lossy()
-            .into_owned()
-    };
     let cli_inode = namespace
         .metadata()
         .unwrap_or_else(|error| panic!("{}: the CLI's namespace ({error})", guidance()))
         .ino();
-    let cli_user = user(&format!("/proc/{pid}/ns/user"));
-    // The user namespace was read by PID, so the PID must still hold the
-    // namespace that was opened.
-    assert_eq!(
-        inode(&format!("/proc/{pid}/ns/net")),
-        cli_inode,
-        "{}: process {pid} left the namespace that was opened",
-        guidance()
-    );
     let prefix = enter(&namespace);
     let links = |prefix: &[String], name: &str| {
         parse_links(&run(prefix, &["ip", "-o", "-d", "link", "show"]))
@@ -129,7 +116,7 @@ pub fn require_isolated_pair() -> IsolatedPair {
                 "--task",
                 &task,
                 "--output",
-                "NS,NETNSID",
+                "NS,ONS,NETNSID",
             ],
         );
         parse_listed(&listing).unwrap_or_else(|error| panic!("{}: {error}", guidance()))
@@ -137,8 +124,7 @@ pub fn require_isolated_pair() -> IsolatedPair {
     let identities = Identities {
         own_inode: inode("/proc/self/ns/net"),
         cli_inode,
-        own_user: user("/proc/self/ns/user"),
-        cli_user,
+        own_user: inode("/proc/self/ns/user"),
         cli_here: listed(&[], pid),
         own_there: listed(&prefix, process::id()),
     };
@@ -269,34 +255,41 @@ fn check_pair(own: &[Link], cli: &[Link]) -> Result<(Link, Link), String> {
     Ok((peer, client))
 }
 
-/// A network namespace as `lsns --output NS,NETNSID` lists it: its inode, and
-/// the ID that the namespace `lsns` ran in gave it, if any (`lsns` prints
-/// `unassigned` or nothing when there is none).
+/// A network namespace as `lsns --output NS,ONS,NETNSID` lists it: its inode,
+/// the inode of the user namespace that owns it (which `lsns` reads with
+/// `NS_GET_USERNS`), and the ID that the namespace `lsns` ran in gave it, if
+/// any (`lsns` prints `unassigned` or nothing when there is none).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Listed {
     inode: u64,
+    owner: u64,
     id: Option<u32>,
 }
 
-/// The one namespace in `lsns --noheadings --raw --output NS,NETNSID` output.
+/// The one namespace in `lsns --noheadings --raw --output NS,ONS,NETNSID`
+/// output.
 fn parse_listed(listing: &str) -> Result<Listed, String> {
     let mut lines = listing.lines().filter(|line| !line.trim().is_empty());
     let (Some(line), None) = (lines.next(), lines.next()) else {
         return Err(format!("lsns listed {listing:?}, not one namespace"));
     };
+    let unreadable = || format!("cannot read {line:?}");
     let mut words = line.split_whitespace();
-    let inode = words
-        .next()
-        .and_then(|inode| inode.parse().ok())
-        .ok_or_else(|| format!("cannot read {line:?}"))?;
+    let mut number = || {
+        words
+            .next()
+            .and_then(|word| word.parse().ok())
+            .ok_or_else(unreadable)
+    };
+    let (inode, owner) = (number()?, number()?);
     let id = match words.next() {
         None | Some("unassigned") => None,
-        Some(id) => Some(id.parse().map_err(|_| format!("cannot read {line:?}"))?),
+        Some(id) => Some(id.parse().map_err(|_| unreadable())?),
     };
     if words.next().is_some() {
-        return Err(format!("cannot read {line:?}"));
+        return Err(unreadable());
     }
-    Ok(Listed { inode, id })
+    Ok(Listed { inode, owner, id })
 }
 
 /// What the pair check learns about the two namespaces, besides their links.
@@ -306,28 +299,32 @@ struct Identities {
     own_inode: u64,
     /// The inode of the CLI's namespace, from the handle that was opened.
     cli_inode: u64,
-    /// The user namespaces of this process and of the CLI's, as `/proc` names
-    /// them.
-    own_user: String,
-    cli_user: String,
+    /// The inode of this process's user namespace.
+    own_user: u64,
     /// The CLI's namespace as `lsns` lists it here.
     cli_here: Listed,
     /// This namespace as `lsns` lists it in the CLI's namespace.
     own_there: Listed,
 }
 
-/// Checks that the namespaces differ, belong to one user namespace, and are
-/// the ones whose IDs `peer` and `client` name for their other ends: the veth
-/// indices alone could match by chance in an unrelated namespace.
+/// Checks that the namespaces differ, are both owned by this process's user
+/// namespace, and are the ones whose IDs `peer` and `client` name for their
+/// other ends: the veth indices alone could match by chance in an unrelated
+/// namespace.
 fn check_identities(peer: &Link, client: &Link, ids: &Identities) -> Result<(), String> {
     if ids.own_inode == ids.cli_inode {
         return Err("the CLI's namespace is this one".into());
     }
-    if ids.own_user != ids.cli_user {
-        return Err(format!(
-            "the CLI's namespace belongs to user namespace {}, not this one's {}",
-            ids.cli_user, ids.own_user
-        ));
+    for (namespace, which) in [
+        (ids.cli_here, "the CLI's network namespace"),
+        (ids.own_there, "this network namespace"),
+    ] {
+        if namespace.owner != ids.own_user {
+            return Err(format!(
+                "{which} is owned by user namespace {}, not this process's {}",
+                namespace.owner, ids.own_user
+            ));
+        }
     }
     if ids.cli_here.inode != ids.cli_inode || ids.own_there.inode != ids.own_inode {
         return Err(format!(
@@ -354,19 +351,59 @@ fn check_identities(peer: &Link, client: &Link, ids: &Identities) -> Result<(), 
 /// A destination that the kernel keeps on loopback (127.0.0.0/8, RFC 1122
 /// §3.2.1.3) and that the sandbox profile does not count as `localhost`.
 const CONTAINED_PROBE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
-/// The variables that make [`sandbox_probe`] send: which destination, and to
-/// which port.
-const PROBE: &str = "OBSERVERIP_SANDBOX_PROBE";
-const PROBE_PORT: &str = "OBSERVERIP_SANDBOX_PROBE_PORT";
-/// The probe's exit codes: it sent, the system refused the send with EPERM,
-/// or anything else went wrong.
-const SENT: i32 = 0;
-const REFUSED: i32 = 3;
-const FAILED: i32 = 4;
+/// The argument that makes [`sandbox_probe`] send, followed by the probe's
+/// name and port, as in `observerip-probe=contained:49152`. libtest takes it
+/// for a second filter, which with `--exact` matches no test, and an ordinary
+/// run never passes it.
+const PROBE_ARG: &str = "observerip-probe=";
+/// What starts the line in which [`sandbox_probe`] prints its [`Outcome`].
+const OUTCOME: &str = "observerip-sandbox-probe: ";
 const EPERM: i32 = 1;
 const PROBE_PAYLOAD: &[u8] = b"observerip sandbox probe";
 /// How long one sandboxed probe may take.
 const PROBE_LIMIT: Duration = Duration::from_secs(10);
+
+/// How one probe's send went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Outcome {
+    Sent,
+    /// The send itself failed with EPERM: the sandbox refused it.
+    Refused,
+    /// Anything else: which operation failed, and how.
+    Failed {
+        operation: String,
+        error: String,
+    },
+}
+
+impl Outcome {
+    fn failed(operation: &str, error: impl ToString) -> Self {
+        Self::Failed {
+            operation: operation.to_owned(),
+            error: error.to_string(),
+        }
+    }
+
+    /// The outcome as [`sandbox_probe`] prints it, after [`OUTCOME`].
+    fn line(&self) -> String {
+        match self {
+            Self::Sent => "sent".to_owned(),
+            Self::Refused => "refused".to_owned(),
+            Self::Failed { operation, error } => format!("failed {operation}: {error}"),
+        }
+    }
+
+    fn parse(line: &str) -> Option<Self> {
+        match line {
+            "sent" => Some(Self::Sent),
+            "refused" => Some(Self::Refused),
+            _ => {
+                let (operation, error) = line.strip_prefix("failed ")?.split_once(": ")?;
+                Some(Self::failed(operation, error))
+            }
+        }
+    }
+}
 
 /// Where [`sandbox_probe`] sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,29 +436,52 @@ impl Probe {
     }
 }
 
+/// The probe that `args` ask for: none without [`PROBE_ARG`], otherwise its
+/// destination and port, or why they cannot be read.
+fn requested(args: impl Iterator<Item = String>) -> Option<Result<(Probe, u16), String>> {
+    let values: Vec<String> = args
+        .filter_map(|arg| arg.strip_prefix(PROBE_ARG).map(str::to_owned))
+        .collect();
+    let [value] = &values[..] else {
+        return (!values.is_empty()).then(|| Err(format!("probes {values:?}, not one")));
+    };
+    Some(
+        value
+            .split_once(':')
+            .and_then(|(name, port)| Some((Probe::parse(name)?, port.parse().ok()?)))
+            .ok_or_else(|| format!("cannot read the probe {value:?}")),
+    )
+}
+
 /// The one-shot sender that [`sandbox`] runs this test binary as, inside the
-/// sandbox. Without [`PROBE`] set it does nothing. With it, it sends one
-/// datagram from an ephemeral port on 127.0.0.1 to the probe's destination and
-/// exits with [`SENT`], [`REFUSED`] or [`FAILED`].
+/// sandbox, with [`PROBE_ARG`] among its arguments. Without it, as in any
+/// ordinary run, it does nothing. With it, it sends one datagram from an
+/// ephemeral port on 127.0.0.1 to the probe's destination, prints the
+/// [`Outcome`] after [`OUTCOME`], and passes: it never ends the process.
 #[test]
 fn sandbox_probe() {
-    let Ok(name) = env::var(PROBE) else {
+    let Some(request) = requested(env::args().skip(1)) else {
         return;
     };
-    let port = env::var(PROBE_PORT)
-        .ok()
-        .and_then(|port| port.parse::<u16>().ok());
-    let code = match (Probe::parse(&name), port) {
-        (Some(probe), Some(port)) => match UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.send_to(PROBE_PAYLOAD, (probe.destination(), port)))
-        {
-            Ok(_) => SENT,
-            Err(error) if error.raw_os_error() == Some(EPERM) => REFUSED,
-            Err(_) => FAILED,
-        },
-        _ => FAILED,
+    let outcome = match request {
+        Ok((probe, port)) => send_probe(probe, port),
+        Err(error) => Outcome::failed("argument", error),
     };
-    process::exit(code);
+    println!("{OUTCOME}{}", outcome.line());
+}
+
+/// Sends the probe's datagram to `port` at `probe`'s destination. Only EPERM
+/// from the send is a refusal: a socket that cannot be bound proves nothing.
+fn send_probe(probe: Probe, port: u16) -> Outcome {
+    let socket = match UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) {
+        Ok(socket) => socket,
+        Err(error) => return Outcome::failed("bind", error),
+    };
+    match socket.send_to(PROBE_PAYLOAD, (probe.destination(), port)) {
+        Ok(_) => Outcome::Sent,
+        Err(error) if error.raw_os_error() == Some(EPERM) => Outcome::Refused,
+        Err(error) => Outcome::failed("send", error),
+    }
 }
 
 /// The command prefix that runs the CLI sandboxed to loopback with the profile
@@ -433,8 +493,8 @@ fn sandbox_probe() {
 /// 2. In the sandbox, this test binary sends one datagram to 127.0.0.1, which
 ///    must arrive: binding and sending work there.
 /// 3. In the sandbox, the same sender's send to 127.0.0.2 must fail with
-///    EPERM. It differs from step 2 only in its destination, so the refusal
-///    came from the send.
+///    EPERM. The sender reports a failure to bind apart from a refusal, so
+///    the refusal came from the send.
 ///
 /// The probes use ephemeral ports, not the CLI's, so this needs no port lock.
 ///
@@ -480,10 +540,10 @@ fn check_sandbox(prefix: &[String]) -> Result<(), String> {
         .map_err(|error| format!("the probe's receiver: {error}"))?
         .port();
 
-    let (status, output) = probe(prefix, Probe::Allowed, port)?;
-    if status.code() != Some(SENT) {
+    let outcome = probe(prefix, Probe::Allowed, port)?;
+    if outcome != Outcome::Sent {
         return Err(format!(
-            "the sandboxed probe could not send to 127.0.0.1, so a refusal would prove nothing: {status}: {output}"
+            "the sandboxed probe could not send to 127.0.0.1, so a refusal would prove nothing: {outcome:?}"
         ));
     }
     let mut buffer = [0; 64];
@@ -496,18 +556,19 @@ fn check_sandbox(prefix: &[String]) -> Result<(), String> {
         }
     }
 
-    let (status, output) = probe(prefix, Probe::Contained, port)?;
-    if status.code() != Some(REFUSED) {
+    let outcome = probe(prefix, Probe::Contained, port)?;
+    if outcome != Outcome::Refused {
         return Err(format!(
-            "the sandbox did not refuse a send to {CONTAINED_PROBE} with EPERM: {status}: {output}"
+            "the sandbox did not refuse a send to {CONTAINED_PROBE} with EPERM: {outcome:?}"
         ));
     }
     Ok(())
 }
 
 /// Runs [`sandbox_probe`] in this test binary under `prefix`, killing it past
-/// [`PROBE_LIMIT`]. Returns its status and what it printed.
-fn probe(prefix: &[String], probe: Probe, port: u16) -> Result<(ExitStatus, String), String> {
+/// [`PROBE_LIMIT`]. Returns the outcome it printed: the run must pass and
+/// print exactly one.
+fn probe(prefix: &[String], probe: Probe, port: u16) -> Result<Outcome, String> {
     let binary = env::current_exe().map_err(|error| format!("this test binary: {error}"))?;
     let mut child = Command::new(&prefix[0])
         .args(&prefix[1..])
@@ -515,11 +576,11 @@ fn probe(prefix: &[String], probe: Probe, port: u16) -> Result<(ExitStatus, Stri
         .args([
             "--exact",
             "isolation::sandbox_probe",
+            &format!("{PROBE_ARG}{}:{port}", probe.name()),
             "--test-threads=1",
+            "--nocapture",
             "--quiet",
         ])
-        .env(PROBE, probe.name())
-        .env(PROBE_PORT, port.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -546,14 +607,25 @@ fn probe(prefix: &[String], probe: Probe, port: u16) -> Result<(ExitStatus, Stri
         }
     };
     // It has exited, so what it printed is all in the pipes.
-    let mut output = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_string(&mut output);
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut stdout);
     }
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut output);
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
     }
-    Ok((status, output))
+    let outcomes: Vec<Option<Outcome>> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix(OUTCOME))
+        .map(Outcome::parse)
+        .collect();
+    match (status.success(), &outcomes[..]) {
+        (true, [Some(outcome)]) => Ok(outcome.clone()),
+        _ => Err(format!(
+            "the sandboxed {} probe: {status}: {stdout}{stderr}",
+            probe.name()
+        )),
+    }
 }
 
 fn guidance() -> &'static str {
@@ -579,14 +651,15 @@ mod tests {
         Identities {
             own_inode: 4_026_532_281,
             cli_inode: 4_026_532_345,
-            own_user: "user:[4026532280]".into(),
-            cli_user: "user:[4026532280]".into(),
+            own_user: 4_026_532_280,
             cli_here: Listed {
                 inode: 4_026_532_345,
+                owner: 4_026_532_280,
                 id: Some(0),
             },
             own_there: Listed {
                 inode: 4_026_532_281,
+                owner: 4_026_532_280,
                 id: Some(0),
             },
         }
@@ -661,14 +734,26 @@ mod tests {
         assert!(identified(OWN, &unlinked, &identities()).is_err());
     }
 
+    /// Both network namespaces must be owned by this process's user
+    /// namespace, whatever process holds them.
     #[test]
-    fn refuses_namespaces_that_are_not_the_two_checked() {
+    fn refuses_a_namespace_another_user_namespace_owns() {
         let mut ids = identities();
-        ids.cli_user = "user:[4026531837]".into();
+        ids.cli_here.owner = 4_026_531_837;
+        assert!(identified(OWN, CLI, &ids).is_err(), "the CLI's");
+        let mut ids = identities();
+        ids.own_there.owner = 4_026_531_837;
+        assert!(identified(OWN, CLI, &ids).is_err(), "this one");
+        let mut ids = identities();
+        ids.own_user = 4_026_531_837;
         assert!(
             identified(OWN, CLI, &ids).is_err(),
-            "another user namespace"
+            "neither this process's"
         );
+    }
+
+    #[test]
+    fn refuses_namespaces_that_are_not_the_two_checked() {
         let mut ids = identities();
         ids.cli_inode = ids.own_inode;
         ids.cli_here.inode = ids.own_inode;
@@ -680,27 +765,96 @@ mod tests {
 
     #[test]
     fn reads_what_lsns_lists() {
+        let listed = |id| Listed {
+            inode: 4_026_532_345,
+            owner: 4_026_532_280,
+            id,
+        };
         assert_eq!(
-            parse_listed("4026532345 0\n"),
-            Ok(Listed {
-                inode: 4_026_532_345,
-                id: Some(0)
-            })
+            parse_listed("4026532345 4026532280 0\n"),
+            Ok(listed(Some(0)))
         );
-        for unassigned in ["4026532345\n", "4026532345 unassigned\n"] {
-            assert_eq!(
-                parse_listed(unassigned),
-                Ok(Listed {
-                    inode: 4_026_532_345,
-                    id: None
-                }),
-                "{unassigned:?}"
-            );
+        for unassigned in [
+            "4026532345 4026532280\n",
+            "4026532345 4026532280 unassigned\n",
+        ] {
+            assert_eq!(parse_listed(unassigned), Ok(listed(None)), "{unassigned:?}");
         }
         assert!(parse_listed("").is_err());
-        assert!(parse_listed("4026532345 0\n4026532346 1\n").is_err());
-        assert!(parse_listed("net 0\n").is_err());
-        assert!(parse_listed("4026532345 0 extra\n").is_err());
+        assert!(parse_listed("4026532345\n").is_err(), "no owner");
+        assert!(parse_listed("4026532345 4026532280 0\n4026532346 4026532280 1\n").is_err());
+        assert!(parse_listed("net 4026532280 0\n").is_err());
+        assert!(parse_listed("4026532345 user 0\n").is_err());
+        assert!(parse_listed("4026532345 4026532280 0 extra\n").is_err());
+    }
+
+    #[test]
+    fn a_probe_reads_only_its_own_argument() {
+        let requested = |args: &[&str]| requested(args.iter().map(|arg| (*arg).to_owned()));
+        assert_eq!(requested(&["--exact", "isolation::sandbox_probe"]), None);
+        assert_eq!(
+            requested(&[
+                "--exact",
+                "isolation::sandbox_probe",
+                "observerip-probe=contained:4000",
+                "--nocapture",
+            ]),
+            Some(Ok((Probe::Contained, 4000)))
+        );
+        for bad in [
+            &["observerip-probe=127.0.0.1:4000"][..],
+            &["observerip-probe=allowed:x"],
+            &["observerip-probe=allowed"],
+            &["observerip-probe=allowed:1", "observerip-probe=allowed:2"],
+        ] {
+            assert!(matches!(requested(bad), Some(Err(_))), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn every_outcome_reads_back_as_printed() {
+        for outcome in [
+            Outcome::Sent,
+            Outcome::Refused,
+            Outcome::failed("bind", "Operation not permitted (os error 1)"),
+            Outcome::failed("send", "No route to host (os error 65)"),
+        ] {
+            assert_eq!(Outcome::parse(&outcome.line()), Some(outcome.clone()));
+        }
+        assert_eq!(Outcome::parse("sent twice"), None);
+    }
+
+    /// The probe test in an ordinary run of this binary, one without the
+    /// probe's argument, passes and sends nothing, even with the variables
+    /// that once made it send, and that a shell may still export.
+    #[test]
+    fn an_ordinary_run_of_the_probe_sends_nothing() {
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a receiver");
+        // macOS hands loopback datagrams on after the send returns, so a
+        // datagram may arrive a little after the sender has exited.
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("a read timeout");
+        let port = receiver.local_addr().expect("its address").port();
+        let output = Command::new(env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "isolation::sandbox_probe",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env("OBSERVERIP_SANDBOX_PROBE", "allowed")
+            .env("OBSERVERIP_SANDBOX_PROBE_PORT", port.to_string())
+            .stdin(Stdio::null())
+            .output()
+            .expect("running this test binary");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        assert!(!stdout.contains(OUTCOME), "{stdout}");
+        let mut buffer = [0; 64];
+        let heard = receiver.recv_from(&mut buffer);
+        assert!(heard.is_err(), "the probe sent {heard:?}");
     }
 
     #[test]

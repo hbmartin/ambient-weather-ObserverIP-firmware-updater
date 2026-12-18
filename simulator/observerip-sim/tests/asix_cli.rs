@@ -390,7 +390,7 @@ fn the_cli_discovers_the_simulated_module() {
     // `ASIXXISA\0`, and the module's three replies to its discovery port.
     let is_search =
         |datagram: &Datagram| !datagram.from_module && datagram.destination.port() == SEARCH_PORT;
-    let datagrams = captured_datagrams(&capture);
+    let datagrams = finished_datagrams(&capture);
     let searches: Vec<&Datagram> = datagrams.iter().filter(|d| is_search(d)).collect();
     assert_eq!(searches.len(), 3, "{searches:?}");
     for search in &searches {
@@ -449,11 +449,27 @@ struct Datagram {
     payload: Vec<u8>,
 }
 
-/// The UDP datagrams in the capture at `path`.
+/// The UDP datagrams in the capture at `path`, which the simulator may still
+/// be writing: a record it has not finished is left out.
 fn captured_datagrams(path: &Path) -> Vec<Datagram> {
+    datagrams_in(path, false)
+}
+
+/// The UDP datagrams in the capture at `path`, which the simulator has
+/// finished: a record cut short fails.
+fn finished_datagrams(path: &Path) -> Vec<Datagram> {
+    datagrams_in(path, true)
+}
+
+fn datagrams_in(path: &Path, finished: bool) -> Vec<Datagram> {
     let file = File::open(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    pcap::read(file)
-        .expect("a capture")
+    let records = if finished {
+        pcap::read_complete(file)
+    } else {
+        pcap::read(file)
+    };
+    records
+        .unwrap_or_else(|error| panic!("the capture {}: {error}", path.display()))
         .into_iter()
         .filter_map(|(at, frame)| {
             let ethernet = EthernetFrame::new_checked(&frame[..]).ok()?;
@@ -489,8 +505,8 @@ fn expected_request(firmware: &Path) -> Vec<u8> {
 
 /// Sends Searches from a socket of the test's own until the capture holds a
 /// reply to one of them `span` or more, on the station's clock, after the
-/// reply to the first. Returns the time of that last reply.
-fn probe_until(simulator: &Process, capture: &Path, span: Duration) -> Duration {
+/// reply to the first. Returns that last reply.
+fn probe_until(simulator: &Process, capture: &Path, span: Duration) -> Datagram {
     let probe = UdpSocket::bind((ROUTER, 0)).expect("a probe socket");
     let port = probe.local_addr().expect("the probe's address").port();
     let end = Instant::now() + AFTER_REBOOT_LIMIT;
@@ -510,22 +526,20 @@ fn probe_until(simulator: &Process, capture: &Path, span: Duration) -> Duration 
             .send_to(SEARCH, (MODULE, SEARCH_PORT))
             .expect("sending a Search");
         thread::sleep(Duration::from_secs(1));
-        let datagrams = captured_datagrams(capture);
-        let replies: Vec<Duration> = datagrams
-            .iter()
+        let replies: Vec<Datagram> = captured_datagrams(capture)
+            .into_iter()
             .filter(|datagram| {
                 datagram.from_module
                     && datagram.source.port() == SEARCH_PORT
                     && datagram.destination.port() == port
             })
-            .map(|datagram| datagram.at)
             .collect();
-        let (Some(&earliest), Some(&latest)) = (replies.first(), replies.last()) else {
+        let (Some(earliest), Some(latest)) = (replies.first(), replies.last()) else {
             continue;
         };
-        let first = *first.get_or_insert(earliest);
-        if latest >= first + span {
-            return latest;
+        let first = *first.get_or_insert(earliest.at);
+        if latest.at >= first + span {
+            return latest.clone();
         }
     }
 }
@@ -565,7 +579,7 @@ fn the_cli_trigger_reboots_the_simulated_module_without_a_read_request() {
     });
     // The capture must cover AFTER_REBOOT of the station's clock after the
     // image came back up, flushed to the file.
-    let end = probe_until(&simulator, &capture, AFTER_REBOOT);
+    let last_reply = probe_until(&simulator, &capture, AFTER_REBOOT);
 
     // The CLI is still waiting for a read request.
     assert!(
@@ -579,13 +593,13 @@ fn the_cli_trigger_reboots_the_simulated_module_without_a_read_request() {
         update.report()
     );
 
-    // The simulator stops, and the test reads the finished capture, which
-    // holds the probe's last reply.
+    // The simulator stops, and the test reads the finished capture, whole
+    // to its last record, which holds the probe's last reply.
     stop_with_ctrl_c(&mut simulator);
-    let datagrams = captured_datagrams(&capture);
+    let datagrams = finished_datagrams(&capture);
     assert!(
-        datagrams.iter().any(|datagram| datagram.at >= end),
-        "the finished capture ends before {end:?}"
+        datagrams.contains(&last_reply),
+        "the finished capture lacks the probe's last reply {last_reply:?}"
     );
 
     // On the wire, the CLI's request was the fixture's, and the module

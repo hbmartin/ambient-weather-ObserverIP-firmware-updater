@@ -27,7 +27,7 @@ use smoltcp::wire::{
 
 #[path = "support/station.rs"]
 mod station;
-use station::{Datagram, MODULE_MAC, READY, Sent, Station};
+use station::{Datagram, MODULE_MAC, READY, Station};
 #[path = "support/stock.rs"]
 mod stock;
 
@@ -99,6 +99,9 @@ const LIVE_DATA_PAGE: &str = "/livedata.htm";
 const SHARED_SCRIPT: Range<usize> = 0x05_7DC9..0x05_7DC9 + 7_136;
 /// How long a host HTTP client waits for the module.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// A form body that names a TFTP server and a file, as the shared script's
+/// "firmware update mission" check looks for.
+const POSTED_FIELDS: &str = "tftps_ip=10.9.8.7&file_name=posted.bin";
 
 /// How long the image may take to answer a request, and to reboot after it.
 const ANSWER_LIMIT: Duration = Duration::from_millis(300);
@@ -475,8 +478,10 @@ fn the_image_ignores_upgrade_requests_it_cannot_check() {
 fn the_image_ignores_every_other_request_type() {
     let (_, image) = stock::firmware();
     let mut station = Station::boot(&image, MODULE_MAC);
-    // Search, Set, Upgrade, Reset, Reboot and the version request have their
-    // own tests. Type 0x12 has a handler too, but it changes nothing here.
+    // Each port's template leaves out the types with a handler there, but for
+    // two on UDP 25124: Set, which takes only 193 bytes, and 0x12, which
+    // changes nothing here. Not every type left out has a test on that port:
+    // Search on UDP 25124, and Set, Reset and Reboot on UDP 25122, have none.
     let sweeps: [(u16, &[u8], &[u8]); 2] = [
         (
             REQUEST_PORT,
@@ -696,31 +701,33 @@ fn a_reset_request_restores_the_defaults_and_reboots_when_asked() {
 }
 
 /// A TCP segment on the module's wire.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Segment {
     at: Duration,
     source: SocketAddrV4,
     destination: SocketAddrV4,
+    seq: u32,
     syn: bool,
     ack: bool,
     rst: bool,
     payload: Vec<u8>,
 }
 
-/// The IPv4 TCP segments in `frames`.
-fn segments(frames: &[Sent]) -> Vec<Segment> {
+/// The IPv4 TCP segments in `frames`, each with its time.
+fn segments<'a>(frames: impl IntoIterator<Item = (Duration, &'a [u8])>) -> Vec<Segment> {
     frames
-        .iter()
-        .filter_map(|sent| {
-            let ethernet = EthernetFrame::new_checked(&sent.frame[..]).ok()?;
+        .into_iter()
+        .filter_map(|(at, frame)| {
+            let ethernet = EthernetFrame::new_checked(frame).ok()?;
             (ethernet.ethertype() == EthernetProtocol::Ipv4).then_some(())?;
             let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
             (ip.next_header() == IpProtocol::Tcp).then_some(())?;
             let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
             Some(Segment {
-                at: sent.at,
+                at,
                 source: SocketAddrV4::new(ip.src_addr(), tcp.src_port()),
                 destination: SocketAddrV4::new(ip.dst_addr(), tcp.dst_port()),
+                seq: tcp.seq_number().0.cast_unsigned(),
                 syn: tcp.syn(),
                 ack: tcp.ack(),
                 rst: tcp.rst(),
@@ -728,6 +735,30 @@ fn segments(frames: &[Sent]) -> Vec<Segment> {
             })
         })
         .collect()
+}
+
+/// The bytes that `segments` carry in sequence order from `start`: each byte
+/// once, however often it was sent, up to the first gap.
+fn stream(segments: &[&Segment], start: u32) -> Vec<u8> {
+    let mut pieces: Vec<(u32, &[u8])> = segments
+        .iter()
+        .map(|segment| (segment.seq.wrapping_sub(start), &segment.payload[..]))
+        .filter(|(offset, _)| *offset < 1 << 31)
+        .collect();
+    pieces.sort_by_key(|(offset, _)| *offset);
+    let mut bytes = Vec::new();
+    for (offset, payload) in pieces {
+        let Ok(offset) = usize::try_from(offset) else {
+            break;
+        };
+        if offset > bytes.len() {
+            break;
+        }
+        if let Some(new) = payload.get(bytes.len() - offset..) {
+            bytes.extend_from_slice(new);
+        }
+    }
+    bytes
 }
 
 /// How a POST went: it connected and sent its request, and then reading the
@@ -739,18 +770,22 @@ struct Posted {
     response: std::io::Result<Vec<u8>>,
 }
 
+/// The HTTP/1.0 request that posts `body` to `path`.
+fn post_request(path: &str, body: &str) -> String {
+    format!(
+        "POST {path} HTTP/1.0\r\nContent-Type: application/x-www-form-urlencoded\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
 /// Posts `body` to `path` with HTTP/1.0 and reads to the close. Fails only if
 /// connecting or sending fails; how the read ended is in the result.
 fn post(address: SocketAddr, path: &str, body: &str) -> std::io::Result<Posted> {
     let mut stream = TcpStream::connect(address)?;
     let local = stream.local_addr()?;
     stream.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
-    let request = format!(
-        "POST {path} HTTP/1.0\r\nContent-Type: application/x-www-form-urlencoded\r\n\
-         Content-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(request.as_bytes())?;
+    stream.write_all(post_request(path, body).as_bytes())?;
     let mut response = Vec::new();
     let response = stream.read_to_end(&mut response).map(|_| response);
     Ok(Posted { local, response })
@@ -774,17 +809,36 @@ impl Marks {
     }
 }
 
-/// Checks that the module itself reset the connection that carried the POST
-/// to `page` from the host client at `client`, and that the router passed that
-/// reset on rather than timing the connection out. The two directions of the
-/// wire are matched by both addresses and ports.
-fn assert_module_reset(station: &Station, marks: Marks, client: SocketAddr, page: &str) {
+/// Checks that the module took the whole POST of `body` to `page` from the
+/// host client at `client`, and then reset that connection itself, and that
+/// the router passed the reset on to the client before its own timeout could
+/// have ended the connection. The two directions of the wire are matched by
+/// both addresses and ports. Only frames the module's MAC accepted count as
+/// reaching the module, and a frame the module sent in the same poll as one
+/// it accepted came first: the LAN takes the module's frames before it offers
+/// the router's.
+fn assert_module_reset(
+    station: &Station,
+    marks: Marks,
+    client: SocketAddr,
+    page: &str,
+    body: &str,
+) {
     let web = SocketAddrV4::new(station.address(), 80);
-    let request = format!("POST {page} ");
-    let posts: Vec<Segment> = segments(&station.received[marks.received..])
-        .into_iter()
+    let request = post_request(page, body);
+    let accepted = segments(
+        station.received[marks.received..]
+            .iter()
+            .filter(|received| received.delivery == Delivery::Accepted)
+            .map(|received| (received.at, &received.frame[..])),
+    );
+    let posts: Vec<&Segment> = accepted
+        .iter()
         .filter(|segment| {
-            segment.destination == web && segment.payload.starts_with(request.as_bytes())
+            segment.destination == web
+                && segment
+                    .payload
+                    .starts_with(format!("POST {page} ").as_bytes())
         })
         .collect();
     let routers: Vec<SocketAddrV4> = posts.iter().map(|post| post.source).collect();
@@ -795,24 +849,40 @@ fn assert_module_reset(station: &Station, marks: Marks, client: SocketAddr, page
         panic!("one connection carried the POST to {page}: {posts:?}");
     };
     let router = post.source;
-    let from_module = segments(&station.sent[marks.sent..]);
+    let from_module = segments(
+        station.sent[marks.sent..]
+            .iter()
+            .map(|sent| (sent.at, &sent.frame[..])),
+    );
     // A SYN-ACK sent again is the same connection.
-    let accepted: BTreeSet<SocketAddrV4> = from_module
+    let connections: BTreeSet<SocketAddrV4> = from_module
         .iter()
         .filter(|segment| segment.source == web && segment.syn && segment.ack)
         .map(|segment| segment.destination)
         .collect();
     assert_eq!(
-        accepted,
+        connections,
         BTreeSet::from([router]),
         "the module accepted only the POST's connection: {from_module:?}"
     );
-    assert!(
-        from_module.iter().any(|segment| segment.source == web
+    let Some(reset) = from_module.iter().find(|segment| {
+        segment.source == web
             && segment.destination == router
             && segment.rst
-            && segment.at >= post.at),
-        "the module reset the POST's connection after the POST: {from_module:?}"
+            && segment.at > post.at
+    }) else {
+        panic!("the module reset the POST's connection after it took the POST: {from_module:?}");
+    };
+    let carried: Vec<&Segment> = accepted
+        .iter()
+        .filter(|segment| {
+            segment.source == router && segment.destination == web && segment.at < reset.at
+        })
+        .collect();
+    assert_eq!(
+        String::from_utf8_lossy(&stream(&carried, post.seq)),
+        request,
+        "the module took the whole request, with both fields, before its reset"
     );
     let resets: Vec<&Event> = station.events[marks.events..]
         .iter()
@@ -824,9 +894,11 @@ fn assert_module_reset(station: &Station, marks: Marks, client: SocketAddr, page
             &station.events[marks.events..]
         );
     };
+    // The router reports its own timeout with the same reason as a reset
+    // from the module, so only the time tells them apart.
     assert!(
         reason.contains("module") && *lasted < CONNECTION_TIMEOUT,
-        "the router passed on the module's reset, not its own timeout: {:?}",
+        "the router reset {client} before its timeout could have: {:?}",
         resets[0]
     );
 }
@@ -861,11 +933,7 @@ fn the_web_server_takes_no_tftp_server_or_file_name() {
         let marks = Marks::of(&station);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let _ = sender.send(post(
-                address,
-                page,
-                "tftps_ip=10.9.8.7&file_name=posted.bin",
-            ));
+            let _ = sender.send(post(address, page, POSTED_FIELDS));
         });
         let deadline = Instant::now() + RESPONSE_TIMEOUT;
         let response = loop {
@@ -887,7 +955,7 @@ fn the_web_server_takes_no_tftp_server_or_file_name() {
                 .response
                 .expect_err("the module resets the connection");
             assert_eq!(error.kind(), ErrorKind::ConnectionReset, "{page}: {error}");
-            assert_module_reset(&station, marks, posted.local, page);
+            assert_module_reset(&station, marks, posted.local, page, POSTED_FIELDS);
         } else {
             let response = posted
                 .response
