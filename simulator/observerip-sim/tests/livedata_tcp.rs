@@ -37,6 +37,9 @@ const HTTP_TIMEOUT: &str = "HTTP TIMEOUT";
 const COUNTDOWN: usize = 0x3B16;
 /// −1: the countdown stopped for good.
 const CANCELLED: u8 = 0xFF;
+/// Where the image's callback for the end of a Live Data connection reads the
+/// countdown, once the first Live Data page after the boot has armed it.
+const COUNTDOWN_CHECK: u32 = 0x00F371;
 /// When, after the first Live Data request, a countdown that was never
 /// cancelled has reached 0: it reaches 0 14 to 15 s after the page starts
 /// sending.
@@ -162,15 +165,22 @@ struct Segment {
 
 impl Segment {
     fn parse(frame: &[u8]) -> Option<Self> {
+        Self::parse_with_payload(frame).map(|(segment, _)| segment)
+    }
+
+    /// The segment in `frame` and its payload.
+    fn parse_with_payload(frame: &[u8]) -> Option<(Self, &[u8])> {
         let ethernet = EthernetFrame::new_checked(frame).ok()?;
         (ethernet.ethertype() == EthernetProtocol::Ipv4).then_some(())?;
         let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
         (ip.next_header() == IpProtocol::Tcp).then_some(())?;
-        let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
-        // smoltcp keeps sequence numbers signed, so read them from the header.
         let header = ip.payload();
+        let tcp = TcpPacket::new_checked(header).ok()?;
+        // The payload, borrowed from the frame rather than from the packet.
+        let payload = &header[header.len() - tcp.payload().len()..];
+        // smoltcp keeps sequence numbers signed, so read them from the header.
         let word = |at: usize| u32::from_be_bytes(header[at..at + 4].try_into().expect("4 bytes"));
-        Some(Self {
+        let segment = Self {
             src_port: tcp.src_port(),
             dst_port: tcp.dst_port(),
             seq: word(4),
@@ -180,8 +190,9 @@ impl Segment {
             rst: tcp.rst(),
             psh: tcp.psh(),
             has_ack: tcp.ack(),
-            len: tcp.payload().len(),
-        })
+            len: payload.len(),
+        };
+        Some((segment, payload))
     }
 
     /// The sequence number just past its payload.
@@ -220,80 +231,296 @@ fn accepted_from_router(
         .filter(move |(_, segment)| segment.src_port == port && segment.dst_port == 80)
 }
 
-/// Checks the repeat rule on the first page connection since `since`, and
-/// returns, for each segment the image sent again, the length of the first
-/// half of its flight.
+/// A data segment the module sent, with when it sent it and its payload.
+#[derive(Debug, Clone)]
+struct DataSend {
+    at: Duration,
+    segment: Segment,
+    payload: Vec<u8>,
+}
+
+/// Checks the repeat rule on `sends`, the data segments the module sent on one
+/// connection in the order it sent them, against `acknowledgments`, the
+/// acknowledgment numbers the module accepted on that connection and when.
+/// Returns, for each segment sent again, the length of its flight's first
+/// half.
 ///
-/// The image sends each flight as a first half without PSH and a second half
-/// with PSH that starts where the first ends. It sends a second half again
-/// once for each acknowledgment the module accepted that covers the first half
-/// but not the second, after that acknowledgment, and sends nothing else
-/// again. The acknowledgment may come before or after the second half first
-/// goes out. Frames the module sent and frames it received in the same poll
-/// carry the same time, and the station takes the module's frames first, so
-/// an acknowledgment counts only if it came strictly before the repeat.
-fn repeats(station: &Station, since: Duration) -> Vec<usize> {
-    let port = router_port(station, since);
-    // Each sequence number's segment, with when the image sent it.
-    let mut sends: BTreeMap<u32, (Segment, Vec<Duration>)> = BTreeMap::new();
-    for (at, segment) in station
-        .sent
-        .iter()
-        .filter(|sent| sent.at >= since)
-        .filter_map(|sent| Some((sent.at, Segment::parse(&sent.frame)?)))
-        .filter(|(_, segment)| segment.src_port == 80 && segment.dst_port == port)
-        .filter(|(_, segment)| segment.len > 0)
-    {
-        let (first, times) = sends.entry(segment.seq).or_insert((segment, Vec::new()));
-        assert!(
-            (first.len, first.psh) == (segment.len, segment.psh),
-            "sequence number {} sent as {first:?} and as {segment:?}",
-            segment.seq
-        );
-        times.push(at);
+/// The image sends each flight as a first half without PSH and then a second
+/// half with PSH that starts where the first ends. No two first halves end at
+/// the same sequence number. It sends a second half again, with the same
+/// bytes, once for each acknowledgment that covers the first half but not the
+/// second, after that acknowledgment, and sends nothing else again. The
+/// acknowledgment may come before or after the second half first goes out, but
+/// not before the first half did. Frames the module sent and frames it
+/// received in the same poll carry the same time, and the station takes the
+/// module's frames first. So an acknowledgment may carry the time of the first
+/// half, and must come strictly before the repeat.
+fn check_repeats(
+    sends: &[DataSend],
+    acknowledgments: &[(Duration, u32)],
+) -> Result<Vec<usize>, String> {
+    // Each sequence number's sends, as indexes into `sends`, in order.
+    let mut by_seq: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (index, send) in sends.iter().enumerate() {
+        let indexes = by_seq.entry(send.segment.seq).or_default();
+        if let Some(&original) = indexes.first() {
+            let original = &sends[original];
+            if (
+                original.segment.len,
+                original.segment.psh,
+                &original.payload,
+            ) != (send.segment.len, send.segment.psh, &send.payload)
+            {
+                return Err(format!("sent {original:?}, then {send:?}"));
+            }
+        }
+        indexes.push(index);
     }
-    let acknowledgments: Vec<(Duration, u32)> = accepted_from_router(station, port, since)
-        .filter(|(_, segment)| segment.has_ack)
-        .map(|(at, segment)| (at, segment.ack))
-        .collect();
-    let first_halves: BTreeMap<u32, &Segment> = sends
-        .values()
-        .filter(|(segment, _)| !segment.psh)
-        .map(|(segment, _)| (segment.end(), segment))
-        .collect();
+    // Each first half's first send, by the sequence number it ends at.
+    let mut first_halves: BTreeMap<u32, usize> = BTreeMap::new();
+    for indexes in by_seq.values() {
+        let segment = &sends[indexes[0]].segment;
+        if segment.psh {
+            continue;
+        }
+        if let Some(other) = first_halves.insert(segment.end(), indexes[0]) {
+            return Err(format!(
+                "first halves {:?} and {segment:?} both end at {}",
+                sends[other].segment,
+                segment.end()
+            ));
+        }
+    }
     let mut repeats = Vec::new();
-    for (segment, times) in sends.values() {
-        let Some(first) = first_halves.get(&segment.seq) else {
-            assert!(!segment.psh, "second half {segment:?} has no first half");
-            let second = sends.get(&segment.end());
-            assert!(
-                second.is_some_and(|(second, _)| second.psh),
-                "first half {segment:?} has no second half"
-            );
-            assert_eq!(times.len(), 1, "first half {segment:?} sent again");
+    for indexes in by_seq.values() {
+        let original = &sends[indexes[0]];
+        let segment = &original.segment;
+        let Some(&first) = first_halves.get(&segment.seq) else {
+            if segment.psh {
+                return Err(format!("second half {segment:?} has no first half"));
+            }
+            if !by_seq
+                .get(&segment.end())
+                .is_some_and(|second| sends[second[0]].segment.psh)
+            {
+                return Err(format!("first half {segment:?} has no second half"));
+            }
+            if indexes.len() > 1 {
+                return Err(format!(
+                    "first half {segment:?} sent {} times",
+                    indexes.len()
+                ));
+            }
             continue;
         };
-        assert!(segment.psh, "{segment:?} follows {first:?} without PSH");
+        let first = &sends[first];
+        if !segment.psh {
+            return Err(format!(
+                "{segment:?} follows {:?} without PSH",
+                first.segment
+            ));
+        }
+        if sends[..indexes[0]]
+            .iter()
+            .all(|send| send.segment.seq != first.segment.seq)
+        {
+            return Err(format!(
+                "second half {segment:?} sent before its first half {:?}",
+                first.segment
+            ));
+        }
         let alone: Vec<Duration> = acknowledgments
             .iter()
             .filter(|(_, ack)| *ack == segment.seq)
             .map(|(at, _)| *at)
             .collect();
-        let again = &times[1..];
-        assert_eq!(
-            alone.len(),
-            again.len(),
-            "{first:?} acknowledged alone at {alone:?}, {segment:?} sent again at {again:?}"
-        );
-        for (acknowledged, repeated) in alone.iter().zip(again) {
-            assert!(
-                acknowledged < repeated,
-                "{segment:?} sent again at {repeated:?}, before {first:?} was acknowledged alone at {acknowledged:?}"
-            );
+        let again: Vec<Duration> = indexes[1..].iter().map(|&index| sends[index].at).collect();
+        if alone.len() != again.len() {
+            return Err(format!(
+                "{:?} acknowledged alone at {alone:?}, {segment:?} sent again at {again:?}",
+                first.segment
+            ));
         }
-        repeats.extend(again.iter().map(|_| first.len));
+        for (acknowledged, repeated) in alone.iter().zip(&again) {
+            if !(first.at <= *acknowledged && acknowledged < repeated) {
+                return Err(format!(
+                    "{:?} sent at {:?} and acknowledged alone at {acknowledged:?}, {segment:?} sent again at {repeated:?}",
+                    first.segment, first.at
+                ));
+            }
+        }
+        repeats.extend(again.iter().map(|_| first.segment.len));
     }
-    repeats
+    Ok(repeats)
+}
+
+/// Checks the repeat rule on the first page connection since `since`, and
+/// returns, for each segment the image sent again, the length of the first
+/// half of its flight.
+fn repeats(station: &Station, since: Duration) -> Vec<usize> {
+    let port = router_port(station, since);
+    let sends: Vec<DataSend> = station
+        .sent
+        .iter()
+        .filter(|sent| sent.at >= since)
+        .filter_map(|sent| {
+            let (segment, payload) = Segment::parse_with_payload(&sent.frame)?;
+            (segment.src_port == 80 && segment.dst_port == port && segment.len > 0).then(|| {
+                DataSend {
+                    at: sent.at,
+                    segment,
+                    payload: payload.to_vec(),
+                }
+            })
+        })
+        .collect();
+    let acknowledgments: Vec<(Duration, u32)> = accepted_from_router(station, port, since)
+        .filter(|(_, segment)| segment.has_ack)
+        .map(|(at, segment)| (at, segment.ack))
+        .collect();
+    check_repeats(&sends, &acknowledgments).unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// A data segment from the module at `at_ms` milliseconds, for traces made up
+/// to test [`check_repeats`].
+fn data(at_ms: u64, seq: u32, payload: &[u8], psh: bool) -> DataSend {
+    DataSend {
+        at: Duration::from_millis(at_ms),
+        segment: Segment {
+            src_port: 80,
+            dst_port: 49_152,
+            seq,
+            ack: 1,
+            syn: false,
+            fin: false,
+            rst: false,
+            psh,
+            has_ack: true,
+            len: payload.len(),
+        },
+        payload: payload.to_vec(),
+    }
+}
+
+/// An acknowledgment of `ack` accepted at `at_ms` milliseconds.
+fn acked(at_ms: u64, ack: u32) -> (Duration, u32) {
+    (Duration::from_millis(at_ms), ack)
+}
+
+#[test]
+fn the_repeat_rule_takes_repeats_after_their_acknowledgment() {
+    // Two flights: the first's second half repeated after an acknowledgment of
+    // its first half that came before the second half went out, the second's
+    // after one that came after it. The first half's own time counts.
+    let sends = [
+        data(0, 100, b"aaaa", false),
+        data(2, 104, b"bb", true),
+        data(3, 104, b"bb", true),
+        data(4, 106, b"cc", false),
+        data(4, 108, b"ddd", true),
+        data(6, 108, b"ddd", true),
+    ];
+    let acknowledgments = [acked(1, 104), acked(2, 106), acked(4, 108), acked(7, 111)];
+    assert_eq!(check_repeats(&sends, &acknowledgments), Ok(vec![4, 2]));
+    // Without those acknowledgments, nothing may be sent again.
+    assert_eq!(check_repeats(&sends[..2], &[acked(3, 106)]), Ok(vec![]));
+}
+
+#[test]
+fn the_repeat_rule_rejects_what_it_does_not_explain() {
+    let flight = |second: &[u8]| {
+        vec![
+            data(0, 100, b"aaaa", false),
+            data(1, 104, b"bb", true),
+            data(3, 104, second, true),
+        ]
+    };
+    let alone = [acked(2, 104)];
+    // Each case must fail for its own reason, which `why` is part of.
+    let fails = |sends: &[DataSend], acknowledgments: &[(Duration, u32)], case: &str, why: &str| {
+        let error = check_repeats(sends, acknowledgments).expect_err(case);
+        assert!(error.contains(why), "{case}: {error}");
+    };
+    fails(
+        &flight(b"bb"),
+        &[],
+        "a repeat without an acknowledgment",
+        "acknowledged alone at []",
+    );
+    fails(
+        &flight(b"bc"),
+        &alone,
+        "a repeat with other bytes",
+        ", then ",
+    );
+    fails(
+        &flight(b"bbb"),
+        &alone,
+        "a repeat of another length",
+        ", then ",
+    );
+    fails(
+        &flight(b"bb"),
+        &[acked(3, 104)],
+        "an acknowledgment as late as the repeat",
+        "acknowledged alone at 3ms",
+    );
+    fails(
+        &flight(b"bb"),
+        &[acked(2, 104), acked(2, 104)],
+        "two acknowledgments, one repeat",
+        "acknowledged alone at [2ms, 2ms]",
+    );
+    let mut early = flight(b"bb");
+    early[0].at = Duration::from_millis(1);
+    early[1].at = Duration::from_millis(1);
+    fails(
+        &early,
+        &[acked(0, 104)],
+        "an acknowledgment before the first half",
+        "sent at 1ms and acknowledged alone at 0ns",
+    );
+    let mut reversed = flight(b"bb");
+    reversed.swap(0, 1);
+    fails(
+        &reversed,
+        &alone,
+        "a second half before its first half",
+        "sent before its first half",
+    );
+    let mut twice = flight(b"bb");
+    twice.push(data(4, 100, b"aaaa", false));
+    fails(&twice, &alone, "a first half sent again", "sent 2 times");
+    let mut shared = flight(b"bb");
+    shared.insert(1, data(0, 102, b"aa", false));
+    fails(
+        &shared,
+        &alone,
+        "two first halves ending at one second half",
+        "both end at 104",
+    );
+    fails(
+        &flight(b"bb")[1..],
+        &[],
+        "a second half without a first half",
+        "has no first half",
+    );
+    fails(
+        &flight(b"bb")[..1],
+        &[],
+        "a first half without a second half",
+        "has no second half",
+    );
+    let mut unpushed = flight(b"bb");
+    for send in &mut unpushed {
+        send.segment.psh = false;
+    }
+    fails(
+        &unpushed,
+        &alone,
+        "a second half without PSH",
+        "has no second half",
+    );
 }
 
 #[test]
@@ -429,11 +656,23 @@ fn giving_up_early_spares_the_module(after: Duration, how: GiveUp) {
     assert_eq!(countdown_after, CANCELLED, "after the client gave up");
 
     station.run_for((requested + COUNTDOWN_OVER).saturating_sub(station.now()));
+    let since = station.now();
     let mut client = Client::get(&station, address, "/livedata.htm");
     client.read_page(&mut station);
+    let port = router_port(&station, since);
     // The image learns that a connection whose page it finished has ended
     // only once the client closes its side too.
     drop(client);
+    let closed = station.now();
+    station.run_until(
+        "end callback for the later connection",
+        Duration::from_secs(2),
+        |station| station.machine.cpu().pc() == COUNTDOWN_CHECK,
+    );
+    assert!(
+        accepted_from_router(&station, port, closed).any(|(_, segment)| segment.fin),
+        "the client's close reached the module before its end callback"
+    );
     station.run_for(Duration::from_secs(2));
     assert_eq!(countdown(&station), CANCELLED);
     assert!(

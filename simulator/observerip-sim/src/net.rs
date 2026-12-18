@@ -66,11 +66,13 @@ const ACCEPT_BUDGET: usize = 8;
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// The router's delayed-acknowledgment timer for data the module sends on a
 /// forwarded connection, unless [`VirtualLan::set_router_ack_delay`] changes
-/// it: smoltcp's own default. The timer starts when data arrives that the
-/// router has not acknowledged, and the router acknowledges when it runs out,
-/// unless it sends something sooner: data or a window update of its own, or an
-/// acknowledgment at once because more than one full segment is
-/// unacknowledged. One acknowledgment covers every segment it has by then.
+/// it: smoltcp's own default. The timer starts when in-order data arrives that
+/// the router has not acknowledged, and the router acknowledges when it runs
+/// out, unless it sends something sooner: data or a window update of its own,
+/// or an acknowledgment at once, because it holds more than one maximum segment
+/// size of unacknowledged data, however many segments brought it, or because a
+/// segment arrived out of order or filled a gap. An acknowledgment covers all
+/// the contiguous data the router has by then.
 pub const DEFAULT_ROUTER_ACK_DELAY: Duration = Duration::from_millis(10);
 /// The longest delayed-acknowledgment timer the router takes, `u32::MAX`
 /// milliseconds (about 49.7 days). smoltcp converts the timer to microseconds
@@ -404,7 +406,6 @@ enum Ending {
     Reset(&'static str),
 }
 
-/// The virtual LAN: the router, its DHCP server and the forwarded ports.
 /// A router acknowledgment delay longer than [`MAX_ROUTER_ACK_DELAY`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouterAckDelayTooLong(pub Duration);
@@ -422,6 +423,7 @@ impl fmt::Display for RouterAckDelayTooLong {
 
 impl std::error::Error for RouterAckDelayTooLong {}
 
+/// The virtual LAN: the router, its DHCP server and the forwarded ports.
 pub struct VirtualLan {
     dhcp: DhcpServer,
     wire: Wire,
@@ -499,8 +501,9 @@ impl VirtualLan {
     /// Sets the router's delayed-acknowledgment timer for data the module sends
     /// on forwarded TCP connections, for connections opened from now on (see
     /// [`DEFAULT_ROUTER_ACK_DELAY`], the default). `None` turns the timer off:
-    /// the router then acknowledges whenever it next handles the wire, once for
-    /// all the segments that arrived since it last did.
+    /// the router then acknowledges in-order data whenever it next handles the
+    /// wire, once for all the contiguous data that arrived since it last did. It
+    /// still acknowledges an out-of-order or gap-filling segment as it arrives.
     ///
     /// # Errors
     ///

@@ -148,7 +148,7 @@ _Avoid_: Virtual network, bridge, tap
 
 **Virtual router**
 
-The member of the **Virtual LAN** that gives the simulated module its **Lease** and relays **Port forward** connections and **UDP forward** datagrams to it. It acknowledges the data the module sends on a **Port forward** connection after a delayed-acknowledgment timer, which a run can change or turn off.
+The member of the **Virtual LAN** that gives the simulated module its **Lease** and relays **Port forward** connections and **UDP forward** datagrams to it. It uses a configurable delayed-acknowledgment timer for the data the module sends on a **Port forward** connection.
 _Avoid_: Gateway, host stack
 
 **Lease**

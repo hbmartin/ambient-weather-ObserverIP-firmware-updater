@@ -31,7 +31,7 @@ The retest establishes that the upgraded receiver served Live Data normally duri
 
 **Simulator study · 18 December 2026 · Firmware 4.6.2 only**
 
-I ran the supplied 4.6.2 image in `observerip-sim` at 100 MHz, in the same process as a client that fetched `/livedata.htm` through a port forward. A tap between the virtual router and the module could delay or drop frames, and recorded each frame when the module's MAC received or sent it. The harness also sampled the program counter every 10 µs. No real receiver was contacted. The simulated module has no sensors, so its readings are placeholders such as `--`, and it has no route to the internet. Its TCP peer is the virtual router, which acknowledges data after 10 ms, not a Mac.
+I ran the supplied 4.6.2 image in `observerip-sim` at 100 MHz, in the same process as a client that fetched `/livedata.htm` through a port forward. A tap between the virtual router and the module could delay or drop frames, and recorded each frame when the module's MAC received or sent it. The harness also sampled the program counter every 10 µs. No real receiver was contacted. The simulated module has no sensors, so its readings are placeholders such as `--`, and it has no route to the internet. Its TCP peer is the virtual router, with its delayed-acknowledgment timer set to 10 ms, not a Mac.
 
 ### How the image sends the page
 
@@ -101,7 +101,7 @@ Both end in a software reboot, through the CSREPR.SW_RBT helper at `0x00606f`. T
 
 In the simulator, a connection whose page the module had finished sending ended, for this check, only once the client closed its side too. A client that kept its side open after the page brought no event 0 for at least 20 s, so it neither stopped the countdown nor triggered the reboot. Closing it brought event 0 about 1 ms later.
 
-So the module reboots when its first Live Data response after a boot is still unfinished 15 s after it started sending, no other Live Data connection has ended in that time, and then a Live Data connection ends. The connection that triggers it is served whole. In the simulator, a client that disappeared 0.2 s into the first Live Data page left the countdown at 0 from 27.3 s. A later Live Data read at 32.5 s got the whole page in 518 ms, and the module rebooted at 33.5 s.
+So the first Live Data response after a boot arms the countdown, and the module reboots when no Live Data connection ends before the countdown reaches 0 and a Live Data connection ends after that. What counts is each connection's end, not whether its page is finished. A finished page whose client keeps its side open leaves the countdown running. The connection that triggers the reboot can be the stalled first one or a later one served whole. In the simulator, a client that disappeared 0.2 s into the first Live Data page left the countdown at 0 from 27.3 s. A later Live Data read at 32.5 s got the whole page in 518 ms, and the module rebooted at 33.5 s.
 
 A client that gives up also ends its connection, whether it closes it or resets it, even with the page unfinished. In the simulator, the module's segments on the first Live Data connection after boot were dropped from 0.2 s, so the page stalled. The client then gave up 3, 14 or 20 s after its request, once by closing and once by resetting:
 
@@ -144,7 +144,7 @@ The Mac's AWDL interface, which AirDrop and Continuity features use, was active.
 
 ### The receiver's own time
 
-The Mac acknowledged each segment within 0.1 ms at the median, sooner than the simulator's router, which waits 10 ms. The receiver sent a full-size segment 24–30 ms after the Mac acknowledged the one before, a round trip included, against 23 ms in the simulator, so it copies at about the same speed. Its first byte came a median 37 ms after the Mac's connection request, against 13–19 ms in the simulator. That difference is not explained.
+The Mac acknowledged each segment within 0.1 ms at the median, sooner than the simulator's router, whose delayed-acknowledgment timer is set to 10 ms. The receiver sent a full-size segment 24–30 ms after the Mac acknowledged the one before, a round trip included, against 23 ms in the simulator, so it copies at about the same speed. Its first byte came a median 37 ms after the Mac's connection request, against 13–19 ms in the simulator. That difference is not explained.
 
 The [repeat rule](#how-the-image-sends-the-page) holds on the real receiver too. All 459 second halves whose first half got an acknowledgment of its own were sent again, and none of the other 2,805 were. The Mac sent such an acknowledgment in 14% of flights, so each page had a median of 7 repeats, between 4 and 12. They were mostly short: a median of 1,693 repeated bytes per page, against 3,978 in the simulator. So repeats do not explain why the real receiver is slower.
 
