@@ -117,6 +117,11 @@ A reset requested by the **Firmware image** that restarts the **CPU core**, rese
 
 How the **Firmware image** responds to a **Watchdog reset**: it sees that the watchdog caused the reset and requests a **Software reboot**. Internal RAM, xDATA and flash keep their contents through both resets.
 
+**Automatic Restart**
+
+The **Software reboot** the **Firmware image** requests when its upload server has not responded for 20 minutes. The **Virtual LAN** reaches no upload server, so a **Simulator** run gets one 20 minutes after power-on.
+_Avoid_: Auto reboot, server watchdog
+
 **TCP/IP offload engine**
 
 The AX11015 block between the Ethernet MAC and the **CPU core** that moves network packets through memory and checks and fills in their checksums.

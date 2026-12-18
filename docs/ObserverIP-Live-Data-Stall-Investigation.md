@@ -1,10 +1,14 @@
 # ObserverIP Live Data stalls at 192.168.0.226
 
-**Incident investigation · 12 December 2026 · Firmware 4.5.8 baseline and 4.6.2 retest**
+**Incident investigation · 12 December 2026 · Firmware 4.5.8 baseline and 4.6.2 retest · 4.6.2 simulator study and packet capture, 18 December 2026**
 
 Before the upgrade, one ordinary request to `/livedata.htm` established TCP in **8 ms**, then received **zero HTTP bytes in 12 seconds**. The receiver subsequently served its stylesheet and Local Network page in under **0.22 seconds** each. A later Live Data request returned the complete page and closed the connection in **0.88 seconds**. The stall occurred before any response reached the client. It remains unknown whether the request reached the HTTP receive callback, whether the header was queued, and why progress stopped.
 
 The strongest general explanation is **contention or delayed progress in the receiver's limited HTTP/TCP service**. Ambient Weather documents the same class of slow or unresponsive web requests when requests overlap. The firmware and healthy response also show why Live Data is especially exposed. It holds a connection longer than the two controls and streams many more pieces of generated content. Each of those findings supports a mechanism. The actual trigger for the observed failed request remains unconfirmed. [Ambient Weather release history, version 4.3.8](https://ambientweather.com/faqs/question/view/id/1718/)
+
+A later simulator study of the 4.6.2 image explains why every Live Data load is slow, and measures what makes some loads much slower. The image sends the page as about 34 consecutive round trips, each one waiting for the client's acknowledgment, and copies every byte out of flash at a fixed speed. A slow client acknowledgment is therefore paid about 34 times, and each lost packet costs about a second. The study also found two ways the image reboots itself. See [Why 4.6.2 serves Live Data slowly](#why-462-serves-live-data-slowly).
+
+A packet capture of 68 Live Data loads from a Mac the same day found no stall. The Mac's Wi-Fi added about 0.4 s to each load, and overlapping requests added more. See [Live Data loads captured on 18 December](#live-data-loads-captured-on-18-december).
 
 ## Post-upgrade retest on 4.6.2
 
@@ -22,6 +26,114 @@ I repeated the original four GETs from the same Mac and LAN interface, in the sa
 On 4.5.8, one of two Live Data reads timed out before receiving an HTTP byte and the other finished in 883 ms. On 4.6.2, both reads completed, in 874 ms and 859 ms. Successful Live Data transfer times were similar across the two runs. The upgraded receiver still advertises `Connection: Keep-Alive` on these responses and still closes them from its side. The stylesheet body matched the bytes in the supplied firmware image and the pre-upgrade response.
 
 The retest establishes that the upgraded receiver served Live Data normally during this short window. With two page reads per version, the longer-term recurrence rate remains unknown. The effect of the firmware change cannot be isolated from the restart associated with the upgrade or changes in other LAN traffic.
+
+## Why 4.6.2 serves Live Data slowly
+
+**Simulator study · 18 December 2026 · Firmware 4.6.2 only**
+
+I ran the supplied 4.6.2 image in `observerip-sim` at 100 MHz, in the same process as a client that fetched `/livedata.htm` through a port forward. A tap between the virtual router and the module could delay or drop frames, and recorded each frame when the module's MAC received or sent it. The harness also sampled the program counter every 10 µs. No real receiver was contacted. The simulated module has no sensors, so its readings are placeholders such as `--`, and it has no route to the internet. Its TCP peer is the virtual router, which acknowledges data after 10 ms, not a Mac.
+
+### How the image sends the page
+
+The image keeps one flight of data unacknowledged at a time. It sends each stored chunk of the template and each substituted value as a separate flight, split into two segments: the first without PSH, the second with it. A chunk longer than one segment goes out as 1,456 bytes without PSH, then the remainder once that is acknowledged. After the remainder is acknowledged, the image sends it again. One page from the simulator began like this, with sizes in bytes:
+
+```text
+  46 A    HTTP/1.0 200 OK …           the header, in two halves
+  47 PA   … text/html
+1456 A    <!DOCTYPE html …            a template chunk longer than one segment
+1392 PA   … value="                   its remainder
+1392 PA   (the same bytes again)      sent again after its acknowledgment
+   6 A    01:01                       a substituted value, in two halves
+   6 PA   0/0/0"
+1456 A    maxlength="16"/> …          the next template chunk
+…
+   2 A    --                          one reading
+   3 PA   --"
+ 454 A    maxlength="6" /> …          the template between two readings
+ 455 PA   … value="
+```
+
+Each page took 59 data segments and 17,657 bytes to deliver a 13,679-byte response, and waited for 34 acknowledgments. Three of the segments, 3,978 bytes, were repeats. The image sends the second half of a flight again whenever the client has acknowledged the first half on its own before the second half goes out. With the router's acknowledgment delays of 10, 40 and 100 ms, only the three 1,456-byte segments were acknowledged on their own, so each page had three repeats. A client that acknowledges at once gets more (see [The receiver's own time](#the-receivers-own-time)). On the real receiver, the 4.5.8 response arrived in 85 socket reads, 35 of them smaller than 32 bytes, which separate flights for short values would produce. The 4.5.8 image was not simulated.
+
+### Where the time goes
+
+A page took 0.51–0.52 s in the simulator. About 310 ms of that was waiting for the router's 34 acknowledgments, and about 205 ms was the module's own work, mostly one copy. For each segment, the routine at `CODE 0x03ab21` (called from `0x02b539`) copies the bytes out of code flash one at a time through the Keil generic-pointer helpers at `0x00675d` and `0x006878`, at 87 instructions per byte. A 1,456-byte segment took 127,019 instructions and 1,788,212 clocks: 17.9 ms at 100 MHz.
+
+The flash sets that speed, not the clock. With its program in flash (CSREPR.4 clear), the image sets WTST to 7, 3 or 1 at 100, 50 or 25 MHz (`0x03ff57`, `0x03ff66`, `0x03ff75`, through the table at `0x03ff4a`), so a program byte takes 80 ns at every clock. The wait before a 1,456-byte segment was 23 ms at 100 MHz and 25 ms at 25 MHz.
+
+The real receiver took 0.86–0.88 s from a Mac, and 31–37 ms to its first byte, against 0.51–0.52 s and 13–19 ms in the simulator. Those measurements did not record which of the Mac's interfaces they used. A later capture over the Mac's Wi-Fi accounted for most of a similar difference: gaps in the Mac's Wi-Fi, and more repeated segments (see [Live Data loads captured on 18 December](#live-data-loads-captured-on-18-december)).
+
+### What makes a load much slower
+
+| Condition in the simulator | Live Data time |
+| --- | ---: |
+| Baseline: the router acknowledges each segment after 10 ms | 0.51–0.52 s |
+| Every acknowledgment takes 40 ms | 1.37–1.38 s |
+| Every acknowledgment takes 100 ms | 3.11–3.12 s |
+| Acknowledgments of segments without PSH take 100 ms | 0.77 s |
+| Acknowledgments of segments without PSH take 200 ms | 1.06–1.08 s |
+| One data segment lost | 1.35 s |
+| One acknowledgment lost | 1.42 s |
+| Both segments of one flight lost | 1.36 s |
+| Requested together with the stylesheet, script and logo | 0.72–0.74 s |
+| Two Live Data requests at once | 0.68–0.71 s each |
+| Four Live Data requests at once | 1.17–1.23 s each |
+| Five Live Data requests at once | The fifth is reset after 61–67 ms |
+
+The image can't send the next flight until the last one is acknowledged, so a delay added to every acknowledgment came back about 29 times in the page time. Delaying only the acknowledgments of segments sent without PSH, as a client that delays acknowledgments might, slows the three lone 1,456-byte segments. A lost segment or acknowledgment cost 0.83–0.91 s. With one flight outstanding, no later segments can prompt a fast retransmission, so only the image's retransmission timer recovers a loss. Its retransmissions came about 1, 2, 3.8, 7, 13.3 and 25.5 s after the connection started. Overlapping requests share the module's copying time.
+
+A client that disappeared in the middle of a page held one of the four connections while the image retransmitted to it. Other clients were served in 0.51–0.52 s meanwhile, unless that page was the first Live Data response since a boot (see below).
+
+### Two ways the image reboots itself
+
+Both end in a software reboot, through the CSREPR.SW_RBT helper at `0x00606f`. The web server was back about 12.4 s after the reboot, as after power-on. A connection open at the reboot gets no more bytes and stays open on the client until the client gives up. In the simulator, a connection that reaches the rebooted image before it has its address again stops the run, so what a real receiver does with one is not known (see the simulator's [open questions](ObserverIP-Simulator.md#open-questions), "Transmit records of length 0").
+
+**Automatic Restart.** Once a second, the routine at `0x049347` checks how long the upload server has been silent. After 20 minutes without a response, or none in the 20 minutes since power-on, it prints `Info:<The server did not respond for more than 20 minute>` or `Info:<No server overresponse was received 20 minutes after power-on>` and reboots, at `0x0493a9` or `0x0493d4`. This is the policy the Station Settings page describes. The simulator has no upload server, so it rebooted at 1,212.8 s. A Live Data read in progress then stopped after 7,651 bytes.
+
+**HTTP TIMEOUT.** The countdown described in [Timeout and reset paths](#timeout-and-reset-paths) guards only the first Live Data response after each boot:
+
+- Of the five resources tested, only Live Data puts its connection in HTTP state 6. The stylesheet used state 1, Local Network 3, the script 2 and the logo 0.
+- When a connection in state 6 starts sending (callback event 3) and the flag at xDATA `0x299b` is clear, `0x00f42b` sets the flag and `0x00f432` sets the countdown at xDATA `0x3b16` to 15. Nothing clears the flag again: the image's only references to it are two reads and that write.
+- The countdown drops by one each second at `0x0402ad` until it reaches 0.
+- When any connection in state 6 ends (callback event 0), a countdown that is not 0 is set to −1, which stops it for good. A countdown of 0 instead prints `Info:<HTTP TIMEOUT> AX11000_SoftReset ... ...` at `0x00f37a` and reboots 0.5 s later, at `0x00f38c`. Despite its name, this is a software reboot.
+
+So the module reboots when its first Live Data response after a boot is still unfinished 15 s after it started sending, no other Live Data connection has ended in that time, and then a Live Data connection ends. The connection that triggers it is served whole. In the simulator, a client that disappeared 0.2 s into the first Live Data page left the countdown at 0 from 27.3 s. A later Live Data read at 32.5 s got the whole page in 518 ms, and the module rebooted at 33.5 s.
+
+### What this means for the 12 December stall
+
+Acknowledgment delay makes a load slower in proportion, and each loss adds about a second. Neither produces a 12-second wait with no bytes, unless the first flight and its first four retransmissions were all lost. A reboot leaves a connection open with nothing more to come, which matches the stall's shape. But in the simulator, the image acknowledges a request only with the first bytes of its response. A reboot before the response would have left the request unacknowledged, and the client would have retransmitted it, while the 12 December notes record no retransmissions. Since the 4.5.8 image was not simulated either, the stall remains unexplained.
+
+## Live Data loads captured on 18 December
+
+**Packet capture · 18 December 2026 · Firmware 4.6.2 · one Mac on Wi-Fi**
+
+A packet capture on the Mac's Wi-Fi interface recorded 68 Live Data loads from the receiver at `192.168.0.226` between 09:07 and 09:44. Thirty were read-only `curl` requests, one every 30 s. The other 38 came from a logging integration on the same Mac that fetches the page once a minute. The capture saw only the Mac's own exchanges with the receiver and the receiver's broadcasts.
+
+Every load returned the whole page and ended with the receiver's FIN. No segment was lost or retransmitted, and the receiver sent no DHCP request, so it did not reboot during the capture. Nothing resembled the 12 December stall.
+
+| Loads | Count | Median | Range |
+| --- | ---: | ---: | ---: |
+| Alone | 44 | 0.95 s | 0.77–1.29 s |
+| Overlapping another load | 24 | 1.27 s | 1.10–1.73 s |
+| Alone, without the Wi-Fi gaps described below | 44 | 0.69 s | 0.63–0.81 s |
+
+The overlaps happened because the 30-second schedule kept landing on the integration's once-a-minute fetch. Without the Wi-Fi gaps, an overlapping load still took about 0.1 s longer than one alone.
+
+### The Mac's Wi-Fi adds about 0.4 s
+
+In 65 of the 68 loads, traffic stopped for about 100 ms two to six times, a median of 0.38 s per load. Three findings place these gaps in the Mac's Wi-Fi, not in the receiver:
+
+- They recur every 190 or 330 ms wherever the page happens to be, so they follow the clock, not the page's content.
+- Some fall where the receiver has no reason to wait: between two segments it sends back to back, or before its reply to the connection request.
+- A ping from the Mac to the router, 300 probes 0.1 s apart, took about 5 ms at the median. But 37% took 10–100 ms, and the slow ones came on the same alternating 200 and 300 ms spacing.
+
+The Mac's AWDL interface, which AirDrop and Continuity features use, was active. AWDL takes the Wi-Fi radio off the network's channel at intervals, which would produce this pattern. Turning AWDL off, or capturing from a wired client, would confirm it. Neither was tried.
+
+### The receiver's own time
+
+The Mac acknowledged each segment within 0.1 ms at the median, sooner than the simulator's router, which waits 10 ms. The receiver sent a full-size segment 24–30 ms after the acknowledgment of the one before, against 23 ms in the simulator, so it copies at the same speed. Its first byte came a median 37 ms after the Mac's connection request, against 13–19 ms in the simulator. That difference is not explained.
+
+Most of the rest of the gap to the simulator's 0.52 s is repeated segments. The receiver sends the second half of a flight again whenever the client has acknowledged the first half on its own before the second half goes out. In the capture, that happened in all 458 flights whose first half was acknowledged alone, and in one of the other 2,806. The Mac acknowledges at once, so it acknowledges a first half alone whenever copying the second half takes longer than the round trip. Each page had a median of 7 repeats, between 4 and 12, against 3 in the simulator. Each repeat costs another copy, 24 ms for a full-size remainder. The capture shows only a correlation: the simulator has not yet been run with a router that acknowledges at once.
 
 ## What happened before the upgrade
 
@@ -66,9 +178,9 @@ The error analysis below leads with the 4.5.8 code. Addresses for 4.6.2 are incl
 | --- | --- | --- | --- |
 | 1 | **HTTP connection pressure or delayed connection cleanup** | Ambient Weather documents degraded service with overlapping reads. 4.5.8 has a fixed HTTP context pool. A successful Live Data read occupied its connection roughly four times as long as the Local Network control. Other clients could contribute even while this Mac makes only one request. | A device-port mirror shows other HTTP connections active during the stall, reconnections while requests are pending, or connections remaining open anomalously long. A future natural stall with no other HTTP sessions would lower confidence in overlap as the immediate trigger. |
 | 2 | **Request dispatch or header-send progress stops before the first byte** | The failed probe completed the TCP handshake and delivered no HTTP bytes to the client. The 4.5.8 path must accept the application record, receive the request, prepare HTML values, and queue a header before a byte becomes visible. The two control pages and later Live Data prove the service could progress at those later times. | A capture shows whether the receiver ACKed the GET and whether any payload left it. An ACK with no response points toward receiver-side dispatch, formatting, or transmission scheduling. Repetition confined to Live Data during quiet periods would raise the priority of page-specific state. |
-| 3 | **Live Data body work increases latency and exposure to overlap** | The renderer splices many replacements into its template. The healthy response spent approximately 0.84 seconds between the first byte and EOF, compared with 0.18 seconds for Local Network. This explains relative slowness and increases how long a connection holds state. | Future failures with a header and a truncated body, especially at the same page position, would implicate a body-stage failure. The observed zero-byte failure started earlier from the client's perspective. |
+| 3 | **Live Data body work increases latency and exposure to overlap** | The renderer splices many replacements into its template. The healthy response spent approximately 0.84 seconds between the first byte and EOF, compared with 0.18 seconds for Local Network. This explains relative slowness and increases how long a connection holds state. The 4.6.2 simulator study measures the mechanism: about 34 acknowledgment waits per page, and a fixed per-byte copy cost. | Future failures with a header and a truncated body, especially at the same page position, would implicate a body-stage failure. The observed zero-byte failure started earlier from the client's perspective. |
 | 4 | **Delayed FIN can look like a hung download after the body arrives** | All successful responses advertised Keep-Alive and omitted both `Content-Length` and `Transfer-Encoding`. Clients rely on closure to finish reading them. The three healthy requests closed normally. | A complete-looking body followed by a prolonged wait for EOF identifies a different failure signature. This mechanism requires an HTTP response to have started. [HTTP response body delimiting](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3) |
-| 5 | **Link, address, or receiver-wide interruptions** | Intermittent Ethernet/Wi-Fi bridging, IP-address conflicts, power, and resets can produce similar symptoms. The quick failed-request handshake and nearby successful requests weigh against a continuous network outage. | Look for loss across all normal services, different MACs claiming the address, link-state changes, or boot traffic. The successful post-stall reads alone cannot distinguish recovery from a restart. |
+| 5 | **Link, address, or receiver-wide interruptions** | Intermittent Ethernet/Wi-Fi bridging, IP-address conflicts, power, and resets can produce similar symptoms. The quick failed-request handshake and nearby successful requests weigh against a continuous network outage. The 4.6.2 image also reboots itself in two cases, described in [Two ways the image reboots itself](#two-ways-the-image-reboots-itself). | Look for loss across all normal services, different MACs claiming the address, link-state changes, or boot traffic. The successful post-stall reads alone cannot distinguish recovery from a restart. |
 
 The first two entries can coexist. Pressure on a small pool can leave a working TCP endpoint with an HTTP request waiting for progress. The failed sample establishes the symptom, while the pool and callback evidence explain how such a symptom can arise. It does not identify which resource was unavailable or establish that a leak has occurred.
 
@@ -90,13 +202,15 @@ The HTML preparation call is shared with Local Network. Its successful read show
 
 After header progress, the HTTP event callback at `CODE 0x00f2d2` invokes the substitution planner at `0x01f765`. That planner selects field records for the page. The event callback feeds ranges of stored HTML and generated field text to the TCP sender as it advances through the body. The 4.5.8 template occupies 13,592 bytes. The successful 13,590-byte response changed **24 of 27 named text input values** relative to the stored template. The Live Data response arrived in **85 nonempty socket reads**, including 35 reads smaller than 32 bytes. The Local Network response used 11 nonempty reads, and the stylesheet used two. Socket reads can combine or split transport deliveries, so these counts cannot be converted directly to TCP segment counts.
 
-The complete Live Data response was about 1.7 times the size of the Local Network response and took about 4.2 times as long to finish. First-byte times on the healthy HTML requests were similar. Most of the observed difference therefore came after the server started returning bytes. That is consistent with the two pages' different substitution and send workloads. A single healthy sample per resource is a baseline for interpreting this incident, with throughput and latency distributions still unknown.
+The complete Live Data response was about 1.7 times the size of the Local Network response and took about 4.2 times as long to finish. First-byte times on the healthy HTML requests were similar. Most of the observed difference therefore came after the server started returning bytes. That is consistent with the two pages' different substitution and send workloads. A single healthy sample per resource is a baseline for interpreting this incident, with throughput and latency distributions still unknown. For 4.6.2, [Why 4.6.2 serves Live Data slowly](#why-462-serves-live-data-slowly) traces that send workload segment by segment in the simulator.
 
 ### Timeout and reset paths
 
 The published 4.5.8 image contains `HTTP TIMEOUT` and `AX11000_SoftReset` in the diagnostic at file `0x3467`. Its Live Data event path sets a shared countdown from the send-progress stage. The periodic maintenance routine decrements the countdown. A later connection event can log the timeout and invoke the controller's reset routine. The same pattern is visible in 4.6.2. The reset requires the relevant connection event to run. A request that stalls before reaching send progress never reaches the point where it could arm the countdown.
 
 The 4.5.8 callback sets the countdown to 15 service ticks and disarms the counter on its terminal branch. Its arm guard and counter are shared state. The traced callback does not implement a fresh independent deadline for every HTTP request. The precise on-device interval and whether a reset occurred during this investigation were unverified. The client's 12-second deadline is only a measurement cutoff. The Station Settings page's separate auto-reboot text refers to loss of communication with an upstream server for 20 minutes, so it describes a different policy.
+
+In 4.6.2, the simulator shows the countdown's interval and what it restarts. It ticks once a second, and it ends in a software reboot, although its text says `AX11000_SoftReset`. Its arm flag is never cleared, so it guards only the first Live Data response after each boot. The 20-minute policy is the image's Automatic Restart, which also ends in a software reboot. Both are described in [Two ways the image reboots itself](#two-ways-the-image-reboots-itself).
 
 | Evidence | 4.5.8 CODE | 4.6.2 CODE |
 | --- | ---: | ---: |
@@ -106,7 +220,7 @@ The 4.5.8 callback sets the countdown to 15 service ticks and disarms the counte
 | Shared HTML preparation | `0x01addf` | `0x01ad97` |
 | HTTP progress callback | `0x00f2d2` | `0x00f307` |
 | Per-page substitution planner | `0x01f765` | `0x025564` |
-| Countdown arm, decrement, reset call | `0x00f3fd`, `0x03de0f`, `0x00f357` | `0x00f432`, `0x0402ad`, `0x00f38c` |
+| Countdown arm, decrement, restart call | `0x00f3fd`, `0x03de0f`, `0x00f357` | `0x00f432`, `0x0402ad`, `0x00f38c` (software reboot) |
 
 The workspace README describes a memory leak and a once-per-minute scraping rule. The current evidence supports a finite connection pool, variable per-page cost, and a recovery routine. A progressive loss of free records, buffer allocation failure, and a fixed one-minute boundary are each unmeasured. Ambient Weather's original stability note emphasizes avoiding overlapped requests and limiting secondary pollers. The 16-second interval in both images describes the built-in browser timer. Sustainable polling capacity under other traffic remains unmeasured. [ObserverIP firmware release history, version 4.3.8](https://ambientweather.com/faqs/question/view/id/1718/)
 
@@ -122,6 +236,11 @@ The most informative evidence is a short capture that includes the first stalled
 | HTTP header arrives, then the body stops | Record the last data position and check whether it recurs at the same place in Live Data. |
 | Complete-looking body arrives, but the request stays pending | Check for a peer FIN or RST to distinguish an unfinished close from slow body production. |
 | Link goes down or multiple services disappear together | Look for a link or power interruption, address changes, or boot traffic. |
+| The page arrives whole, but every flight waits longer for the client's acknowledgment | Measure the client's acknowledgment delay. In the simulator the page time grows by about 29 times that delay. |
+| The page pauses for about a second, or for longer pauses that roughly double, before data resumes | Look for a lost segment or acknowledgment just before the pause, and the image's retransmission after it. |
+| Traffic stops for about 100 ms several times per load, a few tenths of a second apart, on a client using Wi-Fi | Ping the router from the same client. If its replies show the same periodic delays, the client's Wi-Fi is the cause. On 18 December a Mac's Wi-Fi added about 0.4 s to each load this way. |
+| Live Data is slow only while other pages or clients are loading | Count the receiver's open connections. Four share its time, and a fifth is reset. |
+| A page stops, the receiver sends a DHCP request, and its web server stays silent for about 12 s | A self-reboot. Check whether the receiver had reached its upload server in the previous 20 minutes, and whether the first Live Data load after the previous boot was left unfinished. |
 | Normal HTML arrives and the displayed readings stay unchanged | Compare the receiver-time field and a few sensor values. A stale sensor value and a failed HTTP transfer have different signatures. |
 
 Ambient Weather specifically requires 4.5.8 for WS-0900-IP. For compatible receivers, its notes for 4.6.1 and 4.6.2 describe PM2.5 changes. That release history identifies request overlap as a stability issue in its 4.3.8 notes. Both sets of live measurements used read-only requests. [Ambient Weather firmware compatibility and changes](https://ambientweather.com/faqs/question/view/id/1718/)
@@ -129,5 +248,9 @@ Ambient Weather specifically requires 4.5.8 for WS-0900-IP. For compatible recei
 ## How the static evidence was checked
 
 I used **Rizin 0.9.1** to cross-check the raw initializer, new-connection scan, and timeout-counter bytes. **radare2 6.2.6** located HTTP literals, firmware assets, and instruction anchors in both versions. **Ghidra 12.2**, using the `80390:BE:24:default` language, traced the 4.5.8 request, callback, send, and maintenance paths. For both raw images, `CODE = file offset + 0x6000`. The 4.5.8 reset instruction at file `0x1f` jumps to `CODE 0x009a0e`, where the mapped file offset `0x3a0e` contains the startup sequence. The [4.6.2 HTTP implementation report](ObserverIP-HTTP-Server-v4.6.2.md) contains the resource inventory and the corresponding architecture.
+
+The 18 December study ran the 4.6.2 image in `observerip-sim` through its library, from a scratch harness that is not in this repository. The harness polled the virtual LAN once per millisecond of simulated time and kept to real time once the module had its lease, as `observerip-sim run --forward` does. It ran the 20-minute case without pacing until shortly before the reboot. The baseline, the acknowledgment delays and the concurrent requests ran at least three times each, and repeats differed by at most 60 ms. Each loss case and the `HTTP TIMEOUT` reboot ran once. The Automatic Restart came at 1,212.8 s in both of its runs. The [simulator report](ObserverIP-Simulator.md) describes the hardware model and what it leaves out.
+
+The 18 December packet capture used tcpdump 4.99.7 on the Mac's Wi-Fi interface, filtered to the receiver's IP and MAC addresses, so it also recorded the receiver's ARP and DHCP broadcasts. The read-only requests were `curl` GETs of `/livedata.htm` with no query and a 60 s timeout. A script that is not in this repository split the capture into connections. It measured each one's timing, repeated segments and gaps, and it counted the Wi-Fi gaps as waits of more than 80 ms.
 
 The incident measurement was on the live receiver. The attribution is static and comparative. The most useful missing evidence is an incident-time view of request ACKs, concurrent sessions, and whether response data left the receiver before the client timed out.
