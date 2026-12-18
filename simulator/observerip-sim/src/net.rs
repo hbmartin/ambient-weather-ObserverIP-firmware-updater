@@ -66,13 +66,14 @@ const ACCEPT_BUDGET: usize = 8;
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// The router's delayed-acknowledgment timer for data the module sends on a
 /// forwarded connection, unless [`VirtualLan::set_router_ack_delay`] changes
-/// it: smoltcp's own default. The timer starts when in-order data arrives that
-/// the router has not acknowledged, and the router acknowledges when it runs
-/// out, unless it sends something sooner: data or a window update of its own,
-/// or an acknowledgment at once, because it holds more than one maximum segment
-/// size of unacknowledged data, however many segments brought it, or because a
-/// segment arrived out of order or filled a gap. An acknowledgment covers all
-/// the contiguous data the router has by then.
+/// it: smoltcp's own default. In-order data that arrives while nothing is
+/// waiting to be acknowledged starts the timer, however much there is, and the
+/// router acknowledges when the timer runs out. It acknowledges sooner if it
+/// sends data or a window update of its own, if more in-order data arrives
+/// while the timer runs and the unacknowledged data then exceeds the module's
+/// maximum segment size (from the module's SYN), or if a segment arrives out of
+/// order or fills a gap. An acknowledgment covers all the contiguous data the
+/// router has by then.
 pub const DEFAULT_ROUTER_ACK_DELAY: Duration = Duration::from_millis(10);
 /// The longest delayed-acknowledgment timer the router takes, `u32::MAX`
 /// milliseconds (about 49.7 days). smoltcp converts the timer to microseconds

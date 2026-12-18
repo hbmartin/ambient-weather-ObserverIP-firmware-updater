@@ -80,11 +80,13 @@ matches a real module), stop the run (fault), drop the packet (drop), or stop
 receiving (halt).
 --router-ack-delay sets the router's delayed-acknowledgment timer for data the
 module sends on forwarded TCP connections, in milliseconds of simulated time
-(default 10, smoltcp's own; at most 4294967295). The router can still
-acknowledge sooner: with data or a window update of its own, at once when it
-holds more than one maximum segment size of unacknowledged data, however many
-segments brought it, and at once for a segment that arrives out of order or
-fills a gap. 0 turns the timer off, so the router acknowledges in-order data
+(default 10, smoltcp's own; at most 4294967295). In-order data that arrives
+while nothing is waiting to be acknowledged starts the timer, however much
+there is. The router acknowledges sooner with data or a window update of its
+own, at once when more in-order data arrives while the timer runs and the
+unacknowledged data then exceeds the module's maximum segment size (from its
+SYN), and at once for a segment that arrives out of order or fills a gap. 0
+turns the timer off, so the router acknowledges in-order data
 whenever it next handles the wire, once for all the contiguous data that
 arrived since it last did. It needs --forward.
 
