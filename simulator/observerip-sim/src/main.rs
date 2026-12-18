@@ -22,7 +22,7 @@ use observerip_sim::disasm;
 use observerip_sim::image::{ENTRY_ADDRESS, ERASED, FLASH_SIZE, FirmwareImage};
 use observerip_sim::machine::{Machine, StepError};
 use observerip_sim::net::dhcp::Lease;
-use observerip_sim::net::{DEFAULT_LEASE, UdpDestination, VirtualLan};
+use observerip_sim::net::{DEFAULT_LEASE, MAX_ROUTER_ACK_DELAY, UdpDestination, VirtualLan};
 use observerip_sim::periph::toe::RingEnd;
 
 const USAGE: &str = "\
@@ -78,10 +78,13 @@ not fit before the end of its ring while TL4CR.ERCB is clear, which the
 datasheet leaves open: write a skip record and wrap (skip, the default, which
 matches a real module), stop the run (fault), drop the packet (drop), or stop
 receiving (halt).
---router-ack-delay sets how many milliseconds of simulated time the router
-waits before acknowledging data the module sends on forwarded TCP connections
-(default 10, smoltcp's own). 0 acknowledges each segment at once. It needs
---forward.
+--router-ack-delay sets the router's delayed-acknowledgment timer for data the
+module sends on forwarded TCP connections, in milliseconds of simulated time
+(default 10, smoltcp's own; at most 4294967295). The router can still
+acknowledge sooner: with data or a window update of its own, or at once when
+more than one full segment is unacknowledged. 0 turns the timer off, so the
+router acknowledges whenever it next handles the wire, once for all the
+segments that arrived since it last did. It needs --forward.
 
 `upgrade-shim` writes a new flash state with the current built-in shim, for a state
 saved with an earlier one (before the FARM reset fix or the watchdog reset handling).";
@@ -376,9 +379,15 @@ impl RunOptions {
                 Some("--mac") => options.mac_address = parse_mac_address(value()?)?,
                 Some("--receive-ring-end") => options.ring_end = parse_ring_end(value()?)?,
                 Some("--router-ack-delay") => {
-                    let millis = parse_number(value()?)?;
-                    options.router_ack_delay =
-                        Some((millis > 0).then(|| Duration::from_millis(millis)));
+                    let delay = Duration::from_millis(parse_number(value()?)?);
+                    if delay > MAX_ROUTER_ACK_DELAY {
+                        return Err(format!(
+                            "--router-ack-delay is at most {} ms",
+                            MAX_ROUTER_ACK_DELAY.as_millis()
+                        )
+                        .into());
+                    }
+                    options.router_ack_delay = Some((!delay.is_zero()).then_some(delay));
                 }
                 Some("--break") => options
                     .breakpoints
@@ -715,7 +724,7 @@ impl Network {
         }
         let mut lan = VirtualLan::new(options.lease);
         if let Some(delay) = options.router_ack_delay {
-            lan.set_router_ack_delay(delay);
+            lan.set_router_ack_delay(delay)?;
         }
         // Every forward is bound before the capture is created, so that a run
         // that cannot start leaves no capture behind.
@@ -1083,6 +1092,15 @@ mod tests {
             parse(&[&["--router-ack-delay", "40"][..], &forward].concat()),
             Ok(Some(Some(Duration::from_millis(40))))
         );
+        assert_eq!(
+            parse(&[&["--router-ack-delay", "4294967295"][..], &forward].concat()),
+            Ok(Some(Some(MAX_ROUTER_ACK_DELAY)))
+        );
+        for longer in ["4294967296", "18446744073709551615"] {
+            let error =
+                parse(&[&["--router-ack-delay", longer][..], &forward].concat()).expect_err(longer);
+            assert_eq!(error, "--router-ack-delay is at most 4294967295 ms");
+        }
         for args in [
             &["--router-ack-delay", "0"][..],
             &[
