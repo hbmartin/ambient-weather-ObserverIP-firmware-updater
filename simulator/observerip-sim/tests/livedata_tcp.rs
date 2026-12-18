@@ -50,6 +50,22 @@ fn countdown(station: &Station) -> u8 {
     station.machine.board().xram()[COUNTDOWN]
 }
 
+/// The image's HTTP connection records, one every `0x9C` bytes of xDATA. The
+/// new-connection callback at `0x04336b` stores record `i`'s peer port, high
+/// byte first, at `PEER_PORTS + i * RECORD`.
+const RECORD: usize = 0x9C;
+const PEER_PORTS: usize = 0x2A93;
+/// Where the TCP event callback at `0x00f307` keeps the index of the record
+/// it handles.
+const CALLBACK_RECORD: usize = 0x4253;
+
+/// The peer port of the connection the TCP event callback handles.
+fn callback_peer_port(station: &Station) -> u16 {
+    let xram = station.machine.board().xram();
+    let at = PEER_PORTS + usize::from(xram[CALLBACK_RECORD]) * RECORD;
+    u16::from_be_bytes([xram[at], xram[at + 1]])
+}
+
 /// Boots the image and forwards a host port to its port 80.
 fn boot() -> (Station, SocketAddr) {
     let (_, image) = stock::firmware();
@@ -254,7 +270,9 @@ struct DataSend {
 /// not before the first half did. Frames the module sent and frames it
 /// received in the same poll carry the same time, and the station takes the
 /// module's frames first. So an acknowledgment may carry the time of the first
-/// half, and must come strictly before the repeat.
+/// half, and must come strictly before the repeat. Each segment's first
+/// sending starts where the one before it ended, so no bytes are sent twice
+/// under another sequence number and none are skipped.
 fn check_repeats(
     sends: &[DataSend],
     acknowledgments: &[(Duration, u32)],
@@ -350,6 +368,21 @@ fn check_repeats(
             }
         }
         repeats.extend(again.iter().map(|_| first.segment.len));
+    }
+    let mut previous: Option<&Segment> = None;
+    for (index, send) in sends.iter().enumerate() {
+        if by_seq[&send.segment.seq][0] != index {
+            continue;
+        }
+        if let Some(previous) = previous
+            && send.segment.seq != previous.end()
+        {
+            return Err(format!(
+                "{:?} does not start where {previous:?} ended",
+                send.segment
+            ));
+        }
+        previous = Some(&send.segment);
     }
     Ok(repeats)
 }
@@ -521,6 +554,32 @@ fn the_repeat_rule_rejects_what_it_does_not_explain() {
         "a second half without PSH",
         "has no second half",
     );
+    // A flight covering 100..108, then one whose first half covers 106..110,
+    // sending bytes 106..108 again under a new sequence number.
+    let mut overlapping = vec![
+        data(0, 100, b"aaaa", false),
+        data(1, 104, b"bbbb", true),
+        data(2, 106, b"cccc", false),
+        data(3, 110, b"dd", true),
+        data(5, 110, b"dd", true),
+    ];
+    let later = [acked(4, 110)];
+    fails(
+        &overlapping,
+        &later,
+        "a flight overlapping the one before",
+        "does not start where",
+    );
+    for send in &mut overlapping[2..] {
+        send.segment.seq += 4;
+    }
+    let skipping = [acked(4, 114)];
+    fails(
+        &overlapping,
+        &skipping,
+        "a flight skipping bytes",
+        "does not start where",
+    );
 }
 
 #[test]
@@ -661,13 +720,27 @@ fn giving_up_early_spares_the_module(after: Duration, how: GiveUp) {
     client.read_page(&mut station);
     let port = router_port(&station, since);
     // The image learns that a connection whose page it finished has ended
-    // only once the client closes its side too.
+    // only once the client closes its side too, so while the client keeps it
+    // open, the router must not end it for the client.
+    station.run_for(Duration::from_millis(100));
+    let early_fin = station
+        .received
+        .iter()
+        .filter(|received| received.at >= since)
+        .filter_map(|received| Segment::parse(&received.frame))
+        .find(|segment| segment.src_port == port && segment.dst_port == 80 && segment.fin);
+    assert!(
+        early_fin.is_none(),
+        "the router sent the module {early_fin:?} while the client was still open"
+    );
     drop(client);
     let closed = station.now();
     station.run_until(
         "end callback for the later connection",
         Duration::from_secs(2),
-        |station| station.machine.cpu().pc() == COUNTDOWN_CHECK,
+        |station| {
+            station.machine.cpu().pc() == COUNTDOWN_CHECK && callback_peer_port(station) == port
+        },
     );
     assert!(
         accepted_from_router(&station, port, closed).any(|(_, segment)| segment.fin),
