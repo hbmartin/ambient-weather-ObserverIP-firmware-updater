@@ -571,15 +571,36 @@ const CLIENT_LOG: &str = "client.log";
 /// Runs `command` until it exits, the peer is cancelled, or `limit` passes.
 /// The CLI's exit does not stop it: a client may write its file after it
 /// acknowledges the last block. Once the CLI has exited, [`UPDATER_EXITED`]
-/// appears in `directory`, for a command that waits for it. Whatever ends
-/// the run, including an error, the command's process group is stopped and
-/// the command reaped before this returns.
+/// appears in `directory`, for a command that waits for it. A command that
+/// exits on its own is only reaped: what it started and left running is not
+/// stopped. A command still running when the wait ends, also on an error, is
+/// stopped with its process group, or alone if the group cannot be, and
+/// reaped before this returns.
+///
+/// # Errors
+///
+/// An error that ended the wait, together with any error from stopping or
+/// reaping the command. A group that could not be stopped when nothing else
+/// failed is in [`ClientRun::cleanup_error`].
 fn run_client(
     command: &str,
     server: SocketAddr,
     directory: &Path,
     limit: Duration,
     signals: &Signals,
+) -> io::Result<ClientRun> {
+    run_client_with(command, server, directory, limit, signals, kill_group)
+}
+
+/// [`run_client`] with `kill` in place of [`kill_group`], so that a test can
+/// make stopping the group fail.
+fn run_client_with(
+    command: &str,
+    server: SocketAddr,
+    directory: &Path,
+    limit: Duration,
+    signals: &Signals,
+    kill: impl Fn(u32) -> Result<(), String>,
 ) -> io::Result<ClientRun> {
     let output = directory.join(CLIENT_OUTPUT);
     let marker = directory.join(UPDATER_EXITED);
@@ -635,25 +656,53 @@ fn run_client(
         thread::sleep(Duration::from_millis(20));
     }
     let mut cleanup_error = None;
+    let mut shell_error = None;
     if status.is_none() {
         // The child is not reaped yet, so its group ID is still its own:
         // stop the shell and everything it started. Failing that, stop the
         // shell, so that the wait below cannot block.
-        if let Err(error) = kill_group(child.id()) {
+        if let Err(error) = kill(child.id()) {
             cleanup_error = Some(error);
-            child.kill()?;
+            if let Err(error) = child.kill() {
+                shell_error = Some(io::Error::new(
+                    error.kind(),
+                    format!("killing the shell: {error}"),
+                ));
+            }
         }
     }
-    child.wait()?;
-    if let Some(error) = failed {
-        return Err(error);
+    // A shell that could not be killed may still run: waiting could block.
+    if shell_error.is_none()
+        && let Err(error) = child.wait()
+    {
+        shell_error = Some(io::Error::new(
+            error.kind(),
+            format!("reaping the shell: {error}"),
+        ));
     }
-    Ok(ClientRun {
-        status,
-        output: fs::read_to_string(directory.join(CLIENT_LOG)).unwrap_or_default(),
-        bytes: fs::read(&output).ok(),
-        cleanup_error,
-    })
+    let Some(kind) = failed
+        .as_ref()
+        .or(shell_error.as_ref())
+        .map(io::Error::kind)
+    else {
+        return Ok(ClientRun {
+            status,
+            output: fs::read_to_string(directory.join(CLIENT_LOG)).unwrap_or_default(),
+            bytes: fs::read(&output).ok(),
+            cleanup_error,
+        });
+    };
+    let errors: Vec<String> = failed
+        .iter()
+        .map(ToString::to_string)
+        .chain(
+            cleanup_error
+                .iter()
+                .map(|error| format!("stopping the command's process group: {error}")),
+        )
+        .chain(shell_error.iter().map(ToString::to_string))
+        .collect();
+    Err(io::Error::new(kind, errors.join("; ")))
 }
 
 /// Sends SIGKILL to process group `group`, describing any failure.
@@ -912,6 +961,42 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(5), "{error}");
         assert_released_writes_nothing(&directory);
+    }
+
+    /// When an error ends the wait and the group cannot be stopped either,
+    /// the error says both, and the shell is still stopped and reaped. What
+    /// the shell started may run on, so the one here stops by itself.
+    #[test]
+    fn an_error_and_a_failed_group_kill_are_reported_together() {
+        let signals = Signals::default();
+        let directory = scratch("marker-and-kill-error");
+        let started = Instant::now();
+        let result = thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                run_client_with(
+                    r#"mkdir "$4"; (printf r > ready; sleep 1) & exec sleep 3"#,
+                    NOWHERE,
+                    &directory,
+                    Duration::from_secs(10),
+                    &signals,
+                    |group| kill_group_with("false", group),
+                )
+            });
+            wait_for(&directory.join("ready"));
+            signals.updater_exited.store(true, Ordering::Relaxed);
+            client.join().expect("the client thread")
+        });
+        let error = result.unwrap_err().to_string();
+        let marker = directory.join(UPDATER_EXITED);
+        assert!(
+            error.starts_with(&format!("creating {}: ", marker.display())),
+            "{error}"
+        );
+        assert!(
+            error.contains("; stopping the command's process group: false -KILL -- -"),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2), "{error}");
     }
 
     /// A failed group kill says what failed, for the test to report. The

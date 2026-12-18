@@ -813,10 +813,11 @@ impl Marks {
 /// host client at `client`, and then reset that connection itself, and that
 /// the router passed the reset on to the client before its own timeout could
 /// have ended the connection. The two directions of the wire are matched by
-/// both addresses and ports. Only frames the module's MAC accepted count as
-/// reaching the module, and a frame the module sent in the same poll as one
-/// it accepted came first: the LAN takes the module's frames before it offers
-/// the router's.
+/// both addresses and ports, and the request is read from the router's SYN
+/// on, whichever segments carry it. Only frames the module's MAC accepted
+/// count as reaching the module, and a frame the module sent in the same poll
+/// as one it accepted came first: the LAN takes the module's frames before it
+/// offers the router's.
 fn assert_module_reset(
     station: &Station,
     marks: Marks,
@@ -832,46 +833,41 @@ fn assert_module_reset(
             .filter(|received| received.delivery == Delivery::Accepted)
             .map(|received| (received.at, &received.frame[..])),
     );
-    let posts: Vec<&Segment> = accepted
-        .iter()
-        .filter(|segment| {
-            segment.destination == web
-                && segment
-                    .payload
-                    .starts_with(format!("POST {page} ").as_bytes())
-        })
-        .collect();
-    let routers: Vec<SocketAddrV4> = posts.iter().map(|post| post.source).collect();
-    let (Some(post), true) = (
-        posts.first(),
-        routers.iter().all(|router| *router == routers[0]),
-    ) else {
-        panic!("one connection carried the POST to {page}: {posts:?}");
-    };
-    let router = post.source;
     let from_module = segments(
         station.sent[marks.sent..]
             .iter()
             .map(|sent| (sent.at, &sent.frame[..])),
     );
     // A SYN-ACK sent again is the same connection.
-    let connections: BTreeSet<SocketAddrV4> = from_module
+    let connections: Vec<SocketAddrV4> = from_module
         .iter()
         .filter(|segment| segment.source == web && segment.syn && segment.ack)
         .map(|segment| segment.destination)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
-    assert_eq!(
-        connections,
-        BTreeSet::from([router]),
-        "the module accepted only the POST's connection: {from_module:?}"
-    );
-    let Some(reset) = from_module.iter().find(|segment| {
-        segment.source == web
-            && segment.destination == router
-            && segment.rst
-            && segment.at > post.at
-    }) else {
-        panic!("the module reset the POST's connection after it took the POST: {from_module:?}");
+    let [router] = connections[..] else {
+        panic!("the module accepted one connection: {from_module:?}");
+    };
+    // The request starts right after the router's SYN, however the router
+    // split it into segments. A SYN sent again has the same number.
+    let syns: Vec<u32> = accepted
+        .iter()
+        .filter(|segment| {
+            segment.source == router && segment.destination == web && segment.syn && !segment.ack
+        })
+        .map(|segment| segment.seq)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let [syn] = syns[..] else {
+        panic!("the router opened the connection with one SYN: {accepted:?}");
+    };
+    let Some(reset) = from_module
+        .iter()
+        .find(|segment| segment.source == web && segment.destination == router && segment.rst)
+    else {
+        panic!("the module reset the POST's connection: {from_module:?}");
     };
     let carried: Vec<&Segment> = accepted
         .iter()
@@ -880,9 +876,9 @@ fn assert_module_reset(
         })
         .collect();
     assert_eq!(
-        String::from_utf8_lossy(&stream(&carried, post.seq)),
+        String::from_utf8_lossy(&stream(&carried, syn.wrapping_add(1))),
         request,
-        "the module took the whole request, with both fields, before its reset"
+        "the module took the whole request to {page}, with both fields, before its reset"
     );
     let resets: Vec<&Event> = station.events[marks.events..]
         .iter()
