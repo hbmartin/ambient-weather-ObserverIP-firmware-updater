@@ -853,8 +853,16 @@ mod tests {
         assert!(stdout.contains("1 passed"), "{stdout}");
         assert!(!stdout.contains(OUTCOME), "{stdout}");
         let mut buffer = [0; 64];
-        let heard = receiver.recv_from(&mut buffer);
-        assert!(heard.is_err(), "the probe sent {heard:?}");
+        // Only the read timeout shows silence: another error says nothing
+        // about what the probe sent.
+        match receiver.recv_from(&mut buffer) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            heard => panic!("the probe sent {heard:?}"),
+        }
     }
 
     #[test]

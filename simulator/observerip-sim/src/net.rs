@@ -55,12 +55,14 @@ const LOCAL_PORTS: RangeInclusive<u16> = 49_152..=65_535;
 /// still leaves the poll time for the connections already open.
 const ACCEPT_BUDGET: usize = 8;
 /// The router's TCP timeout for a forwarded connection, on the station's
-/// clock. smoltcp aborts the connection when the module sends nothing for this
-/// long while the router is connecting or has data the module has not
-/// acknowledged; an idle connection never times out. The router reports that
-/// abort with the same [`Event::Reset`] reason as a reset the module sends, so
-/// a connection reset after less than this was not timed out. Whether the
-/// module sent a reset only the wire shows.
+/// clock. smoltcp aborts the connection once the module has sent nothing for
+/// this long, counted from the module's last segment or, if later, from when
+/// the router started connecting or queued data with none queued before. An
+/// idle connection with nothing queued times out too. The count never starts
+/// before the router connects, so a connection reset after less than this was
+/// not timed out. The router reports that abort with the same [`Event::Reset`]
+/// reason as a reset the module sends. Whether the module sent a reset only
+/// the wire shows.
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a closed router socket may wait to send its reset before the router
 /// frees it anyway. smoltcp sends the reset only once it knows the module's
@@ -503,13 +505,15 @@ impl VirtualLan {
     /// them, and the router's as the station takes them. A write that fails
     /// stops the capture with [`Event::CaptureFailed`]. The file header is
     /// flushed before this returns, so a file that cannot take it fails here,
-    /// not on the first poll, which a run may never reach.
+    /// not on the first poll, which a run may never reach. A capture already
+    /// running ends first.
     ///
     /// # Errors
     ///
     /// Returns the error from writing or flushing the file header. The LAN
-    /// then captures nothing.
+    /// then captures nothing, not even to an earlier capture's file.
     pub fn capture(&mut self, out: Box<dyn Write + Send>) -> io::Result<()> {
+        self.capture = None;
         let mut capture = pcap::Writer::new(out)?;
         capture.flush()?;
         self.capture = Some(capture);
@@ -888,11 +892,14 @@ mod tests {
     const REQUEST: &[u8] = b"GET /livedata.htm HTTP/1.0\r\n\r\n";
     const RESPONSE: &[u8] = b"HTTP/1.0 200 OK\r\n\r\n<title>LiveData</title>";
     const GREETING: &[u8] = b"220 ready\r\n";
-    /// The stand-in's UDP ports. Like the 4.6.2 image, it answers on
-    /// [`ANNOUNCE_PORT`] with a broadcast to the sender's port, and on
-    /// [`ECHO_PORT`] with the same bytes to the sender. A datagram to
-    /// [`ECHO_PORT`] that starts with [`FROM_OTHER`] is answered from its
-    /// other port instead, [`OTHER_PORT`] unless the test picks one.
+    /// The stand-in's UDP ports. It addresses its answers as the 4.6.2 image
+    /// does: from [`ANNOUNCE_PORT`] with a broadcast to the sender's port, and
+    /// from [`ECHO_PORT`] to the sender. What it sends is its own: it echoes
+    /// each datagram, where the image answers with its own replies (an Upgrade
+    /// request comes back as type `0x06`). A datagram to [`ECHO_PORT`] that
+    /// starts with [`FROM_OTHER`] is answered from its other port instead,
+    /// [`OTHER_PORT`] unless the test picks one. No measured exchange with the
+    /// image was answered from another port.
     const ANNOUNCE_PORT: u16 = 25_122;
     const ECHO_PORT: u16 = 25_124;
     const OTHER_PORT: u16 = 40_001;
@@ -951,8 +958,13 @@ mod tests {
             Self::with_other_port(behavior, OTHER_PORT)
         }
 
-        /// A stand-in that answers [`FROM_OTHER`] datagrams from `other_port`.
+        /// A stand-in that answers [`FROM_OTHER`] datagrams from `other_port`,
+        /// which must not be one of the ports it answers on by itself.
         fn with_other_port(behavior: Behavior, other_port: u16) -> Self {
+            assert!(
+                ![ANNOUNCE_PORT, ECHO_PORT].contains(&other_port),
+                "the stand-in already answers on {other_port}"
+            );
             let mut wire = Wire::default();
             let config = Config::new(HardwareAddress::Ethernet(EthernetAddress(MODULE_MAC)));
             let interface = Interface::new(config, &mut wire, Instant::ZERO);
@@ -1900,6 +1912,19 @@ mod tests {
         }
     }
 
+    /// A file that takes no write at all.
+    struct Unwritable;
+
+    impl Write for Unwritable {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("the file cannot be written"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     /// The UDP source and destination ports and payload of an Ethernet frame.
     fn udp_of(frame: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
         let ethernet = EthernetFrame::new_checked(frame).ok()?;
@@ -1970,6 +1995,43 @@ mod tests {
                 .any(|event| matches!(event, Event::CaptureFailed { .. })),
             "{events:?}"
         );
+    }
+
+    /// A capture that replaces a running one ends it first, so that a
+    /// replacement whose header cannot be written, or flushed, leaves the LAN
+    /// capturing nothing, not even to the earlier file.
+    #[test]
+    fn a_refused_replacement_ends_the_running_capture() {
+        let replacements: [(Box<dyn Write + Send>, &str); 2] = [
+            (Box::new(Unwritable), "the file cannot be written"),
+            (Box::new(Unflushable::default()), "the file is full"),
+        ];
+        for (replacement, failure) in replacements {
+            let mut setup = Setup::leased(Behavior::Silent);
+            let running = Shared::default();
+            setup
+                .lan
+                .capture(Box::new(running.clone()))
+                .expect("capture");
+            let error = setup
+                .lan
+                .capture(replacement)
+                .expect_err("the replacement's header cannot be stored");
+            assert_eq!(error.to_string(), failure);
+
+            let (client, forward) = udp_forward(&mut setup, ECHO_PORT, UdpDestination::Module);
+            client.send_to(b"hello", forward).expect("send");
+            receive_datagram(&mut setup, &client);
+            let kept = running.0.lock().expect("lock").len();
+            assert_eq!(kept, 24, "{failure}: only the first capture's header");
+            let events = setup.lan.take_events();
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, Event::CaptureFailed { .. })),
+                "{failure}: {events:?}"
+            );
+        }
     }
 
     #[test]
@@ -2094,10 +2156,24 @@ mod tests {
     /// asix_cli tests' forwards are. The module answers a datagram to forward
     /// A from P. B holds host port P, so the relay opens its socket for P on
     /// another host port. A reply through it keeps A's router port, and the
-    /// program's datagrams to B keep a router port of their own.
+    /// program's datagrams to B keep a router port of their own. P is not a
+    /// port the stand-in answers on by itself, so only that socket can carry
+    /// the answer.
     #[test]
     fn an_answer_leaves_from_another_host_port_when_a_forward_holds_the_module_port() {
-        let b_socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        // The sockets passed over stay bound until B has its port, so that the
+        // kernel cannot hand one of their ports back.
+        let mut passed_over = Vec::new();
+        let b_socket = loop {
+            let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
+            let port = socket.local_addr().expect("address").port();
+            if [ANNOUNCE_PORT, ECHO_PORT].contains(&port) {
+                passed_over.push(socket);
+            } else {
+                break socket;
+            }
+        };
+        drop(passed_over);
         let b = b_socket.local_addr().expect("address");
         let port = b.port();
         let mut setup = Setup::leased_with(Module::with_other_port(Behavior::Silent, port));
@@ -2110,6 +2186,7 @@ mod tests {
         client.send_to(b"other, by A", a).expect("send");
         let (data, from) = receive_datagram(&mut setup, &client);
         assert_eq!(data, b"other, by A");
+        assert_ne!(from, a, "the answer leaves from a socket of its own");
         assert_eq!(from.ip(), b.ip());
         assert_ne!(from.port(), port, "B holds host port {port}");
         let events = setup.lan.take_events();

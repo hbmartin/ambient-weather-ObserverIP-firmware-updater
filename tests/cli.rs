@@ -839,6 +839,13 @@ fn update_reports_completion_only_after_every_byte_through_an_impaired_link() {
         assert_eq!(termination, Termination::Exited, "seed {seed}");
         assert!(output.status.success(), "seed {seed}: {output:?}");
         completions += 1;
+        // Every session before the last ended without the CLI's exit; the
+        // last one settled when the CLI exited, with no stop of its own.
+        assert_eq!(
+            report.stops.len() + 1,
+            report.sessions.len(),
+            "seed {seed}: the last session did not settle: {report:?}"
+        );
         let last = report.sessions.last().expect("a session");
         assert!(
             last.complete && last.bytes == image,
