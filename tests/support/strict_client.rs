@@ -6,13 +6,15 @@
 //! and when: a duplicate gets its ACK once, and the resend still repeats the
 //! newest ACK on the newest schedule.
 //!
-//! The caller tells the client on every pass what it can see of the server
-//! ([`ServerState`]). A cancel ends the client at once, before it sends
-//! anything. Once the client sees an exit, only [`ClientTiming::drain`] ends
-//! it, not the dally or the give-up time, and it reads only for an ERROR the
-//! server sent before it exited. It neither resends nor takes DATA then: a
-//! block that arrives after the exit was never acknowledged to the server, so
-//! the server exited without knowing the client had it.
+//! The client asks the caller what it can see of the server ([`ServerState`])
+//! before it starts, before each wait for a datagram, and as soon as one
+//! arrives. A cancel ends the client at once. A client that starts after the
+//! server exited sends nothing and returns. Once the client sees an exit, only
+//! [`ClientTiming::drain`] ends it, not the dally or the give-up time, and it
+//! reads only for an ERROR the server sent before it exited. It neither
+//! resends nor takes DATA then: a block it handles once the exit shows was
+//! never acknowledged to the server, so the server exited without knowing the
+//! client had it.
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -62,13 +64,15 @@ pub struct Fetched {
     // The in-process tests never end a dally early.
     #[allow(dead_code)]
     pub settled: bool,
-    /// The server exited before the last block arrived.
+    /// The server exited before the last block arrived, or before the client
+    /// started.
     #[allow(dead_code)]
     pub server_exited: bool,
 }
 
-/// Reads `filename` from the server listening at `server`, asking `state` on
-/// every pass what the caller sees of it.
+/// Reads `filename` from the server listening at `server`, asking `state`
+/// what the caller sees of it before it starts, before each receive, and after
+/// each datagram.
 ///
 /// # Errors
 ///
@@ -82,14 +86,19 @@ pub fn fetch(
     timing: ClientTiming,
     state: &dyn Fn() -> ServerState,
 ) -> io::Result<Fetched> {
-    let cancelled = || {
-        io::Error::new(
-            io::ErrorKind::Interrupted,
-            "the caller cancelled the client",
-        )
-    };
-    if state() == ServerState::Cancelled {
-        return Err(cancelled());
+    // When the client first saw that the server had exited.
+    let mut exited = None;
+    observe(state, &mut exited)?;
+    if exited.is_some() {
+        // The server never learned of this client: nothing will answer a
+        // request, and nothing it sent is on its way.
+        return Ok(Fetched {
+            bytes: Vec::new(),
+            complete: false,
+            error: None,
+            settled: false,
+            server_exited: true,
+        });
     }
     socket.set_read_timeout(Some(Duration::from_millis(5)))?;
     let mut last = (read_request(filename), server);
@@ -99,18 +108,10 @@ pub fn fetch(
     let mut next = 1_u32;
     let mut bytes = Vec::new();
     let mut finished = None;
-    // When the client first saw that the server had exited.
-    let mut exited = None;
     let mut buffer = [0; 1500];
     loop {
         let now = Instant::now();
-        match state() {
-            ServerState::Cancelled => return Err(cancelled()),
-            ServerState::Exited => {
-                exited.get_or_insert(now);
-            }
-            ServerState::Running => {}
-        }
+        observe(state, &mut exited)?;
         let running = exited.is_none();
         let drained = exited.is_some_and(|at| now >= at + timing.drain);
         if let Some(at) = finished {
@@ -152,13 +153,16 @@ pub fn fetch(
             }
             Err(error) => return Err(error),
         };
+        // The exit may have shown while the client waited: what arrived with
+        // it is handled as after it.
+        observe(state, &mut exited)?;
         let packet = &buffer[..len];
         if transfer_id.is_some_and(|id| id != from) {
             continue;
         }
         match packet {
-            // A block that arrives after the exit does not count.
-            [0, 3, ..] if !running => {}
+            // A block handled once the exit shows does not count.
+            [0, 3, ..] if exited.is_some() => {}
             [0, 3, high, low, payload @ ..] => {
                 let block = u32::from(u16::from_be_bytes([*high, *low]));
                 if transfer_id.is_none() {
@@ -203,6 +207,26 @@ pub fn fetch(
             }
             _ => {}
         }
+    }
+}
+
+/// Asks `state` what the caller sees of the server, and notes in `exited`
+/// when the client first saw it exit.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::Interrupted`] once `state` says [`ServerState::Cancelled`].
+fn observe(state: &dyn Fn() -> ServerState, exited: &mut Option<Instant>) -> io::Result<()> {
+    match state() {
+        ServerState::Cancelled => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "the caller cancelled the client",
+        )),
+        ServerState::Exited => {
+            exited.get_or_insert_with(Instant::now);
+            Ok(())
+        }
+        ServerState::Running => Ok(()),
     }
 }
 
@@ -376,6 +400,70 @@ mod tests {
             "{fetched:?}"
         );
         assert_eq!((fetched.bytes.len(), fetched.error), (BLOCK_SIZE, None));
+    }
+
+    /// The exit can show while the client waits for a datagram: a last block
+    /// that arrives with it is neither counted nor acknowledged. Here the
+    /// exit shows once the last block waits in the client's socket, after the
+    /// client last asked and before it reads the block.
+    #[test]
+    fn a_last_block_that_arrives_with_the_exit_does_not_complete_the_transfer() {
+        let (client, server) = (socket(), socket());
+        let requester = client.local_addr().unwrap();
+        let (acknowledged, sent_last) = (AtomicBool::new(false), AtomicBool::new(false));
+        let fetched = thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut buffer = [0; 600];
+                server.recv_from(&mut buffer).unwrap();
+                let mut data = vec![0, 3, 0, 1];
+                data.resize(4 + BLOCK_SIZE, b'x');
+                server.send_to(&data, requester).unwrap();
+                let (len, _) = server.recv_from(&mut buffer).unwrap();
+                assert_eq!(&buffer[..len], b"\0\x04\0\x01");
+                acknowledged.store(true, Ordering::Relaxed);
+            });
+            fetch(&client, server.local_addr().unwrap(), "f", TIMING, &|| {
+                if sent_last.load(Ordering::Relaxed) {
+                    return ServerState::Exited;
+                }
+                if acknowledged.load(Ordering::Relaxed) {
+                    server.send_to(b"\0\x03\0\x02end", requester).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let mut peeked = [0; 8];
+                    while client.peek_from(&mut peeked).is_err() {
+                        assert!(Instant::now() < deadline, "the last block never arrived");
+                    }
+                    sent_last.store(true, Ordering::Relaxed);
+                }
+                ServerState::Running
+            })
+            .unwrap()
+        });
+        assert!(
+            !fetched.complete && !fetched.settled && fetched.server_exited,
+            "{fetched:?}"
+        );
+        assert_eq!((fetched.bytes.len(), fetched.error), (BLOCK_SIZE, None));
+        assert_hears_nothing(&server, "after the last block, the server");
+    }
+
+    /// A client that starts after the server exited sends nothing and returns
+    /// at once: the server never learned of it, so nothing is on its way.
+    #[test]
+    fn a_client_started_after_the_exit_sends_nothing() {
+        let (client, server) = (socket(), socket());
+        let started = Instant::now();
+        let fetched = fetch(&client, server.local_addr().unwrap(), "f", TIMING, &|| {
+            ServerState::Exited
+        })
+        .unwrap();
+        assert!(started.elapsed() < TIMING.drain, "{:?}", started.elapsed());
+        assert!(
+            fetched.server_exited && !fetched.complete && fetched.bytes.is_empty(),
+            "{fetched:?}"
+        );
+        assert_eq!(fetched.error, None);
+        assert_hears_nothing(&server, "the server");
     }
 
     /// A server that exits in the middle of a transfer ends the fetch once

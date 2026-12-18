@@ -4,9 +4,15 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// A directory for one test's files. It is removed when dropped, unless the
+/// test is failing: then it stays, for its files to show what went wrong.
 pub struct ScratchDir(PathBuf);
 
 impl ScratchDir {
+    /// Makes the directory and prints its path, which libtest captures and
+    /// shows only in a failing test's report. The path is printed here, not
+    /// when a failing test drops the directory: a print that fails while the
+    /// test unwinds would abort the whole test binary.
     pub fn new(label: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut builder = DirBuilder::new();
@@ -19,7 +25,13 @@ impl ScratchDir {
                 NEXT.fetch_add(1, Ordering::Relaxed),
             ));
             match builder.create(&path) {
-                Ok(()) => return Self(path),
+                Ok(()) => {
+                    eprintln!(
+                        "scratch directory {} (kept if the test fails)",
+                        path.display()
+                    );
+                    return Self(path);
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => panic!("creating {}: {error}", path.display()),
             }
@@ -32,16 +44,11 @@ impl ScratchDir {
 }
 
 impl Drop for ScratchDir {
-    /// Removes the directory, unless a test is failing: then it stays, for
-    /// its files to show what went wrong, and its path is printed.
+    /// Removes the directory, unless a test is failing. It prints nothing:
+    /// [`ScratchDir::new`] already printed the path.
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            // eprintln!, not a write to stderr itself: libtest captures what
-            // the macro prints, into a buffer that cannot fail, and shows it in
-            // the failing test's report. A direct write skips the capture.
-            eprintln!("kept {} for the failing test", self.0.display());
-            return;
+        if !std::thread::panicking() {
+            let _ = fs::remove_dir_all(&self.0);
         }
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
