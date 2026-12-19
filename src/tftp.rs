@@ -72,7 +72,8 @@ pub(crate) struct TransferCompletion {
     pub(crate) acknowledged_by: SocketAddr,
 }
 
-enum SessionEnd {
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum SessionEnd {
     Completed {
         acknowledged_by: SocketAddr,
     },
@@ -264,7 +265,8 @@ fn serve_inbox(
             from: peer,
             filename,
         });
-        match run_session(inbox, transfer, peer, firmware, timing)? {
+        let mut session = UdpSession { inbox, transfer };
+        match run_session(&mut session, peer, firmware, timing)? {
             SessionEnd::Completed { acknowledged_by } => {
                 return Ok(TransferCompletion {
                     requester: peer,
@@ -318,13 +320,39 @@ pub(crate) fn read_request_filename(packet: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(name).into_owned())
 }
 
+/// A read session waits for replies and measures resend deadlines on the same clock.
+pub(crate) trait SessionIo {
+    fn now(&self) -> Instant;
+    fn send_to(&mut self, packet: &[u8], peer: SocketAddr) -> io::Result<()>;
+    fn receive_until(&mut self, deadline: Instant) -> io::Result<Option<(Vec<u8>, SocketAddr)>>;
+}
+
+struct UdpSession<'a> {
+    inbox: &'a Inbox,
+    transfer: &'a UdpSocket,
+}
+
+impl SessionIo for UdpSession<'_> {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn send_to(&mut self, packet: &[u8], peer: SocketAddr) -> io::Result<()> {
+        self.transfer.send_to(packet, peer).map(|_| ())
+    }
+
+    fn receive_until(&mut self, deadline: Instant) -> io::Result<Option<(Vec<u8>, SocketAddr)>> {
+        let received = self.inbox.next(Some(deadline))?;
+        Ok(received.map(|datagram| (datagram.bytes, datagram.from)))
+    }
+}
+
 /// Send `firmware` to `peer` until its final block is acknowledged or the session drops.
 ///
 /// Replies count from either socket: IP Tools.exe handles an ACK or ERROR on port 69 like
 /// one on its transfer socket (`0x140007280`). Read requests from either socket are ignored.
-fn run_session(
-    inbox: &Inbox,
-    socket: &UdpSocket,
+pub(crate) fn run_session(
+    session: &mut impl SessionIo,
     peer: SocketAddr,
     firmware: &FirmwareImage,
     timing: Timing,
@@ -339,21 +367,21 @@ fn run_session(
         let packet = &data[..HEADER_LEN + payload.len()];
         let mut send_error = None;
         let acknowledged_by = 'await_ack: loop {
-            send_data(socket, peer, packet, &mut send_error);
-            let deadline = Instant::now() + timing.retransmit_interval;
+            send_data(session, peer, packet, &mut send_error);
+            let deadline = session.now() + timing.retransmit_interval;
             let mut resent_early = false;
             // At the deadline, datagrams already in the inbox are handled before a timeout counts.
             // As with Windows timer messages, a steady stream of them can delay the timeout.
-            while let Some(datagram) = inbox.next(Some(deadline))? {
-                match read_reply(&datagram.bytes, datagram.from, peer, block) {
-                    Some(Reply::Acknowledged) => break 'await_ack datagram.from,
-                    Some(Reply::LaterBlock) if !resent_early && Instant::now() < deadline => {
+            while let Some((bytes, from)) = session.receive_until(deadline)? {
+                match read_reply(&bytes, from, peer, block) {
+                    Some(Reply::Acknowledged) => break 'await_ack from,
+                    Some(Reply::LaterBlock) if !resent_early && session.now() < deadline => {
                         // A later ACK can prompt a resend without extending the deadline.
-                        send_data(socket, peer, packet, &mut send_error);
+                        send_data(session, peer, packet, &mut send_error);
                         resent_early = true;
                     }
                     Some(Reply::PeerError { code, message }) => {
-                        return Err(peer_abort(datagram.from, code, &message));
+                        return Err(peer_abort(from, code, &message));
                     }
                     _ => {}
                 }
@@ -361,7 +389,7 @@ fn run_session(
             timeouts += 1;
             if timeouts >= timing.timeouts_per_session {
                 // Both vendor apps ignore send failures.
-                let _ = socket.send_to(DROP_SESSION, peer);
+                let _ = session.send_to(DROP_SESSION, peer);
                 return Ok(SessionEnd::Dropped { block, send_error });
             }
         };
@@ -372,8 +400,13 @@ fn run_session(
     Err(io::Error::other("firmware exceeds the TFTP block count"))
 }
 
-fn send_data(socket: &UdpSocket, peer: SocketAddr, packet: &[u8], send_error: &mut Option<String>) {
-    if let Err(error) = socket.send_to(packet, peer) {
+fn send_data(
+    session: &mut impl SessionIo,
+    peer: SocketAddr,
+    packet: &[u8],
+    send_error: &mut Option<String>,
+) {
+    if let Err(error) = session.send_to(packet, peer) {
         *send_error = Some(error.to_string());
     }
 }
@@ -481,6 +514,20 @@ mod tests {
 
     fn one_block_image() -> FirmwareImage {
         FirmwareImage::new("test.bin".into(), vec![42]).unwrap()
+    }
+
+    fn serve_one_block(
+        inbox: &Inbox,
+        transfer: &UdpSocket,
+        peer: SocketAddr,
+        timing: Timing,
+    ) -> io::Result<SessionEnd> {
+        run_session(
+            &mut UdpSession { inbox, transfer },
+            peer,
+            &one_block_image(),
+            timing,
+        )
     }
 
     const ONE_BLOCK_DATA: &[u8] = b"\0\x03\0\x01\x2a";
@@ -591,14 +638,7 @@ mod tests {
             datagram(Port::Listener, b"\0\x04\0\x01", peer),
         ]);
 
-        let end = run_session(
-            &inbox,
-            &transfer,
-            peer,
-            &one_block_image(),
-            Timing::STANDARD,
-        )
-        .unwrap();
+        let end = serve_one_block(&inbox, &transfer, peer, Timing::STANDARD).unwrap();
         assert!(
             matches!(end, SessionEnd::Completed { acknowledged_by } if acknowledged_by == peer)
         );
@@ -622,14 +662,7 @@ mod tests {
             datagram(Port::Listener, b"\0\x05\0\x02gone\0", other_ip),
         ]);
 
-        let end = run_session(
-            &inbox,
-            &transfer,
-            peer,
-            &one_block_image(),
-            FIRST_TIMEOUT_DROPS,
-        )
-        .unwrap();
+        let end = serve_one_block(&inbox, &transfer, peer, FIRST_TIMEOUT_DROPS).unwrap();
         assert!(matches!(
             end,
             SessionEnd::Dropped {
@@ -645,14 +678,7 @@ mod tests {
         let peer = client.local_addr().unwrap();
         let (inbox, _sender) = scripted_inbox([datagram(Port::Transfer, b"\0\x04\0\x01", peer)]);
 
-        let end = run_session(
-            &inbox,
-            &transfer,
-            peer,
-            &one_block_image(),
-            FIRST_TIMEOUT_DROPS,
-        )
-        .unwrap();
+        let end = serve_one_block(&inbox, &transfer, peer, FIRST_TIMEOUT_DROPS).unwrap();
         assert!(matches!(end, SessionEnd::Completed { .. }));
         assert_eq!(receive(&client), ONE_BLOCK_DATA, "DATA 1 is sent once");
         assert_silent(&client);
@@ -664,14 +690,7 @@ mod tests {
         let peer = client.local_addr().unwrap();
         let (inbox, _sender) = scripted_inbox([datagram(Port::Transfer, b"\0\x04\0\x02", peer)]);
 
-        let end = run_session(
-            &inbox,
-            &transfer,
-            peer,
-            &one_block_image(),
-            FIRST_TIMEOUT_DROPS,
-        )
-        .unwrap();
+        let end = serve_one_block(&inbox, &transfer, peer, FIRST_TIMEOUT_DROPS).unwrap();
         assert!(matches!(
             end,
             SessionEnd::Dropped {
@@ -826,13 +845,7 @@ mod tests {
             let (inbox, _sender) =
                 scripted_inbox([datagram(port, b"\0\x05\0\x02\x1b[2Jgone\0", peer)]);
 
-            let Err(error) = run_session(
-                &inbox,
-                &transfer,
-                peer,
-                &one_block_image(),
-                Timing::STANDARD,
-            ) else {
+            let Err(error) = serve_one_block(&inbox, &transfer, peer, Timing::STANDARD) else {
                 panic!("a peer error on the {port} must end serving");
             };
             assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
@@ -850,14 +863,7 @@ mod tests {
         // An IPv4 socket cannot send to the IPv6 loopback address.
         let peer: SocketAddr = "[::1]:4000".parse().unwrap();
         let (inbox, _sender) = scripted_inbox([]);
-        let end = run_session(
-            &inbox,
-            &transfer,
-            peer,
-            &one_block_image(),
-            FIRST_TIMEOUT_DROPS,
-        )
-        .unwrap();
+        let end = serve_one_block(&inbox, &transfer, peer, FIRST_TIMEOUT_DROPS).unwrap();
         assert!(matches!(
             end,
             SessionEnd::Dropped { block: 1, send_error: Some(error) } if !error.is_empty()

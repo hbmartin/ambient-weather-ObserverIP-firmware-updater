@@ -7,6 +7,7 @@ use crate::asix;
 
 #[path = "../../tests/support/impairment.rs"]
 mod impairment;
+mod session;
 #[path = "../../tests/support/strict_client.rs"]
 mod strict_client;
 
