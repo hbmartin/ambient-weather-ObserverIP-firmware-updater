@@ -9,8 +9,14 @@ path = "src/main.rs"
 
 [dependencies]
 
+[dev-dependencies]
+ephyra.workspace = true
+
 [workspace]
 members = [".", "simulator/observerip-sim"]
-# The fuzz targets need libfuzzer-sys and nightly; the CLI keeps no dependencies.
+# The fuzz targets need libfuzzer-sys and nightly.
 exclude = ["fuzz"]
 default-members = [".", "simulator/observerip-sim"]
+
+[workspace.dependencies]
+ephyra = { version = "0.0.1", default-features = false, features = ["derive"] }

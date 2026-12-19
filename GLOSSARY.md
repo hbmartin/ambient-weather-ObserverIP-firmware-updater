@@ -38,6 +38,10 @@ One attempt to deliver the **Firmware image**, starting when the updater accepts
 
 The peer whose TFTP read request starts a **Read session**.
 
+**Resend deadline**
+
+The point in a **Read session** when the updater counts a timeout if the current block is still unacknowledged after it handles queued replies. An acknowledgment for a later block can prompt one early resend before this deadline without moving it.
+
 **Dropped session**
 
 A **Read session** the updater abandons after exhausting its wait for acknowledgments. A new read request can start another session.
@@ -85,6 +89,10 @@ _Avoid_: Config sector, EEPROM settings
 
 Returning the **Configuration block** to the defaults in the **Firmware image**, from the web interface or by a request over the network.
 _Avoid_: Factory reset, Reset
+
+**Flash sector**
+
+One of eleven regions of the AX11015's flash that can be erased independently. Sector SA1 holds the **Configuration block**, between the boot loader in SA0 and the **Firmware image** starting in SA2.
 
 **Flash state**
 
